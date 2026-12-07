@@ -561,8 +561,14 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_vae_encoder_group_norm_silu_f32",
             @"h3_standardize_f32", @"h3_unstandardize_f32",
             @"h3_linear_f16_scale_64",
+            @"h3_veda_gather", @"h3_veda_scatter", @"h3_veda_pool",
+            @"h3_veda_project", @"h3_veda_select",
+            @"h3_attention_sparse_128",
+            @"h3_sol_pool", @"h3_sol_center_keys", @"h3_sol_route",
+            @"h3_sol_attention",
         ] mutableCopy];
         if (gpu.tensorOpsEnabled) {
+            [names addObject:@"h3_attention_sparse_128_mpp"];
             [names addObject:@"h3_linear_bf16_nax_r128"];
             [names addObject:@"h3_linear_bf16_nax_r128_morton"];
             [names addObject:@"h3_linear_bf16_nax_r128_morton4"];
@@ -5698,4 +5704,1019 @@ int h3_gpu_temporal_blend(h3_gpu *opaque, h3_gpu_tensor *inout, const h3_gpu_ten
     //stats.mps_conv_dispatches++;
     //gpu.stats = stats;
     return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Veda learned sparse attention                                       */
+
+typedef struct {
+    h3_gpu_tensor *order;
+    h3_gpu_tensor *starts;
+    h3_gpu_tensor *lengths;
+    h3_gpu_tensor *small_starts;
+    h3_gpu_tensor *small_lengths;
+    h3_gpu_tensor *allowed;
+    size_t tiles;
+    size_t video_tiles;
+    size_t reference_tiles;
+} veda_shape;
+
+typedef struct {
+    size_t shape;
+    uint32_t members;
+    h3_gpu_tensor *heads;
+} veda_group;
+
+struct h3_veda_gpu_pass {
+    H3GPU *gpu;
+    size_t rows;
+    uint32_t heads;
+    uint32_t layers;
+    h3_veda_plan_choice choice;
+    veda_shape *shapes;
+    size_t shape_count;
+    veda_group **groups; /* [layers], owned */
+    size_t *group_counts;
+    size_t members; /* the most heads a group has */
+    size_t video;   /* the most video tiles a shape has */
+    size_t small;   /* the most tiles of 64 a shape has */
+    int mpp;        /* attend on the matrix units, FP16 copies */
+    uint64_t possible; /* video tile slots the selects could have kept */
+    h3_gpu_tensor *query_weights, *key_weights;
+    h3_gpu_tensor *query_scales, *key_scales;
+    h3_gpu_tensor *copy_query, *copy_key, *copy_value, *attended;
+    h3_gpu_tensor *pooled_queries, *pooled_keys;
+    h3_gpu_tensor *projected_queries, *projected_keys;
+    h3_gpu_tensor *routes, *counts, *kept;
+};
+
+static void veda_shape_free(veda_shape *shape) {
+    if (!shape) return;
+    h3_gpu_tensor_free(shape->order);
+    h3_gpu_tensor_free(shape->starts);
+    h3_gpu_tensor_free(shape->lengths);
+    h3_gpu_tensor_free(shape->small_starts);
+    h3_gpu_tensor_free(shape->small_lengths);
+    h3_gpu_tensor_free(shape->allowed);
+    memset(shape, 0, sizeof(*shape));
+}
+
+static void veda_group_free(veda_group *group) {
+    if (!group) return;
+    h3_gpu_tensor_free(group->heads);
+    memset(group, 0, sizeof(*group));
+}
+
+static h3_gpu_tensor *veda_upload_u32(H3GPU *gpu, const uint32_t *values,
+                                      size_t count) {
+    h3_gpu_tensor *tensor =
+        h3_gpu_tensor_load((__bridge h3_gpu *)gpu, values, count ? count : 1,
+                           H3_GPU_U32);
+    return tensor;
+}
+
+/* One shape's tables uploaded as they were built. */
+static int veda_shape_upload(H3GPU *gpu, const h3_veda_gpu_tables *tables,
+                             veda_shape *out, const char **error_out) {
+    memset(out, 0, sizeof(*out));
+    out->tiles = tables->tiles;
+    out->video_tiles = tables->video_tiles;
+    out->reference_tiles = tables->reference_tiles;
+    out->order = veda_upload_u32(gpu, tables->order, tables->tokens);
+    out->starts = veda_upload_u32(gpu, tables->starts, tables->tiles);
+    out->lengths = veda_upload_u32(gpu, tables->lengths, tables->tiles);
+    out->small_starts =
+        veda_upload_u32(gpu, tables->small_starts, 2 * tables->tiles);
+    out->small_lengths =
+        veda_upload_u32(gpu, tables->small_lengths, 2 * tables->tiles);
+    out->allowed =
+        veda_upload_u32(gpu, tables->allowed, 2 * tables->video_tiles);
+    if (!out->order || !out->starts || !out->lengths || !out->small_starts ||
+        !out->small_lengths || !out->allowed) {
+        if (error_out) *error_out = h3_gpu_error((__bridge h3_gpu *)gpu);
+        return 0;
+    }
+    return 1;
+}
+
+h3_veda_gpu_pass *h3_veda_gpu_pass_create(
+    h3_gpu *opaque, const h3_veda_predictor *predictor,
+    const h3_layout *layout, double sparsity, double reference_sparsity,
+    char *error, size_t error_size) {
+    H3GPU *gpu = GPU(opaque);
+    if (error && error_size) error[0] = '\0';
+    if (!gpu || !predictor || !layout) {
+        if (error && error_size)
+            snprintf(error, error_size, "no Veda GPU context");
+        return NULL;
+    }
+    if (predictor->head_dim != 128) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "Veda on Metal takes heads of 128, not %u",
+                     predictor->head_dim);
+        return NULL;
+    }
+    uint32_t grid[3];
+    if (!h3_veda_target_grid(layout, grid)) {
+        if (error && error_size)
+            snprintf(error, error_size,
+                     "the packed layout has no video segment to tile");
+        return NULL;
+    }
+    h3_veda_gpu_pass *pass = calloc(1, sizeof(*pass));
+    if (!pass) {
+        if (error && error_size) snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    pass->gpu = gpu;
+    pass->rows = layout->seq_len;
+    pass->heads = predictor->heads;
+    pass->layers = predictor->layers;
+    if (!h3_veda_select_plan(predictor->plans, predictor->plan_count, grid,
+                             &pass->choice, error, error_size)) {
+        free(pass);
+        return NULL;
+    }
+    const h3_veda_plan *plan = &pass->choice.plan;
+    /* One table set per tile shape the plan's heads use. */
+    size_t used = 0;
+    for (size_t index = 0; index < plan->shape_count; index++) used++;
+    pass->shapes = calloc(used ? used : 1, sizeof(*pass->shapes));
+    pass->shape_count = used;
+    if (!pass->shapes) goto oom;
+    int tile_references = reference_sparsity > 0.0;
+    for (size_t index = 0; index < plan->shape_count; index++) {
+        h3_veda_tiling tiling;
+        char detail[256];
+        if (!h3_veda_tile(layout, plan->shapes[index], tile_references,
+                          &tiling, detail, sizeof(detail))) {
+            if (error && error_size)
+                snprintf(error, error_size, "%s", detail);
+            goto fail;
+        }
+        h3_veda_gpu_tables tables;
+        if (!h3_veda_gpu_tables_build(&tiling, sparsity, reference_sparsity,
+                                      &tables, detail, sizeof(detail))) {
+            if (error && error_size)
+                snprintf(error, error_size, "%s", detail);
+            h3_veda_tiling_free(&tiling);
+            goto fail;
+        }
+        h3_veda_tiling_free(&tiling);
+        const char *failed = NULL;
+        int ok = veda_shape_upload(gpu, &tables, &pass->shapes[index],
+                                   &failed);
+        h3_veda_gpu_tables_free(&tables);
+        if (!ok) {
+            if (error && error_size)
+                snprintf(error, error_size, "%s", failed ? failed : "upload");
+            goto fail;
+        }
+        if (pass->shapes[index].video_tiles > pass->video)
+            pass->video = pass->shapes[index].video_tiles;
+        if (2 * pass->shapes[index].tiles > pass->small)
+            pass->small = 2 * pass->shapes[index].tiles;
+    }
+    /* Each layer's head groups, heads of one shape together in order. */
+    pass->groups = calloc(pass->layers ? pass->layers : 1,
+                          sizeof(*pass->groups));
+    pass->group_counts = calloc(pass->layers ? pass->layers : 1,
+                                sizeof(*pass->group_counts));
+    if (!pass->groups || !pass->group_counts) goto oom;
+    for (uint32_t layer = 0; layer < pass->layers; layer++) {
+        /* Count the groups first. */
+        size_t count = 0;
+        for (size_t index = 0; index < plan->shape_count; index++) {
+            int any = 0;
+            for (uint32_t head = 0; head < pass->heads; head++) {
+                if (plan->head_shape[layer * pass->heads + head] == index)
+                    any = 1;
+            }
+            count += any ? 1 : 0;
+        }
+        veda_group *groups = calloc(count ? count : 1, sizeof(*groups));
+        if (!groups) goto oom;
+        size_t into = 0;
+        for (size_t index = 0; index < plan->shape_count; index++) {
+            uint32_t members = 0;
+            for (uint32_t head = 0; head < pass->heads; head++) {
+                if (plan->head_shape[layer * pass->heads + head] == index)
+                    members++;
+            }
+            if (!members) continue;
+            uint32_t *heads = calloc(members, sizeof(*heads));
+            if (!heads) {
+                free(groups);
+                goto oom;
+            }
+            size_t member = 0;
+            for (uint32_t head = 0; head < pass->heads; head++) {
+                if (plan->head_shape[layer * pass->heads + head] == index)
+                    heads[member++] = head;
+            }
+            groups[into].shape = index;
+            groups[into].members = members;
+            groups[into].heads =
+                veda_upload_u32(gpu, heads, members);
+            free(heads);
+            if (!groups[into].heads) goto oom;
+            if (members > pass->members) pass->members = members;
+            into++;
+        }
+        pass->groups[layer] = groups;
+        pass->group_counts[layer] = into;
+    }
+    /* The projections of every layer, FP8 bytes and their FP32 scales. */
+    size_t weight_bytes =
+        (size_t)pass->layers * pass->heads * 3 * 128 * 128;
+    pass->query_weights = h3_gpu_tensor_load(opaque, NULL, weight_bytes,
+                                             H3_GPU_I8);
+    pass->key_weights = h3_gpu_tensor_load(opaque, NULL, weight_bytes,
+                                           H3_GPU_I8);
+    pass->query_scales = h3_gpu_tensor_load(
+        opaque, NULL, (size_t)pass->layers * pass->heads, H3_GPU_F32);
+    pass->key_scales = h3_gpu_tensor_load(
+        opaque, NULL, (size_t)pass->layers * pass->heads, H3_GPU_F32);
+    if (!pass->query_weights || !pass->key_weights || !pass->query_scales ||
+        !pass->key_scales) {
+        h3_gpu_set_error(gpu, @"cannot allocate Veda projections");
+        goto fail;
+    }
+    uint8_t *query = TENSOR(pass->query_weights).buffer.contents;
+    uint8_t *key = TENSOR(pass->key_weights).buffer.contents;
+    float *query_scale = TENSOR(pass->query_scales).buffer.contents;
+    float *key_scale = TENSOR(pass->key_scales).buffer.contents;
+    size_t head_weights = (size_t)3 * 128 * 128;
+    for (uint32_t layer = 0; layer < pass->layers; layer++) {
+        for (uint32_t head = 0; head < pass->heads; head++) {
+            size_t at = ((size_t)layer * pass->heads + head) * head_weights;
+            memcpy(query + at, predictor->projections[layer][0].fp8 +
+                                   (size_t)head * head_weights,
+                   head_weights);
+            memcpy(key + at, predictor->projections[layer][1].fp8 +
+                                   (size_t)head * head_weights,
+                   head_weights);
+            query_scale[(size_t)layer * pass->heads + head] =
+                predictor->projections[layer][0].scales[head];
+            key_scale[(size_t)layer * pass->heads + head] =
+                predictor->projections[layer][1].scales[head];
+        }
+    }
+    /* The scratch every block and group serves in turn. The matrix-unit
+     * attention takes FP16 queries, keys and values, so its gathers write
+     * FP16 copies; the scalar kernel's write FP32. TensorOps runs only on
+     * the M5's Neural Accelerators and only in the modes that include
+     * attention; H3_VEDA_MPP=0 turns the path off for A/B runs. */
+    int mpp = gpu.tensorOpsEnabled &&
+              (gpu.tensorOpsMode == 1 || gpu.tensorOpsMode == 2 ||
+               gpu.tensorOpsMode == 3);
+    const char *mpp_force = getenv("H3_VEDA_MPP");
+    if (mpp_force && !strcmp(mpp_force, "0"))
+        mpp = 0;
+    else if (mpp_force && !strcmp(mpp_force, "1") && gpu.tensorOpsEnabled)
+        mpp = 1;
+    pass->mpp = mpp;
+    const h3_gpu_dtype copy_dtype = mpp ? H3_GPU_F16 : H3_GPU_F32;
+    size_t copy_elements = pass->rows * (pass->members ? pass->members : 1) *
+                           128;
+    pass->copy_query = h3_gpu_tensor_new(opaque, copy_elements, copy_dtype);
+    pass->copy_key = h3_gpu_tensor_new(opaque, copy_elements, copy_dtype);
+    pass->copy_value = h3_gpu_tensor_new(opaque, copy_elements, copy_dtype);
+    pass->attended = h3_gpu_tensor_new(opaque, copy_elements, H3_GPU_F32);
+    size_t video = pass->video ? pass->video : 1;
+    size_t members = pass->members ? pass->members : 1;
+    size_t small = pass->small ? pass->small : 1;
+    pass->pooled_queries =
+        h3_gpu_tensor_new(opaque, members * video * 3 * 128, H3_GPU_F32);
+    pass->pooled_keys =
+        h3_gpu_tensor_new(opaque, members * video * 3 * 128, H3_GPU_F32);
+    pass->projected_queries =
+        h3_gpu_tensor_new(opaque, members * video * 128, H3_GPU_F32);
+    pass->projected_keys =
+        h3_gpu_tensor_new(opaque, members * video * 128, H3_GPU_F32);
+    pass->routes =
+        h3_gpu_tensor_new(opaque, members * small * small, H3_GPU_U32);
+    pass->counts = h3_gpu_tensor_new(opaque, members * small, H3_GPU_U32);
+    pass->kept = h3_gpu_tensor_new(opaque, 1, H3_GPU_U32);
+    if (!pass->copy_query || !pass->copy_key || !pass->copy_value ||
+        !pass->attended || !pass->pooled_queries || !pass->pooled_keys ||
+        !pass->projected_queries || !pass->projected_keys || !pass->routes ||
+        !pass->counts || !pass->kept) {
+        h3_gpu_set_error(gpu, @"cannot allocate Veda scratch");
+        goto fail;
+    }
+    h3_gpu_zero(opaque, pass->kept, 1, sizeof(uint32_t));
+    return pass;
+
+oom:
+    h3_gpu_set_error(gpu, @"out of memory building the Veda pass");
+fail:
+    h3_veda_gpu_pass_free(pass);
+    if (error && error_size && !error[0]) {
+        const char *message = gpu.lastError.UTF8String;
+        snprintf(error, error_size, "%s", message ? message
+                                                  : "Veda pass failed");
+    }
+    return NULL;
+}
+
+void h3_veda_gpu_pass_free(h3_veda_gpu_pass *opaque) {
+    if (!opaque) return;
+    h3_veda_gpu_pass *pass = (h3_veda_gpu_pass *)opaque;
+    for (uint32_t layer = 0; layer < pass->layers; layer++) {
+        for (size_t index = 0; index < pass->group_counts[layer]; index++)
+            veda_group_free(&pass->groups[layer][index]);
+        free(pass->groups[layer]);
+    }
+    free(pass->groups);
+    free(pass->group_counts);
+    for (size_t index = 0; index < pass->shape_count; index++)
+        veda_shape_free(&pass->shapes[index]);
+    free(pass->shapes);
+    h3_veda_plan_choice_free(&pass->choice);
+    h3_gpu_tensor_free(pass->query_weights);
+    h3_gpu_tensor_free(pass->key_weights);
+    h3_gpu_tensor_free(pass->query_scales);
+    h3_gpu_tensor_free(pass->key_scales);
+    h3_gpu_tensor_free(pass->copy_query);
+    h3_gpu_tensor_free(pass->copy_key);
+    h3_gpu_tensor_free(pass->copy_value);
+    h3_gpu_tensor_free(pass->attended);
+    h3_gpu_tensor_free(pass->pooled_queries);
+    h3_gpu_tensor_free(pass->pooled_keys);
+    h3_gpu_tensor_free(pass->projected_queries);
+    h3_gpu_tensor_free(pass->projected_keys);
+    h3_gpu_tensor_free(pass->routes);
+    h3_gpu_tensor_free(pass->counts);
+    h3_gpu_tensor_free(pass->kept);
+    free(pass);
+}
+
+int h3_veda_gpu_pass_read_kept(h3_veda_gpu_pass *opaque, uint32_t *kept) {
+    if (!opaque || !kept) return 0;
+    *kept = *(uint32_t *)TENSOR(opaque->kept).buffer.contents;
+    return 1;
+}
+
+int h3_veda_gpu_pass_read_kept_slots(h3_veda_gpu_pass *opaque,
+                                     uint32_t *kept, uint64_t *possible) {
+    if (!h3_veda_gpu_pass_read_kept(opaque, kept)) return 0;
+    if (possible) *possible = opaque->possible;
+    return 1;
+}
+
+const char *h3_veda_gpu_pass_plan_name(const h3_veda_gpu_pass *pass) {
+    return pass ? pass->choice.plan.name : NULL;
+}
+
+int h3_veda_gpu_pass_plan_exact(const h3_veda_gpu_pass *pass) {
+    return pass ? pass->choice.exact : 0;
+}
+
+int h3_veda_gpu_pass_uses_mpp(const h3_veda_gpu_pass *pass) {
+    return pass ? pass->mpp : 0;
+}
+
+void h3_veda_gpu_pass_plan_grid(const h3_veda_gpu_pass *pass,
+                                uint32_t grid[3]) {
+    if (pass && grid) memcpy(grid, pass->choice.plan.grid, sizeof(grid[0]) * 3);
+}
+
+/* Debug: copy the route counts of the last attend to the host. */
+int h3_veda_gpu_pass_debug_counts(h3_veda_gpu_pass *opaque,
+                                  uint32_t *counts, size_t count) {
+    if (!opaque || !counts) return 0;
+    size_t have = TENSOR(opaque->counts).elements;
+    if (count > have) count = have;
+    memcpy(counts, TENSOR(opaque->counts).buffer.contents,
+           count * sizeof(uint32_t));
+    return (int)count;
+}
+
+void h3_veda_gpu_pass_reset_kept(h3_veda_gpu_pass *opaque) {
+    if (!opaque) return;
+    memset(TENSOR(opaque->kept).buffer.contents, 0, sizeof(uint32_t));
+}
+
+typedef struct {
+    uint32_t rows, heads, members, input_offset, output_offset, type,
+        output_type;
+} veda_gather_params;
+
+typedef struct {
+    uint32_t rows, heads, members, type;
+} veda_scatter_params;
+
+typedef struct {
+    uint32_t video, members, half;
+} veda_pool_params;
+
+typedef struct {
+    uint32_t video, members, layer, heads;
+} veda_project_params;
+
+typedef struct {
+    uint32_t tiles, video, reference;
+    uint32_t scale_bits;
+} veda_select_params;
+
+typedef struct {
+    uint32_t tiles, heads;
+    uint32_t scale_log2_bits;
+} veda_attention_params;
+
+int h3_veda_gpu_pass_attend(h3_veda_gpu_pass *opaque, h3_gpu *gpu_opaque,
+                            h3_gpu_tensor *output,
+                            const h3_gpu_tensor *query,
+                            const h3_gpu_tensor *key,
+                            const h3_gpu_tensor *value, uint32_t rows,
+                            uint32_t heads, uint32_t layer) {
+    h3_veda_gpu_pass *pass = opaque;
+    H3GPU *gpu = GPU(gpu_opaque);
+    if (!pass || !gpu) return 0;
+    size_t elements = (size_t)rows * heads * 128;
+    if (!h3_gpu_require_elements(gpu, output, elements, @"Veda output") ||
+        !h3_gpu_require_elements(gpu, query, elements, @"Veda query") ||
+        !h3_gpu_require_elements(gpu, key, elements, @"Veda key") ||
+        !h3_gpu_require_elements(gpu, value, elements, @"Veda value")) {
+        return 0;
+    }
+    if (rows != pass->rows || heads != pass->heads || layer >= pass->layers) {
+        h3_gpu_set_error(gpu, @"Veda inputs do not match its sequence");
+        return 0;
+    }
+    /* The gather and scatter kernels convert between the tensor's dtype
+     * (0 FP32, 1 FP16, 2 BF16) and the FP32 the kernels run in. */
+    uint32_t input_type, output_type;
+    switch (TENSOR(query).dtype) {
+        case H3_GPU_F32: input_type = 0; break;
+        case H3_GPU_F16: input_type = 1; break;
+        case H3_GPU_BF16: input_type = 2; break;
+        default:
+            h3_gpu_set_error(gpu, @"Veda attention takes FP32, FP16 or BF16");
+            return 0;
+    }
+    if (TENSOR(key).dtype != TENSOR(query).dtype ||
+        TENSOR(value).dtype != TENSOR(query).dtype) {
+        h3_gpu_set_error(gpu, @"Veda query, key and value must share a dtype");
+        return 0;
+    }
+    switch (TENSOR(output).dtype) {
+        case H3_GPU_F32: output_type = 0; break;
+        case H3_GPU_F16: output_type = 1; break;
+        case H3_GPU_BF16: output_type = 2; break;
+        default:
+            h3_gpu_set_error(gpu, @"Veda attention outputs FP32, FP16 or BF16");
+            return 0;
+    }
+    const float scale = 1.0f / sqrtf(128.0f);
+    const float scale_log2 = scale * 1.4426950408889634f;
+    uint32_t scale_bits, scale_log2_bits;
+    memcpy(&scale_bits, &scale, sizeof(scale_bits));
+    memcpy(&scale_log2_bits, &scale_log2, sizeof(scale_log2_bits));
+    for (size_t index = 0; index < pass->group_counts[layer]; index++) {
+        const veda_group *group = &pass->groups[layer][index];
+        const veda_shape *shape = &pass->shapes[group->shape];
+        const uint32_t members = group->members;
+        /* Each video query tile of 128 can keep at most the video tiles. */
+        pass->possible += (uint64_t)members * shape->video_tiles *
+                          shape->video_tiles;
+        veda_gather_params gather = {rows, heads, members, 0, 0, input_type,
+                                     pass->mpp ? 1u : 0u};
+        veda_scatter_params scatter = {rows, heads, members, output_type};
+        veda_pool_params pool = {(uint32_t)shape->video_tiles, members, 0};
+        veda_project_params project = {
+            (uint32_t)shape->video_tiles, members, layer, heads};
+        veda_select_params select = {
+            (uint32_t)shape->tiles, (uint32_t)shape->video_tiles,
+            (uint32_t)shape->reference_tiles, scale_bits};
+        veda_attention_params attention = {
+            (uint32_t)(2 * shape->tiles), members, scale_log2_bits};
+        uint32_t gather_threads =
+            (uint32_t)(rows * (size_t)members * 128);
+        if (!h3_gpu_dispatch_1d(gpu, @"h3_veda_gather", gather_threads,
+                                ^(id<MTLComputeCommandEncoder> encoder) {
+                                    [encoder setBuffer:TENSOR(query).buffer
+                                                offset:0 atIndex:0];
+                                    [encoder
+                                        setBuffer:TENSOR(pass->copy_query)
+                                            .buffer offset:0 atIndex:1];
+                                    [encoder
+                                        setBuffer:TENSOR(shape->order).buffer
+                                            offset:0 atIndex:2];
+                                    [encoder
+                                        setBuffer:TENSOR(group->heads).buffer
+                                            offset:0 atIndex:3];
+                                    [encoder setBytes:&gather
+                                              length:sizeof(gather)
+                                              atIndex:4];
+                                }) ||
+            !h3_gpu_dispatch_1d(gpu, @"h3_veda_gather", gather_threads,
+                                ^(id<MTLComputeCommandEncoder> encoder) {
+                                    [encoder setBuffer:TENSOR(key).buffer
+                                                offset:0 atIndex:0];
+                                    [encoder
+                                        setBuffer:TENSOR(pass->copy_key)
+                                            .buffer offset:0 atIndex:1];
+                                    [encoder
+                                        setBuffer:TENSOR(shape->order).buffer
+                                            offset:0 atIndex:2];
+                                    [encoder
+                                        setBuffer:TENSOR(group->heads).buffer
+                                            offset:0 atIndex:3];
+                                    [encoder setBytes:&gather
+                                              length:sizeof(gather)
+                                              atIndex:4];
+                                }) ||
+            !h3_gpu_dispatch_1d(gpu, @"h3_veda_gather", gather_threads,
+                                ^(id<MTLComputeCommandEncoder> encoder) {
+                                    [encoder setBuffer:TENSOR(value).buffer
+                                                offset:0 atIndex:0];
+                                    [encoder
+                                        setBuffer:TENSOR(pass->copy_value)
+                                            .buffer offset:0 atIndex:1];
+                                    [encoder
+                                        setBuffer:TENSOR(shape->order).buffer
+                                            offset:0 atIndex:2];
+                                    [encoder
+                                        setBuffer:TENSOR(group->heads).buffer
+                                            offset:0 atIndex:3];
+                                    [encoder setBytes:&gather
+                                              length:sizeof(gather)
+                                              atIndex:4];
+                                }) ||
+            !h3_gpu_dispatch_custom(
+                gpu, @"h3_veda_pool",
+                /* dispatchThreads counts threads: 256 per threadgroup. */
+                MTLSizeMake((NSUInteger)(shape->video_tiles *
+                                         ((members + 1) / 2) * 256), 1, 1),
+                MTLSizeMake(256, 1, 1),
+                ^(id<MTLComputeCommandEncoder> encoder) {
+                    [encoder setBuffer:TENSOR(pass->copy_query).buffer
+                                offset:0 atIndex:0];
+                    [encoder setBuffer:TENSOR(pass->copy_key).buffer
+                                offset:0 atIndex:1];
+                    [encoder setBuffer:TENSOR(shape->starts).buffer
+                                offset:0 atIndex:2];
+                    [encoder setBuffer:TENSOR(shape->lengths).buffer
+                                offset:0 atIndex:3];
+                    [encoder setBuffer:TENSOR(pass->pooled_queries).buffer
+                                offset:0 atIndex:4];
+                    [encoder setBuffer:TENSOR(pass->pooled_keys).buffer
+                                offset:0 atIndex:5];
+                    [encoder setBytes:&pool length:sizeof(pool) atIndex:6];
+                }) ||
+            !h3_gpu_dispatch_custom(
+                gpu, @"h3_veda_project",
+                MTLSizeMake((NSUInteger)(members *
+                                         ((shape->video_tiles + 7) / 8) *
+                                         256), 1, 1),
+                MTLSizeMake(256, 1, 1),
+                ^(id<MTLComputeCommandEncoder> encoder) {
+                    [encoder
+                        setBuffer:TENSOR(pass->pooled_queries).buffer
+                            offset:0 atIndex:0];
+                    [encoder setBuffer:TENSOR(pass->query_weights).buffer
+                                offset:0 atIndex:1];
+                    [encoder setBuffer:TENSOR(pass->query_scales).buffer
+                                offset:0 atIndex:2];
+                    [encoder setBuffer:TENSOR(group->heads).buffer
+                                offset:0 atIndex:3];
+                    [encoder
+                        setBuffer:TENSOR(pass->projected_queries).buffer
+                            offset:0 atIndex:4];
+                    [encoder setBytes:&project length:sizeof(project)
+                                atIndex:5];
+                }) ||
+            !h3_gpu_dispatch_custom(
+                gpu, @"h3_veda_project",
+                MTLSizeMake((NSUInteger)(members *
+                                         ((shape->video_tiles + 7) / 8) *
+                                         256), 1, 1),
+                MTLSizeMake(256, 1, 1),
+                ^(id<MTLComputeCommandEncoder> encoder) {
+                    [encoder
+                        setBuffer:TENSOR(pass->pooled_keys).buffer
+                            offset:0 atIndex:0];
+                    [encoder setBuffer:TENSOR(pass->key_weights).buffer
+                                offset:0 atIndex:1];
+                    [encoder setBuffer:TENSOR(pass->key_scales).buffer
+                                offset:0 atIndex:2];
+                    [encoder setBuffer:TENSOR(group->heads).buffer
+                                offset:0 atIndex:3];
+                    [encoder
+                        setBuffer:TENSOR(pass->projected_keys).buffer
+                            offset:0 atIndex:4];
+                    [encoder setBytes:&project length:sizeof(project)
+                                atIndex:5];
+                }) ||
+            !h3_gpu_dispatch_custom(
+                gpu, @"h3_veda_select",
+                MTLSizeMake((NSUInteger)(shape->tiles * members * 256), 1, 1),
+                MTLSizeMake(256, 1, 1),
+                ^(id<MTLComputeCommandEncoder> encoder) {
+                    [encoder
+                        setBuffer:TENSOR(pass->projected_queries).buffer
+                            offset:0 atIndex:0];
+                    [encoder
+                        setBuffer:TENSOR(pass->projected_keys).buffer
+                            offset:0 atIndex:1];
+                    [encoder setBuffer:TENSOR(shape->lengths).buffer
+                                offset:0 atIndex:2];
+                    [encoder setBuffer:TENSOR(shape->allowed).buffer
+                                offset:0 atIndex:3];
+                    [encoder setBuffer:TENSOR(pass->routes).buffer
+                                offset:0 atIndex:4];
+                    [encoder setBuffer:TENSOR(pass->counts).buffer
+                                offset:0 atIndex:5];
+                    [encoder setBuffer:TENSOR(pass->kept).buffer
+                                offset:0 atIndex:6];
+                    [encoder setBytes:&select length:sizeof(select)
+                                atIndex:7];
+                }) ||
+            !(pass->mpp
+                  ? h3_gpu_dispatch_custom(
+                        gpu, @"h3_attention_sparse_128_mpp",
+                        MTLSizeMake(
+                            (NSUInteger)(2 * shape->tiles * members * 128),
+                            1, 1),
+                        MTLSizeMake(128, 1, 1),
+                        ^(id<MTLComputeCommandEncoder> encoder) {
+                            [encoder setBuffer:TENSOR(pass->copy_query).buffer
+                                        offset:0 atIndex:0];
+                            [encoder setBuffer:TENSOR(pass->copy_key).buffer
+                                        offset:0 atIndex:1];
+                            [encoder setBuffer:TENSOR(pass->copy_value)
+                                        .buffer offset:0 atIndex:2];
+                            [encoder setBuffer:TENSOR(pass->attended).buffer
+                                        offset:0 atIndex:3];
+                            [encoder setBuffer:TENSOR(shape->small_starts)
+                                        .buffer offset:0 atIndex:4];
+                            [encoder setBuffer:TENSOR(shape->small_lengths)
+                                        .buffer offset:0 atIndex:5];
+                            [encoder
+                                setBuffer:TENSOR(pass->routes).buffer
+                                    offset:0 atIndex:6];
+                            [encoder
+                                setBuffer:TENSOR(pass->counts).buffer
+                                    offset:0 atIndex:7];
+                            [encoder setBytes:&attention
+                                        length:sizeof(attention)
+                                        atIndex:8];
+                        })
+                  : h3_gpu_dispatch_custom(
+                        gpu, @"h3_attention_sparse_128",
+                        MTLSizeMake(
+                            (NSUInteger)(2 * shape->tiles * members * 8 *
+                                         256),
+                            1, 1),
+                        MTLSizeMake(256, 1, 1),
+                        ^(id<MTLComputeCommandEncoder> encoder) {
+                            [encoder setBuffer:TENSOR(pass->copy_query).buffer
+                                        offset:0 atIndex:0];
+                            [encoder setBuffer:TENSOR(pass->copy_key).buffer
+                                        offset:0 atIndex:1];
+                            [encoder setBuffer:TENSOR(pass->copy_value)
+                                        .buffer offset:0 atIndex:2];
+                            [encoder setBuffer:TENSOR(pass->attended).buffer
+                                        offset:0 atIndex:3];
+                            [encoder setBuffer:TENSOR(shape->small_starts)
+                                        .buffer offset:0 atIndex:4];
+                            [encoder setBuffer:TENSOR(shape->small_lengths)
+                                        .buffer offset:0 atIndex:5];
+                            [encoder
+                                setBuffer:TENSOR(pass->routes).buffer
+                                    offset:0 atIndex:6];
+                            [encoder
+                                setBuffer:TENSOR(pass->counts).buffer
+                                    offset:0 atIndex:7];
+                            [encoder setBytes:&attention
+                                        length:sizeof(attention)
+                                        atIndex:8];
+                        })) ||
+            !h3_gpu_dispatch_1d(gpu, @"h3_veda_scatter",
+                                (uint32_t)(rows * (size_t)members * 128),
+                                ^(id<MTLComputeCommandEncoder> encoder) {
+                                    [encoder setBuffer:TENSOR(pass->attended)
+                                            .buffer offset:0 atIndex:0];
+                                    [encoder setBuffer:TENSOR(output).buffer
+                                                offset:0 atIndex:1];
+                                    [encoder
+                                        setBuffer:TENSOR(shape->order).buffer
+                                            offset:0 atIndex:2];
+                                    [encoder
+                                        setBuffer:TENSOR(group->heads).buffer
+                                            offset:0 atIndex:3];
+                                    [encoder setBytes:&scatter
+                                              length:sizeof(scatter)
+                                              atIndex:4];
+                                })) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Sol-Attn block-sparse attention                                     */
+
+struct h3_sol_gpu_pass {
+    H3GPU *gpu;
+    size_t rows;
+    size_t tiles;
+    uint32_t heads;
+    float tau;
+    h3_sol_plan plan;
+    h3_gpu_tensor *starts, *lengths;
+    h3_gpu_tensor *pooled_queries, *pooled_keys, *pooled_values;
+    h3_gpu_tensor *key_mean, *key_variance;
+    h3_gpu_tensor *routes, *counts, *tails, *routed;
+    uint64_t slots; /* (head, query block, key block) slots the routes
+                     * covered, accumulated per attend on the host. */
+};
+
+typedef struct {
+    uint32_t tiles, heads, type;
+} sol_pool_params;
+
+typedef struct {
+    uint32_t tiles, heads;
+} sol_center_params;
+
+typedef struct {
+    uint32_t tiles, heads, tau_bits, scale_log2_bits, key_sink_start,
+        key_sink_end, query_sink_start, query_sink_end;
+} sol_route_params;
+
+typedef struct {
+    uint32_t tiles, heads, scale_log2_bits, type, output_type;
+} sol_attention_params;
+
+h3_sol_gpu_pass *h3_sol_gpu_pass_create(h3_gpu *opaque,
+                                        const h3_layout *layout, float tau,
+                                        uint32_t heads, char *error,
+                                        size_t error_size) {
+    H3GPU *gpu = GPU(opaque);
+    if (error && error_size) error[0] = '\0';
+    if (!gpu || !layout || !heads || !(tau > 0.0f) || !isfinite(tau)) {
+        if (error && error_size)
+            snprintf(error, error_size, "no Sol-Attn GPU context");
+        return NULL;
+    }
+    h3_sol_gpu_pass *pass = calloc(1, sizeof(*pass));
+    if (!pass) {
+        if (error && error_size) snprintf(error, error_size, "out of memory");
+        return NULL;
+    }
+    pass->gpu = gpu;
+    pass->heads = heads;
+    pass->tau = tau;
+    char detail[256];
+    if (!h3_sol_plan_build(layout, &pass->plan, detail, sizeof(detail))) {
+        if (error && error_size) snprintf(error, error_size, "%s", detail);
+        free(pass);
+        return NULL;
+    }
+    pass->rows = pass->plan.tokens;
+    pass->tiles = pass->plan.blocks;
+    uint32_t *starts = malloc(pass->tiles * sizeof(*starts));
+    uint32_t *lengths = malloc(pass->tiles * sizeof(*lengths));
+    if (!starts || !lengths) goto oom;
+    for (size_t block = 0; block < pass->tiles; block++) {
+        starts[block] = (uint32_t)pass->plan.starts[block];
+        lengths[block] = (uint32_t)pass->plan.lengths[block];
+    }
+    pass->starts = veda_upload_u32(gpu, starts, pass->tiles);
+    pass->lengths = veda_upload_u32(gpu, lengths, pass->tiles);
+    free(starts);
+    free(lengths);
+    size_t pooled = (size_t)heads * pass->tiles * 128;
+    pass->pooled_queries = h3_gpu_tensor_new(opaque, pooled, H3_GPU_F32);
+    pass->pooled_keys = h3_gpu_tensor_new(opaque, pooled, H3_GPU_F32);
+    pass->pooled_values = h3_gpu_tensor_new(opaque, pooled, H3_GPU_F32);
+    pass->key_mean =
+        h3_gpu_tensor_new(opaque, (size_t)heads * 128, H3_GPU_F32);
+    pass->key_variance =
+        h3_gpu_tensor_new(opaque, (size_t)heads * 128, H3_GPU_F32);
+    /* The routes are ushorts the kernel writes over a byte-typed buffer. */
+    pass->routes = h3_gpu_tensor_new(opaque,
+                                     (size_t)heads * pass->tiles *
+                                         pass->tiles * 2,
+                                     H3_GPU_I8);
+    pass->counts =
+        h3_gpu_tensor_new(opaque, (size_t)heads * pass->tiles, H3_GPU_U32);
+    pass->tails =
+        h3_gpu_tensor_new(opaque, (size_t)heads * pass->tiles * 130,
+                          H3_GPU_F32);
+    /* One u32 counter per head; the host sums them. */
+    pass->routed = h3_gpu_tensor_new(opaque, heads, H3_GPU_U32);
+    if (!pass->starts || !pass->lengths || !pass->pooled_queries ||
+        !pass->pooled_keys || !pass->pooled_values || !pass->key_mean ||
+        !pass->key_variance || !pass->routes || !pass->counts ||
+        !pass->tails || !pass->routed) {
+        h3_gpu_set_error(gpu, @"cannot allocate Sol-Attn scratch");
+        goto fail;
+    }
+    h3_gpu_zero(opaque, pass->routed, heads, sizeof(uint32_t));
+    return pass;
+
+oom:
+    h3_gpu_set_error(gpu, @"out of memory building the Sol-Attn pass");
+fail:
+    h3_sol_gpu_pass_free(pass);
+    if (error && error_size && !error[0]) {
+        const char *message = gpu.lastError.UTF8String;
+        snprintf(error, error_size, "%s", message ? message
+                                                  : "Sol-Attn pass failed");
+    }
+    return NULL;
+}
+
+void h3_sol_gpu_pass_free(h3_sol_gpu_pass *opaque) {
+    if (!opaque) return;
+    h3_sol_gpu_pass *pass = (h3_sol_gpu_pass *)opaque;
+    h3_sol_plan_free(&pass->plan);
+    h3_gpu_tensor_free(pass->starts);
+    h3_gpu_tensor_free(pass->lengths);
+    h3_gpu_tensor_free(pass->pooled_queries);
+    h3_gpu_tensor_free(pass->pooled_keys);
+    h3_gpu_tensor_free(pass->pooled_values);
+    h3_gpu_tensor_free(pass->key_mean);
+    h3_gpu_tensor_free(pass->key_variance);
+    h3_gpu_tensor_free(pass->routes);
+    h3_gpu_tensor_free(pass->counts);
+    h3_gpu_tensor_free(pass->tails);
+    h3_gpu_tensor_free(pass->routed);
+    free(pass);
+}
+
+int h3_sol_gpu_pass_attend(h3_sol_gpu_pass *opaque, h3_gpu *gpu_opaque,
+                           h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t rows,
+                           uint32_t heads) {
+    h3_sol_gpu_pass *pass = opaque;
+    H3GPU *gpu = GPU(gpu_opaque);
+    if (!pass || !gpu) return 0;
+    size_t elements = (size_t)rows * heads * 128;
+    if (!h3_gpu_require_elements(gpu, output, elements, @"Sol output") ||
+        !h3_gpu_require_elements(gpu, query, elements, @"Sol query") ||
+        !h3_gpu_require_elements(gpu, key, elements, @"Sol key") ||
+        !h3_gpu_require_elements(gpu, value, elements, @"Sol value")) {
+        return 0;
+    }
+    if (rows != pass->rows || heads != pass->heads) {
+        h3_gpu_set_error(gpu, @"Sol inputs do not match its sequence");
+        return 0;
+    }
+    uint32_t input_type, output_type;
+    switch (TENSOR(query).dtype) {
+        case H3_GPU_F32: input_type = 0; break;
+        case H3_GPU_F16: input_type = 1; break;
+        case H3_GPU_BF16: input_type = 2; break;
+        default:
+            h3_gpu_set_error(gpu, @"Sol attention takes FP32, FP16 or BF16");
+            return 0;
+    }
+    if (TENSOR(key).dtype != TENSOR(query).dtype ||
+        TENSOR(value).dtype != TENSOR(query).dtype) {
+        h3_gpu_set_error(gpu, @"Sol query, key and value must share a dtype");
+        return 0;
+    }
+    switch (TENSOR(output).dtype) {
+        case H3_GPU_F32: output_type = 0; break;
+        case H3_GPU_F16: output_type = 1; break;
+        case H3_GPU_BF16: output_type = 2; break;
+        default:
+            h3_gpu_set_error(gpu, @"Sol attention outputs FP32, FP16 or BF16");
+            return 0;
+    }
+    const float scale = 1.0f / sqrtf(128.0f);
+    const float scale_log2 = scale * 1.4426950408889634f;
+    uint32_t tau_bits, scale_log2_bits;
+    memcpy(&tau_bits, &pass->tau, sizeof(tau_bits));
+    memcpy(&scale_log2_bits, &scale_log2, sizeof(scale_log2_bits));
+    const uint32_t tiles = (uint32_t)pass->tiles;
+    sol_pool_params pool = {tiles, heads, input_type};
+    sol_center_params center = {tiles, heads};
+    sol_route_params route = {
+        tiles, heads, tau_bits, scale_log2_bits,
+        (uint32_t)pass->plan.sinks.key_start,
+        (uint32_t)pass->plan.sinks.key_stop,
+        (uint32_t)pass->plan.sinks.query_start,
+        (uint32_t)pass->plan.sinks.query_stop};
+    sol_attention_params attention = {tiles, heads, scale_log2_bits,
+                                      input_type, output_type};
+    /* dispatchThreads counts threads: 256 per threadgroup. */
+    if (!h3_gpu_dispatch_custom(
+            gpu, @"h3_sol_pool",
+            MTLSizeMake((NSUInteger)(tiles * ((heads + 1) / 2) * 256), 1, 1),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(pass->starts).buffer offset:0
+                                               atIndex:3];
+                [encoder setBuffer:TENSOR(pass->lengths).buffer offset:0
+                                               atIndex:4];
+                [encoder setBuffer:TENSOR(pass->pooled_queries).buffer
+                             offset:0 atIndex:5];
+                [encoder setBuffer:TENSOR(pass->pooled_keys).buffer
+                             offset:0 atIndex:6];
+                [encoder setBuffer:TENSOR(pass->pooled_values).buffer
+                             offset:0 atIndex:7];
+                [encoder setBytes:&pool length:sizeof(pool) atIndex:8];
+            }) ||
+        !h3_gpu_dispatch_custom(
+            gpu, @"h3_sol_center_keys",
+            MTLSizeMake((NSUInteger)(((heads + 1) / 2) * 256), 1, 1),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(pass->pooled_keys).buffer
+                             offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(pass->key_mean).buffer offset:0
+                                               atIndex:1];
+                [encoder setBuffer:TENSOR(pass->key_variance).buffer
+                             offset:0 atIndex:2];
+                [encoder setBytes:&center length:sizeof(center) atIndex:3];
+            }) ||
+        !h3_gpu_dispatch_custom(
+            gpu, @"h3_sol_route",
+            MTLSizeMake((NSUInteger)(tiles * heads * 256), 1, 1),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(pass->pooled_queries).buffer
+                             offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(pass->pooled_keys).buffer
+                             offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(pass->pooled_values).buffer
+                             offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(pass->key_variance).buffer
+                             offset:0 atIndex:3];
+                [encoder setBuffer:TENSOR(pass->lengths).buffer offset:0
+                                               atIndex:4];
+                [encoder setBuffer:TENSOR(pass->routes).buffer offset:0
+                                               atIndex:5];
+                [encoder setBuffer:TENSOR(pass->counts).buffer offset:0
+                                               atIndex:6];
+                [encoder setBuffer:TENSOR(pass->tails).buffer offset:0
+                                               atIndex:7];
+                [encoder setBuffer:TENSOR(pass->routed).buffer offset:0
+                                               atIndex:8];
+                [encoder setBytes:&route length:sizeof(route) atIndex:9];
+            }) ||
+        !h3_gpu_dispatch_custom(
+            gpu, @"h3_sol_attention",
+            MTLSizeMake((NSUInteger)(tiles * heads * 8 * 256), 1, 1),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+                [encoder setBuffer:TENSOR(pass->starts).buffer offset:0
+                                               atIndex:4];
+                [encoder setBuffer:TENSOR(pass->lengths).buffer offset:0
+                                               atIndex:5];
+                [encoder setBuffer:TENSOR(pass->routes).buffer offset:0
+                                               atIndex:6];
+                [encoder setBuffer:TENSOR(pass->counts).buffer offset:0
+                                               atIndex:7];
+                [encoder setBuffer:TENSOR(pass->tails).buffer offset:0
+                                               atIndex:8];
+                [encoder setBuffer:TENSOR(pass->key_mean).buffer offset:0
+                                               atIndex:9];
+                [encoder setBytes:&attention length:sizeof(attention)
+                                              atIndex:10];
+            })) {
+        return 0;
+    }
+    pass->slots += (uint64_t)heads * pass->tiles * pass->tiles;
+    return 1;
+}
+
+int h3_sol_gpu_pass_read_routed(h3_sol_gpu_pass *opaque, uint64_t *routed,
+                                uint64_t *slots) {
+    if (!opaque || !routed || !slots) return 0;
+    const uint32_t *counts = TENSOR(opaque->routed).buffer.contents;
+    uint64_t total = 0;
+    for (uint32_t head = 0; head < opaque->heads; head++)
+        total += counts[head];
+    *routed = total;
+    *slots = opaque->slots;
+    return 1;
+}
+
+void h3_sol_gpu_pass_reset(h3_sol_gpu_pass *opaque) {
+    if (!opaque) return;
+    memset(TENSOR(opaque->routed).buffer.contents, 0,
+           (size_t)opaque->heads * sizeof(uint32_t));
+    opaque->slots = 0;
+}
+
+float h3_sol_gpu_pass_tau(const h3_sol_gpu_pass *opaque) {
+    return opaque ? opaque->tau : 0.0f;
 }

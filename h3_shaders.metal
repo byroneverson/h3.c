@@ -4978,3 +4978,1005 @@ kernel void h3_qkv_rope_f16(device const half *qkv [[buffer(0)]],
     key[output_index] = half(k0);
     value[output_index] = qkv[v_base + dimension];
 }
+
+/* ------------------------------------------------------------------ */
+/* Veda learned sparse attention (ported from mmh3's ops.metal; see
+ * h3_veda.h and docs/veda-sparse-attention.md). Each group of a layer's
+ * heads that shares a tile shape attends over a copy of their rows in the
+ * shape's tile order, every tile of 128 consecutive and cut into two tiles
+ * of at most 64 for the attention:
+ *
+ * 1. h3_veda_gather: a group's rows in tile order; h3_veda_scatter its
+ *    output back in the packed order after the attention.
+ * 2. h3_veda_pool: per head and video tile, the mean, maximum and minimum
+ *    of the queries and of the keys.
+ * 3. h3_veda_project: the predictor's view of a tile, pooled . P + mean,
+ *    with P the FP8 projection of the layer and head times its scale,
+ *    rounded to BF16 as the predictor runs it.
+ * 4. h3_veda_select: per head and query tile of 128, the scores against
+ *    every video tile and the tiles of 64 it attends as routes for
+ *    h3_attention_sparse_128, the same for the two halves of the tile.
+ */
+
+constant constexpr uint H3_SPARSE_HEAD = 128;
+constant constexpr uint H3_SPARSE_MAX_TILES = 4096;
+constant constexpr uint H3_VEDA_POOLED = 3 * H3_SPARSE_HEAD;
+/* Video tiles one threadgroup of h3_veda_project projects, sharing P. */
+constant constexpr uint H3_VEDA_PROJECT_TILES = 8;
+
+/* A value of an FP32, FP16 or BF16 tensor by element index. */
+inline float h3_veda_load_value(device const uchar *x, uint i, uint type) {
+    if (type == 0)
+        return ((device const float *)x)[i];
+    if (type == 1)
+        return float(((device const half *)x)[i]);
+    return h3_bf16_to_f32(((device const ushort *)x)[i]);
+}
+
+/* One element of an FP32 or FP16 tensor by element index; the gather's
+ * output type, 0 FP32 or 1 FP16 for the matrix-unit attention's copies. */
+inline void h3_veda_store_value(device uchar *x, uint i, uint type,
+                                float value) {
+    if (type == 1)
+        ((device half *)x)[i] = half(value);
+    else
+        ((device float *)x)[i] = value;
+}
+
+/* The sum or the maximum over a threadgroup of eight SIMD groups. */
+template <bool MAXIMUM>
+float h3_veda_group_reduce(float value, threadgroup float *scratch, uint simd,
+                           uint lane) {
+    value = MAXIMUM ? simd_max(value) : simd_sum(value);
+    if (lane == 0)
+        scratch[simd] = value;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float result = scratch[0];
+    for (uint i = 1; i < 8; ++i)
+        result = MAXIMUM ? max(result, scratch[i]) : result + scratch[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return result;
+}
+
+/* scores[t] = (query . pooled[t]) * scale for every tile, a SIMD group a
+ * tile at a time. */
+inline void h3_veda_pooled_scores(threadgroup const float *query,
+                                  device const float *pooled, uint tiles,
+                                  float scale, threadgroup float *scores,
+                                  uint simd, uint lane) {
+    for (uint t = simd; t < tiles; t += 8) {
+        device const float *row = pooled + t * H3_SPARSE_HEAD;
+        float partial = 0;
+        for (uint c = 0; c < H3_SPARSE_HEAD; c += 32)
+            partial += query[lane + c] * row[lane + c];
+        const float score = simd_sum(partial) * scale;
+        if (lane == 0)
+            scores[t] = score;
+    }
+}
+
+/* A float's bits as an unsigned integer of the same order. */
+inline uint h3_veda_ordered_bits(float value) {
+    const uint bits = as_type<uint>(value);
+    return (bits & 0x80000000u) ? ~bits : bits | 0x80000000u;
+}
+
+inline float h3_veda_fp8_e4m3(uchar bits) {
+    const int exponent = (bits >> 3) & 0xF;
+    const float mantissa = float(bits & 7) * 0.125f;
+    const float value = exponent == 0 ? mantissa * 0.015625f
+                                      : ldexp(1.0f + mantissa, exponent - 7);
+    return (bits & 0x80) ? -value : value;
+}
+
+/* Rounds to nearest BF16, ties to even. */
+inline float h3_veda_round_bf16(float value) {
+    const uint bits = as_type<uint>(value);
+    return as_type<float>((bits + 0x7FFFu + ((bits >> 16) & 1)) &
+                          0xFFFF0000u);
+}
+
+/* Rows of tile `tile` of 64 in Veda's tiles of 128. */
+inline uint h3_veda_rows(device const uint *lengths, uint tile) {
+    const uint length = lengths[tile / 2];
+    return tile % 2 == 0 ? min(length, 64u)
+                         : (length > 64 ? length - 64 : 0);
+}
+
+/* Words of a (row, head) of the input, from row p[4] + order[row] and head
+ * group[member], into row p[5] + row and member `member` of the output.
+ * p: rows, heads, members, words, input row offset, output row offset. */
+/* One element of a (row, head) of the input by element index, from row
+ * p[3] + order[row] and head group[member], as FP32 into row p[4] + row
+ * and member `member` of the output. p: rows, heads, members, input row
+ * offset, output row offset, input type (0 FP32, 1 FP16, 2 BF16), output
+ * type (0 FP32, 1 FP16). */
+kernel void h3_veda_gather(device const uchar *x [[buffer(0)]],
+                           device uchar *y [[buffer(1)]],
+                           device const uint *order [[buffer(2)]],
+                           device const uint *group [[buffer(3)]],
+                           constant uint *p [[buffer(4)]],
+                           uint i [[thread_position_in_grid]]) {
+    const uint rows = p[0], heads = p[1], members = p[2];
+    if (i >= rows * members * H3_SPARSE_HEAD)
+        return;
+    const uint word = i % H3_SPARSE_HEAD,
+               member = i / H3_SPARSE_HEAD % members,
+               row = i / (H3_SPARSE_HEAD * members);
+    h3_veda_store_value(
+        y, ((p[4] + row) * members + member) * H3_SPARSE_HEAD + word, p[6],
+        h3_veda_load_value(
+            x, ((p[3] + order[row]) * heads + group[member]) *
+                   H3_SPARSE_HEAD + word,
+            p[5]));
+}
+
+/* The inverse of h3_veda_gather for the attention's FP32 output of heads
+ * of 128, into an FP32, FP16 or BF16 output. p: rows, heads, members,
+ * output type (0 FP32, 1 FP16, 2 BF16). */
+kernel void h3_veda_scatter(device const float *x [[buffer(0)]],
+                            device uchar *y [[buffer(1)]],
+                            device const uint *order [[buffer(2)]],
+                            device const uint *group [[buffer(3)]],
+                            constant uint *p [[buffer(4)]],
+                            uint i [[thread_position_in_grid]]) {
+    const uint rows = p[0], heads = p[1], members = p[2];
+    if (i >= rows * members * H3_SPARSE_HEAD)
+        return;
+    const uint d = i % H3_SPARSE_HEAD,
+               member = i / H3_SPARSE_HEAD % members;
+    const uint row = i / (H3_SPARSE_HEAD * members);
+    const uint at =
+        (order[row] * heads + group[member]) * H3_SPARSE_HEAD + d;
+    const float value = x[i];
+    if (p[3] == 0)
+        ((device float *)y)[at] = value;
+    else if (p[3] == 1)
+        ((device half *)y)[at] = half(value);
+    else
+        ((device ushort *)y)[at] = h3_f32_to_bf16(value);
+}
+
+/* Two heads a threadgroup, a thread a dimension. An empty tile pools to
+ * zeros. p: video tiles, members, whether the inputs are FP16. */
+kernel void h3_veda_pool(device const uchar *q [[buffer(0)]],
+                         device const uchar *k [[buffer(1)]],
+                         device const uint *starts [[buffer(2)]],
+                         device const uint *lengths [[buffer(3)]],
+                         device float *pooled_q [[buffer(4)]],
+                         device float *pooled_k [[buffer(5)]],
+                         constant uint *p [[buffer(6)]],
+                         uint g [[threadgroup_position_in_grid]],
+                         uint tid [[thread_index_in_threadgroup]]) {
+    const uint tiles = p[0], heads = p[1];
+    const uint tile = g % tiles, head = g / tiles * 2 + tid / H3_SPARSE_HEAD;
+    const uint d = tid % H3_SPARSE_HEAD;
+    if (head >= heads)
+        return;
+    const uint start = starts[tile], rows = lengths[tile];
+    float query_sum = 0, query_max = -INFINITY, query_min = INFINITY;
+    float key_sum = 0, key_max = -INFINITY, key_min = INFINITY;
+    for (uint r = 0; r < rows; ++r) {
+        const uint i = ((start + r) * heads + head) * H3_SPARSE_HEAD + d;
+        const float query = h3_veda_load_value(q, i, p[2]),
+                    key = h3_veda_load_value(k, i, p[2]);
+        query_sum += query;
+        query_max = max(query_max, query);
+        query_min = min(query_min, query);
+        key_sum += key;
+        key_max = max(key_max, key);
+        key_min = min(key_min, key);
+    }
+    const uint o = (head * tiles + tile) * H3_VEDA_POOLED + d;
+    const bool empty = rows == 0;
+    pooled_q[o] = empty ? 0 : query_sum / rows;
+    pooled_q[o + H3_SPARSE_HEAD] = empty ? 0 : query_max;
+    pooled_q[o + 2 * H3_SPARSE_HEAD] = empty ? 0 : query_min;
+    pooled_k[o] = empty ? 0 : key_sum / rows;
+    pooled_k[o + H3_SPARSE_HEAD] = empty ? 0 : key_max;
+    pooled_k[o + 2 * H3_SPARSE_HEAD] = empty ? 0 : key_min;
+}
+
+/* A threadgroup H3_VEDA_PROJECT_TILES tiles of one head, a thread a
+ * dimension of half of them. `weights` holds every layer's P,
+ * [layers, heads, 384, 128], and `scales` their [layers, heads].
+ * p: video tiles, members, layer, heads. */
+kernel void h3_veda_project(device const float *pooled [[buffer(0)]],
+                            device const uchar *weights [[buffer(1)]],
+                            device const float *scales [[buffer(2)]],
+                            device const uint *group [[buffer(3)]],
+                            device float *out [[buffer(4)]],
+                            constant uint *p [[buffer(5)]],
+                            uint g [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint HALF = H3_VEDA_PROJECT_TILES / 2;
+    threadgroup float tiles[H3_VEDA_PROJECT_TILES * H3_VEDA_POOLED];
+    const uint count = p[0],
+               blocks = (count + H3_VEDA_PROJECT_TILES - 1) /
+                        H3_VEDA_PROJECT_TILES;
+    const uint member = g / blocks, first = g % blocks * H3_VEDA_PROJECT_TILES;
+    const uint head = p[2] * p[3] + group[member];
+    for (uint i = tid; i < H3_VEDA_PROJECT_TILES * H3_VEDA_POOLED;
+         i += 256) {
+        const uint tile = first + i / H3_VEDA_POOLED;
+        tiles[i] = tile < count
+                       ? pooled[(member * count + tile) * H3_VEDA_POOLED +
+                                i % H3_VEDA_POOLED]
+                       : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint d = tid % H3_SPARSE_HEAD, half_index = tid / H3_SPARSE_HEAD;
+    threadgroup const float *mine =
+        tiles + half_index * HALF * H3_VEDA_POOLED;
+    device const uchar *column =
+        weights + head * H3_VEDA_POOLED * H3_SPARSE_HEAD + d;
+    const float scale = scales[head];
+    float sums[HALF] = {};
+    for (uint row = 0; row < H3_VEDA_POOLED; ++row) {
+        const float weight = h3_veda_round_bf16(
+            h3_veda_fp8_e4m3(column[row * H3_SPARSE_HEAD]) * scale);
+        for (uint t = 0; t < HALF; ++t)
+            sums[t] += mine[t * H3_VEDA_POOLED + row] * weight;
+    }
+    for (uint t = 0; t < HALF; ++t) {
+        const uint tile = first + half_index * HALF + t;
+        if (tile < count)
+            out[(member * count + tile) * H3_SPARSE_HEAD + d] =
+                sums[t] + mine[t * H3_VEDA_POOLED + d];
+    }
+}
+
+/* A threadgroup a query tile of 128 of one head. A video query tile keeps,
+ * of each column block, the allowed number of tiles of the highest scores,
+ * its own tile first and ties going to the lower tile, and never an empty
+ * tile; then every global tile. A global query tile keeps all.
+ * `allowed` holds each video query tile's count for the reference block and
+ * the generated block, and `kept` gathers how many video tiles the query
+ * tiles kept.
+ * p: tiles, video tiles, reference tiles, scale (bits). */
+kernel void h3_veda_select(
+    device const float *queries [[buffer(0)]],
+    device const float *keys [[buffer(1)]],
+    device const uint *lengths [[buffer(2)]],
+    device const uint *allowed [[buffer(3)]],
+    device ushort *routes [[buffer(4)]], device uint *counts [[buffer(5)]],
+    device atomic_uint *kept [[buffer(6)]], constant uint *p [[buffer(7)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[H3_SPARSE_MAX_TILES];
+    threadgroup bool chosen[H3_SPARSE_MAX_TILES];
+    threadgroup float pooled[H3_SPARSE_HEAD], scratch[8];
+    const uint tiles = p[0], video = p[1], reference = p[2];
+    const float scale = as_type<float>(p[3]);
+    const uint query = g % tiles, head = g / tiles, small = 2 * tiles;
+    const uint row = head * small + 2 * query;
+    const bool global = query >= video;
+
+    if (!global) {
+        if (tid < H3_SPARSE_HEAD)
+            pooled[tid] = queries[(head * video + query) * H3_SPARSE_HEAD +
+                                  tid];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        h3_veda_pooled_scores(pooled,
+                              keys + head * video * H3_SPARSE_HEAD, video,
+                              scale, scores, simd, lane);
+        for (uint t = tid; t < video; t += 256)
+            chosen[t] = false;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint block = reference == 0 ? 1 : 0; block < 2; ++block) {
+            const uint start = block == 0 ? 0 : reference,
+                       end = block == 0 ? reference : video;
+            /* The kept-th largest candidate score, a bit at a time from the
+             * top. */
+            float candidates = 0;
+            for (uint t = start + tid; t < end; t += 256)
+                candidates += t == query || lengths[t] > 0;
+            const uint total =
+                uint(h3_veda_group_reduce<false>(candidates, scratch, simd,
+                                                 lane));
+            const uint count = min(allowed[query * 2 + block], total);
+            uint threshold = 0, ties = count;
+            for (int bit = 31; bit >= 0 && count > 0; --bit) {
+                const uint high = bit == 31 ? 0u : ~0u << (bit + 1);
+                float ones = 0;
+                for (uint t = start + tid; t < end; t += 256) {
+                    if (t != query && lengths[t] == 0)
+                        continue;
+                    const uint bits = h3_veda_ordered_bits(
+                        t == query ? INFINITY : scores[t]);
+                    ones += (bits & high) == threshold &&
+                            ((bits >> bit) & 1u);
+                }
+                const uint above =
+                    uint(h3_veda_group_reduce<false>(ones, scratch, simd,
+                                                     lane));
+                if (above >= ties)
+                    threshold |= 1u << bit;
+                else
+                    ties -= above;
+            }
+            if (simd == 0 && count > 0) {
+                uint seen = 0;
+                for (uint first = start; first < end; first += 32) {
+                    const uint t = first + lane;
+                    const bool candidate =
+                        t < end && (t == query || lengths[t] > 0);
+                    const uint bits = candidate
+                                          ? h3_veda_ordered_bits(
+                                                t == query ? INFINITY
+                                                           : scores[t])
+                                          : 0;
+                    const uint tie = candidate && bits == threshold;
+                    const uint rank = seen + simd_prefix_exclusive_sum(tie);
+                    seen += simd_sum(tie);
+                    if (candidate &&
+                        (bits > threshold || (tie && rank < ties)))
+                        chosen[t] = true;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    if (simd == 0) {
+        device ushort *route = routes + row * small, *twin = route + small;
+        uint count = 0, video_count = 0;
+        for (uint first = 0; first < small; first += 32) {
+            const uint t = first + lane, tile = t / 2;
+            const bool live = t < small && h3_veda_rows(lengths, t) > 0;
+            const uint flag =
+                live && (global || tile >= video || chosen[tile]);
+            const uint before = simd_prefix_exclusive_sum(flag);
+            if (flag) {
+                route[count + before] = ushort(t);
+                twin[count + before] = ushort(t);
+            }
+            count += simd_sum(flag);
+            if (!global)
+                video_count += simd_sum(
+                    uint(t < small && t % 2 == 0 && tile < video &&
+                         chosen[tile]));
+        }
+        if (lane == 0) {
+            counts[row] = count;
+            counts[row + 1] = count;
+            if (!global)
+                atomic_fetch_add_explicit(kept, video_count,
+                                          memory_order_relaxed);
+        }
+    }
+}
+
+/* The attention of the tiles of 64 in FP32: eight queries of one tile
+ * share each key tile, a SIMD group a query. p: tiles, heads, the scale in
+ * log2 units (bits). */
+kernel void h3_attention_sparse_128(
+    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]], device float *o [[buffer(3)]],
+    device const uint *starts [[buffer(4)]],
+    device const uint *lengths [[buffer(5)]],
+    device const ushort *routes [[buffer(6)]],
+    device const uint *counts [[buffer(7)]], constant uint *p [[buffer(8)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint TILE = 16, D = H3_SPARSE_HEAD, PARTS = D / 32;
+    threadgroup float keys[TILE * D], values[TILE * D];
+    const uint tiles = p[0], heads = p[1];
+    const float scale_log2 = as_type<float>(p[2]);
+    const uint head = g / (tiles * 8), tile = g / 8 % tiles,
+               row = head * tiles + tile;
+    const uint r = g % 8 * 8 + simd, token = starts[tile] + r;
+    const bool live = r < lengths[tile];
+
+    float query[PARTS], acc[PARTS];
+    for (uint c = 0; c < PARTS; ++c) {
+        query[c] = live ? q[(token * heads + head) * D + lane + c * 32] : 0;
+        acc[c] = 0;
+    }
+
+    float maximum = -INFINITY, total = 0;
+    device const ushort *route = routes + row * tiles;
+    for (uint entry = 0; entry < counts[row]; ++entry) {
+        const uint first = starts[route[entry]], rows = lengths[route[entry]];
+        for (uint base = 0; base < rows; base += TILE) {
+            const uint length = min(TILE, rows - base);
+            for (uint i = tid; i < length * D; i += 256) {
+                const uint at =
+                    ((first + base + i / D) * heads + head) * D + i % D;
+                keys[i] = k[at];
+                values[i] = v[at];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live) {
+                for (uint t = 0; t < length; ++t) {
+                    float dot = 0;
+                    for (uint c = 0; c < PARTS; ++c)
+                        dot += query[c] * keys[t * D + lane + c * 32];
+                    const float score = simd_sum(dot) * scale_log2;
+                    const float next = max(maximum, score),
+                              correction = exp2(maximum - next);
+                    const float probability = exp2(score - next);
+                    for (uint c = 0; c < PARTS; ++c)
+                        acc[c] = acc[c] * correction +
+                                 probability * values[t * D + lane + c * 32];
+                    total = total * correction + probability;
+                    maximum = next;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (!live)
+        return;
+
+    for (uint c = 0; c < PARTS; ++c) {
+        const uint d = lane + c * 32, i = (token * heads + head) * D + d;
+        o[i] = acc[c] / total;
+    }
+}
+
+/*
+ * Sol-Attn (arXiv 2607.24027, port of mmh3's sparse kernels; see
+ * h3_sol.h): the packed sequence is cut into uniform blocks of 64
+ * consecutive tokens, so the routing runs on the packed order itself — no
+ * gather and no head groups, unlike Veda:
+ *
+ * 1. h3_sol_pool: per head and block, the mean query, the mean key and the
+ *    summed value.
+ * 2. h3_sol_center_keys: per head, the mean and variance of the block
+ *    keys, which centers the pooled keys in place.
+ * 3. h3_sol_route: per head and query block, the pooled scores against
+ *    every block, the blocks it attends token by token, and its tail row:
+ *    128 weighted values plus the tail's maximum and sum.
+ * 4. h3_sol_attention: attention over the routed blocks merged with the
+ *    tail, reading and writing the tensors' own dtype.
+ */
+constant constexpr uint H3_SOL_TAIL = H3_SPARSE_HEAD + 2;
+
+/* One element of an FP32, FP16 or BF16 tensor by element index. */
+inline void h3_sol_store_value(device uchar *x, uint i, uint type,
+                               float value) {
+    if (type == 1)
+        ((device half *)x)[i] = half(value);
+    else if (type == 2)
+        ((device ushort *)x)[i] = h3_f32_to_bf16(value);
+    else
+        ((device float *)x)[i] = value;
+}
+
+/* Two heads a threadgroup, a thread a dimension. p: tiles, heads, the
+ * input type (0 FP32, 1 FP16, 2 BF16). */
+kernel void h3_sol_pool(device const uchar *q [[buffer(0)]],
+                        device const uchar *k [[buffer(1)]],
+                        device const uchar *v [[buffer(2)]],
+                        device const uint *starts [[buffer(3)]],
+                        device const uint *lengths [[buffer(4)]],
+                        device float *pooled_q [[buffer(5)]],
+                        device float *pooled_k [[buffer(6)]],
+                        device float *pooled_v [[buffer(7)]],
+                        constant uint *p [[buffer(8)]],
+                        uint g [[threadgroup_position_in_grid]],
+                        uint tid [[thread_index_in_threadgroup]]) {
+    const uint tiles = p[0], heads = p[1];
+    const uint tile = g % tiles, head = g / tiles * 2 + tid / H3_SPARSE_HEAD;
+    const uint d = tid % H3_SPARSE_HEAD;
+    if (head >= heads)
+        return;
+    const uint start = starts[tile], rows = lengths[tile];
+    float queries = 0, keys = 0, values = 0;
+    for (uint r = 0; r < rows; ++r) {
+        const uint i = ((start + r) * heads + head) * H3_SPARSE_HEAD + d;
+        queries += h3_veda_load_value(q, i, p[2]);
+        keys += h3_veda_load_value(k, i, p[2]);
+        values += h3_veda_load_value(v, i, p[2]);
+    }
+    const uint o = (head * tiles + tile) * H3_SPARSE_HEAD + d;
+    pooled_q[o] = queries / rows;
+    pooled_k[o] = keys / rows;
+    pooled_v[o] = values;
+}
+
+kernel void h3_sol_center_keys(device float *pooled_k [[buffer(0)]],
+                               device float *key_mean [[buffer(1)]],
+                               device float *key_variance [[buffer(2)]],
+                               constant uint *p [[buffer(3)]],
+                               uint g [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    const uint tiles = p[0], heads = p[1];
+    const uint head = g * 2 + tid / H3_SPARSE_HEAD, d = tid % H3_SPARSE_HEAD;
+    if (head >= heads)
+        return;
+    device float *keys = pooled_k + head * tiles * H3_SPARSE_HEAD + d;
+    float sum = 0;
+    for (uint t = 0; t < tiles; ++t)
+        sum += keys[t * H3_SPARSE_HEAD];
+    const float mean = sum / tiles;
+    float squares = 0;
+    for (uint t = 0; t < tiles; ++t) {
+        const float centered = keys[t * H3_SPARSE_HEAD] - mean;
+        keys[t * H3_SPARSE_HEAD] = centered;
+        squares += centered * centered;
+    }
+    key_mean[head * H3_SPARSE_HEAD + d] = mean;
+    key_variance[head * H3_SPARSE_HEAD + d] = squares / tiles;
+}
+
+/* Σ weights[t] · values[t] for this thread's dimension, the two halves of
+ * the threadgroup taking every other block. The first half answers. */
+inline float h3_sol_weighted_values(threadgroup const float *weights,
+                                    device const float *values, uint tiles,
+                                    threadgroup float *halves, uint tid) {
+    const uint d = tid % H3_SPARSE_HEAD;
+    float sum = 0;
+    for (uint t = tid / H3_SPARSE_HEAD; t < tiles; t += 2)
+        sum += weights[t] * values[t * H3_SPARSE_HEAD + d];
+    if (tid >= H3_SPARSE_HEAD)
+        halves[d] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return sum + halves[d];
+}
+
+/* A threadgroup a query block of one head. The scores are in log2 units.
+ * p: tiles, heads, tau and the scale in log2 units (bits), then the sinks'
+ * key and query block ranges. */
+kernel void h3_sol_route(
+    device const float *pooled_q [[buffer(0)]],
+    device const float *pooled_k [[buffer(1)]],
+    device const float *pooled_v [[buffer(2)]],
+    device const float *key_variance [[buffer(3)]],
+    device const uint *lengths [[buffer(4)]], device ushort *routes [[buffer(5)]],
+    device uint *counts [[buffer(6)]], device float *tails [[buffer(7)]],
+    device atomic_uint *routed [[buffer(8)]], constant uint *p [[buffer(9)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    threadgroup float scores[H3_SPARSE_MAX_TILES];
+    threadgroup bool exact[H3_SPARSE_MAX_TILES];
+    threadgroup float centroid[H3_SPARSE_HEAD], halves[H3_SPARSE_HEAD],
+        scratch[8];
+    const uint tiles = p[0];
+    const float tau = as_type<float>(p[2]),
+                log2_scale = as_type<float>(p[3]);
+    const uint query = g % tiles, head = g / tiles, row = g;
+    const bool dense_query = query >= p[6] && query < p[7];
+
+    float spread = 0;
+    if (tid < H3_SPARSE_HEAD) {
+        const float c = pooled_q[row * H3_SPARSE_HEAD + tid];
+        centroid[tid] = c;
+        spread = c * c * key_variance[head * H3_SPARSE_HEAD + tid];
+    }
+    spread = h3_veda_group_reduce<false>(spread, scratch, simd, lane);
+    const float threshold = tau * sqrt(spread * log2_scale * log2_scale +
+                                       1e-6f);
+    h3_veda_pooled_scores(centroid,
+                          pooled_k + head * tiles * H3_SPARSE_HEAD, tiles,
+                          log2_scale, scores, simd, lane);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float maximum = -FLT_MAX;
+    for (uint t = tid; t < tiles; t += 256) {
+        const bool flag = dense_query || scores[t] > threshold ||
+                          max(query, t) - min(query, t) <= 1 ||
+                          (t >= p[4] && t < p[5]);
+        exact[t] = flag;
+        if (!flag)
+            maximum = max(maximum, scores[t]);
+    }
+    maximum = h3_veda_group_reduce<true>(maximum, scratch, simd, lane);
+    float sum = 0;
+    for (uint t = tid; t < tiles; t += 256) {
+        const float weight = exact[t] ? 0.0f : exp2(scores[t] - maximum);
+        scores[t] = weight;
+        sum += weight * lengths[t];
+    }
+    sum = h3_veda_group_reduce<false>(sum, scratch, simd, lane);
+
+    const float tail = h3_sol_weighted_values(
+        scores, pooled_v + head * tiles * H3_SPARSE_HEAD, tiles, halves, tid);
+    device float *out = tails + row * H3_SOL_TAIL;
+    if (tid < H3_SPARSE_HEAD)
+        out[tid] = tail;
+    if (tid == 0) {
+        out[H3_SPARSE_HEAD] = maximum;
+        out[H3_SPARSE_HEAD + 1] = sum;
+    }
+
+    if (simd == 0) {
+        device ushort *route = routes + row * tiles;
+        uint count = 0;
+        for (uint first = 0; first < tiles; first += 32) {
+            const uint t = first + lane;
+            const uint flag = t < tiles && exact[t];
+            const uint before = simd_prefix_exclusive_sum(flag);
+            if (flag)
+                route[count + before] = ushort(t);
+            count += simd_sum(flag);
+        }
+        if (lane == 0) {
+            counts[row] = count;
+            /* One counter per head: a head's routes over a whole render
+             * stay far below 2^32 even at the largest geometries. */
+            atomic_fetch_add_explicit(routed + head, count,
+                                      memory_order_relaxed);
+        }
+    }
+}
+
+/* The Sol-Attn attention in FP32 arithmetic over the tensors' own dtype:
+ * eight queries of one block share each key block, a SIMD group a query,
+ * as h3_attention_sparse_128 does, with the scores against the centered
+ * keys and the merge with the query block's pooled tail. p: tiles, heads,
+ * the scale in log2 units (bits), the input type (0 FP32, 1 FP16,
+ * 2 BF16), the output type. */
+kernel void h3_sol_attention(
+    device const uchar *q [[buffer(0)]], device const uchar *k [[buffer(1)]],
+    device const uchar *v [[buffer(2)]], device uchar *o [[buffer(3)]],
+    device const uint *starts [[buffer(4)]],
+    device const uint *lengths [[buffer(5)]],
+    device const ushort *routes [[buffer(6)]],
+    device const uint *counts [[buffer(7)]],
+    device const float *tails [[buffer(8)]],
+    device const float *key_mean [[buffer(9)]], constant uint *p [[buffer(10)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint TILE = 16, D = H3_SPARSE_HEAD, PARTS = D / 32;
+    threadgroup float keys[TILE * D], values[TILE * D];
+    const uint tiles = p[0], heads = p[1];
+    const float scale_log2 = as_type<float>(p[2]);
+    const uint head = g / (tiles * 8), tile = g / 8 % tiles,
+               row = head * tiles + tile;
+    const uint r = g % 8 * 8 + simd, token = starts[tile] + r;
+    const bool live = r < lengths[tile];
+
+    float query[PARTS], acc[PARTS], offset = 0;
+    for (uint c = 0; c < PARTS; ++c) {
+        query[c] = live
+                       ? h3_veda_load_value(
+                             q, (token * heads + head) * D + lane + c * 32,
+                             p[3])
+                       : 0;
+        acc[c] = 0;
+        offset += query[c] * key_mean[head * D + lane + c * 32];
+    }
+    offset = simd_sum(offset) * scale_log2;
+
+    float maximum = -INFINITY, total = 0;
+    device const ushort *route = routes + row * tiles;
+    for (uint entry = 0; entry < counts[row]; ++entry) {
+        const uint first = starts[route[entry]], rows = lengths[route[entry]];
+        for (uint base = 0; base < rows; base += TILE) {
+            const uint length = min(TILE, rows - base);
+            for (uint i = tid; i < length * D; i += 256) {
+                const uint at =
+                    ((first + base + i / D) * heads + head) * D + i % D;
+                keys[i] = h3_veda_load_value(k, at, p[3]);
+                values[i] = h3_veda_load_value(v, at, p[3]);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (live) {
+                for (uint t = 0; t < length; ++t) {
+                    float dot = 0;
+                    for (uint c = 0; c < PARTS; ++c)
+                        dot += query[c] * keys[t * D + lane + c * 32];
+                    const float score =
+                        simd_sum(dot) * scale_log2 - offset;
+                    const float next = max(maximum, score),
+                              correction = exp2(maximum - next);
+                    const float probability = exp2(score - next);
+                    for (uint c = 0; c < PARTS; ++c)
+                        acc[c] = acc[c] * correction +
+                                 probability * values[t * D + lane + c * 32];
+                    total = total * correction + probability;
+                    maximum = next;
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+    if (!live)
+        return;
+
+    device const float *tail = tails + row * H3_SOL_TAIL;
+    for (uint c = 0; c < PARTS; ++c) {
+        const uint d = lane + c * 32, i = (token * heads + head) * D + d;
+        const float merged = max(maximum, tail[H3_SPARSE_HEAD]);
+        const float routed = exp2(maximum - merged),
+                  pooled = exp2(tail[H3_SPARSE_HEAD] - merged);
+        h3_sol_store_value(
+            o, i, p[4],
+            (acc[c] * routed + tail[d] * pooled) /
+                (total * routed + tail[H3_SPARSE_HEAD + 1] * pooled));
+    }
+}
+
+#ifdef H3_METAL_HAS_TENSOR
+/*
+ * h3_attention_sparse_128 on the matrix units, after mmh3's
+ * mpp_sparse_attention_128 (arXiv 2605.30325 port): each SIMD group owns
+ * 16 query rows of a query tile of at most 64 and keeps their scores,
+ * softmax and output in its registers as 16 x 16 fragments of the matrix
+ * units' cooperative tensors, so no threadgroup memory or barrier is needed
+ * beyond the mem_none lockstep below. A threadgroup of four SIMD groups
+ * takes one (head, query tile). Products take FP16 queries, keys and values
+ * with FP32 accumulation; the scores stay FP32 into the product with the
+ * values. The scores are in log2 units.
+ *
+ * h3c enables TensorOps only on M5 GPUs with the Neural Accelerators, so
+ * the fragment layout is the plain one (mmh3's FRAGMENT_PAIRS = 0): a lane
+ * holds rows r and r + 8 and columns c to c + 3 of a fragment, and the lanes
+ * that hold a row differ in bits 0 and 3. The Veda path has no Sol-Attn
+ * tails, no key centering and no gate, which drops mmh3's offset, seen and
+ * tail machinery; every key a route holds takes part.
+ *
+ * q, k and v are the gathered FP16 copies, [token, head, 128] per head
+ * group; o is the FP32 attended output in the same order. p: tiles (the
+ * 64-row halves), heads (the group's members), the scale in log2 units.
+ */
+constant constexpr uint H3_VEDA_FRAGMENT = 16,
+                      H3_VEDA_ATTENTION_KEYS = 32;
+
+using h3_veda_fragment_half = vec<half, 8>;
+using h3_veda_fragment_float = vec<float, 8>;
+
+/* The column c and first row r of a lane's elements in a fragment. */
+inline short2 h3_veda_fragment_coord(ushort lane) {
+    const short row = (short)(((lane & 16) >> 2) | ((lane >> 1) & 3));
+    return short2{(short)((lane & 1) * 4 + ((lane >> 3) & 1) * 8), row};
+}
+
+/* A fragment of `src`, rows `stride` apart: with CHECK, only its first
+ * `rows` rows and `depth` columns are read and the rest are zero; a whole
+ * block skips the checks, which slow the attention down markedly. A lane's
+ * columns are offsets from one address, so the consecutive ones are read
+ * together. */
+template <bool CHECK, typename U, typename T>
+vec<U, 8> h3_veda_load_block(device const T *src, int stride, int rows,
+                             int depth, short2 at) {
+    vec<U, 8> out;
+#pragma unroll
+    for (short i = 0; i < 2; ++i) {
+        const int r = at.y + i * 8;
+#pragma unroll
+        for (short j = 0; j < 4; ++j) {
+            const bool inside = !CHECK || (r < rows && at.x + j < depth);
+            out[i * 4 + j] =
+                inside ? U(src[r * stride + at.x + j]) : U(0);
+        }
+    }
+    return out;
+}
+
+/* h3_veda_load_block of all of a fragment's columns. */
+template <bool CHECK, typename T = half>
+vec<T, 8> h3_veda_load_fragment(device const T *src, int stride, int rows,
+                                short2 at) {
+    return h3_veda_load_block<CHECK, T, T>(src, stride, rows,
+                                           (int)H3_VEDA_FRAGMENT, at);
+}
+
+/* Which fragment of a 16 x 32 tensor, and which of its elements, is the
+ * tensor's element i. */
+constexpr short h3_veda_fragment_of(short i) { return i >> 3; }
+constexpr short h3_veda_element_of(short i) { return i & 7; }
+
+/* c (16 x 32, two fragments) += a (16 x 16) . b (16 x 32, two fragments),
+ * with b transposed when TRANSPOSE: then its fragments are its rows 0 to 15
+ * and 16 to 31 as stored. The references carry no address-space qualifier:
+ * this toolchain will not deduce one against a struct member, and inside a
+ * kernel it is the thread space either way. */
+template <bool TRANSPOSE, typename A, typename B = half, typename C = float>
+inline void h3_veda_multiply_fragments(vec<C, 8> &c0, vec<C, 8> &c1,
+                                       vec<A, 8> const &a,
+                                       vec<B, 8> const &b0,
+                                       vec<B, 8> const &b1) {
+    constexpr auto desc = matmul2d_descriptor(
+        (int)H3_VEDA_FRAGMENT, (int)(2 * H3_VEDA_FRAGMENT),
+        (int)H3_VEDA_FRAGMENT, false, TRANSPOSE, true,
+        matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto left = op.template get_left_input_cooperative_tensor<A, B, C>();
+    auto right = op.template get_right_input_cooperative_tensor<A, B, C>();
+    auto out = op.template get_destination_cooperative_tensor<
+        remove_addrspace_t<decltype(left)>,
+        remove_addrspace_t<decltype(right)>, C>();
+#pragma unroll
+    for (short i = 0; i < 8; ++i)
+        left[i] = a[i];
+#pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        const short e = h3_veda_element_of(i);
+        right[i] = h3_veda_fragment_of(i) ? b1[e] : b0[e];
+        out[i] = h3_veda_fragment_of(i) ? c1[e] : c0[e];
+    }
+    op.run(left, right, out);
+#pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        if (h3_veda_fragment_of(i))
+            c1[h3_veda_element_of(i)] = out[i];
+        else
+            c0[h3_veda_element_of(i)] = out[i];
+    }
+}
+
+/* The running softmax of a SIMD group's 16 query rows over the keys seen
+ * so far: its output before the division, and each of the lane's two rows'
+ * reference and total. */
+struct h3_veda_attention_state {
+    h3_veda_fragment_float out[H3_SPARSE_HEAD / H3_VEDA_FRAGMENT];
+    float reference[2], total[2];
+
+    h3_veda_attention_state() {
+        reference[0] = -INFINITY;
+        reference[1] = -INFINITY;
+        total[0] = 0;
+        total[1] = 0;
+#pragma unroll
+        for (uint f = 0; f < H3_SPARSE_HEAD / H3_VEDA_FRAGMENT; ++f)
+            out[f] = 0;
+    }
+
+    /* Takes in a block of up to H3_VEDA_ATTENTION_KEYS keys, which
+     * `queries` and `keys` score against the group's rows, `rows` of them
+     * real. `values` point at the block's first, rows `stride` apart, and
+     * `length` of them are real. */
+    template <bool CHECK>
+    void attend(device const half *queries, int stride,
+                device const half *keys, int rows,
+                device const half *values, int length, float scale_log2,
+                short2 at) {
+        constexpr uint PARTS = H3_SPARSE_HEAD / H3_VEDA_FRAGMENT;
+        /* The SIMD groups take each block together, so that its keys and
+         * values are read into the cache once for all four. */
+        threadgroup_barrier(mem_flags::mem_none);
+        h3_veda_fragment_float s[2] = {0, 0};
+#pragma unroll
+        for (uint part = 0; part < PARTS; ++part) {
+            const h3_veda_fragment_half a = h3_veda_load_fragment<CHECK>(
+                queries + part * H3_VEDA_FRAGMENT, stride, rows, at);
+            const h3_veda_fragment_half b0 = h3_veda_load_fragment<CHECK>(
+                keys + part * H3_VEDA_FRAGMENT, stride, length, at);
+            const h3_veda_fragment_half b1 = h3_veda_load_fragment<CHECK>(
+                keys + H3_VEDA_FRAGMENT * stride +
+                    part * H3_VEDA_FRAGMENT,
+                stride, length - (int)H3_VEDA_FRAGMENT, at);
+            h3_veda_multiply_fragments<true>(s[0], s[1], a, b0, b1);
+        }
+
+        float maximum[2];
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            maximum[i] = reference[i];
+#pragma unroll
+            for (uint f = 0; f < 2; ++f) {
+#pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const int key =
+                        (int)(f * H3_VEDA_FRAGMENT + at.x + j);
+                    const float x =
+                        key < length ? s[f][i * 4 + j] * scale_log2
+                                     : -INFINITY;
+                    s[f][i * 4 + j] = x;
+                    maximum[i] = max(maximum[i], x);
+                }
+            }
+            maximum[i] = max(maximum[i], simd_shuffle_xor(maximum[i], 1));
+            maximum[i] = max(maximum[i], simd_shuffle_xor(maximum[i], 8));
+        }
+#pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            /* A row with no key seen yet takes nothing from this block. */
+            const float shift =
+                maximum[i] == -INFINITY ? 0.0f : maximum[i];
+            const float correction =
+                reference[i] == -INFINITY ? 0.0f
+                                          : exp2(reference[i] - shift);
+            float sum = 0;
+#pragma unroll
+            for (uint f = 0; f < 2; ++f) {
+#pragma unroll
+                for (uint j = 0; j < 4; ++j) {
+                    const float x = exp2(s[f][i * 4 + j] - shift);
+                    s[f][i * 4 + j] = x;
+                    sum += x;
+                }
+            }
+            sum += simd_shuffle_xor(sum, 1);
+            sum += simd_shuffle_xor(sum, 8);
+            total[i] = total[i] * correction + sum;
+            reference[i] = maximum[i];
+#pragma unroll
+            for (uint f = 0; f < PARTS; ++f)
+#pragma unroll
+                for (uint j = 0; j < 4; ++j)
+                    out[f][i * 4 + j] *= correction;
+        }
+
+#pragma unroll
+        for (uint part = 0; part < PARTS; part += 2) {
+#pragma unroll
+            for (uint half_block = 0; half_block < 2; ++half_block) {
+                device const half *rows_of =
+                    values + half_block * H3_VEDA_FRAGMENT * stride;
+                const int left =
+                    length - (int)(half_block * H3_VEDA_FRAGMENT);
+                const h3_veda_fragment_half b0 = h3_veda_load_fragment<CHECK>(
+                    rows_of + part * H3_VEDA_FRAGMENT, stride, left, at);
+                const h3_veda_fragment_half b1 = h3_veda_load_fragment<CHECK>(
+                    rows_of + (part + 1) * H3_VEDA_FRAGMENT, stride, left,
+                    at);
+                h3_veda_multiply_fragments<false>(out[part], out[part + 1],
+                                                  s[half_block], b0, b1);
+            }
+        }
+    }
+};
+
+[[kernel]] void h3_attention_sparse_128_mpp(
+    device const half *q [[buffer(0)]], device const half *k [[buffer(1)]],
+    device const half *v [[buffer(2)]], device float *o [[buffer(3)]],
+    device const uint *starts [[buffer(4)]],
+    device const uint *lengths [[buffer(5)]],
+    device const ushort *routes [[buffer(6)]],
+    device const uint *counts [[buffer(7)]], constant uint *p [[buffer(8)]],
+    uint g [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]) {
+    const uint tiles = p[0], heads = p[1];
+    const float scale_log2 = as_type<float>(p[2]);
+    const uint tile = g % tiles, head = g / tiles;
+    const int first = (int)starts[tile] + (int)simd * (int)H3_VEDA_FRAGMENT;
+    const int mine = (int)lengths[tile] -
+                     (int)simd * (int)H3_VEDA_FRAGMENT;
+    const short2 at = h3_veda_fragment_coord((ushort)lane);
+    const int stride = (int)heads * H3_SPARSE_HEAD;
+    device const half *queries =
+        q + ((uint)first * heads + head) * H3_SPARSE_HEAD;
+
+    h3_veda_attention_state state;
+    device const ushort *route = routes + (size_t)g * tiles;
+    for (uint entry = 0; entry < counts[g]; ++entry) {
+        const uint base = starts[route[entry]],
+                   rows = lengths[route[entry]];
+        for (uint block = 0; block < rows;
+             block += H3_VEDA_ATTENTION_KEYS) {
+            device const half *keys =
+                k + ((base + block) * heads + head) * H3_SPARSE_HEAD;
+            device const half *values =
+                v + ((base + block) * heads + head) * H3_SPARSE_HEAD;
+            const int length =
+                (int)min((uint)H3_VEDA_ATTENTION_KEYS, rows - block);
+            if (length == (int)H3_VEDA_ATTENTION_KEYS &&
+                mine >= (int)H3_VEDA_FRAGMENT)
+                state.attend<false>(queries, stride, keys, mine, values,
+                                    length, scale_log2, at);
+            else
+                state.attend<true>(queries, stride, keys, mine, values,
+                                   length, scale_log2, at);
+        }
+    }
+
+#pragma unroll
+    for (uint i = 0; i < 2; ++i) {
+        const int r = at.y + (int)i * 8;
+        if (r >= mine)
+            continue;
+#pragma unroll
+        for (uint f = 0; f < H3_SPARSE_HEAD / H3_VEDA_FRAGMENT; ++f)
+#pragma unroll
+            for (uint j = 0; j < 4; ++j) {
+                const uint d = f * H3_VEDA_FRAGMENT + at.x + j;
+                o[((uint)first + r) * heads * H3_SPARSE_HEAD +
+                  head * H3_SPARSE_HEAD + d] =
+                    state.out[f][i * 4 + j] / state.total[i];
+            }
+    }
+}
+#endif

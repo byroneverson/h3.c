@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 static char h3_global_error[512];
@@ -258,6 +259,89 @@ static int h3_valid_config(h3_ctx *ctx,
     if (config->token_reduction != 0 && config->token_reduction != 1) {
         h3_set_error(ctx, "token reduction must be zero or one");
         return 0;
+    }
+    /* The sparse method can also be overridden per process, which the
+     * studio Env field can set per render for A/B runs; the override lands
+     * before validation and the prepared cache key, which see it. */
+    const char *sparse_env = getenv("H3_SPARSE");
+    if (sparse_env && *sparse_env) {
+        if (!strcasecmp(sparse_env, "off"))
+            config->sparse = H3_SPARSE_OFF;
+        else if (!strcasecmp(sparse_env, "sol"))
+            config->sparse = H3_SPARSE_SOL;
+        else if (!strcasecmp(sparse_env, "veda"))
+            config->sparse = H3_SPARSE_VEDA;
+        else {
+            h3_set_error(ctx, "H3_SPARSE must be off, sol or veda");
+            return 0;
+        }
+    }
+    if (config->sparse > H3_SPARSE_VEDA) {
+        h3_set_error(ctx, "sparse must be off, sol or veda");
+        return 0;
+    }
+    if (config->sparse == H3_SPARSE_SOL) {
+        if (!(config->sol_tau > 0.0f)) {
+            h3_set_error(ctx, "Sol's routing threshold must be positive");
+            return 0;
+        }
+        if (!(config->sol_start_fraction >= 0.0f) ||
+            config->sol_start_fraction >= 1.0f) {
+            h3_set_error(ctx, "Sol's dense-start fraction must be in [0, 1)");
+            return 0;
+        }
+        if (config->token_reduction) {
+            h3_set_error(ctx,
+                "Sol-Attn sparse attention cannot be combined with token "
+                "reduction");
+            return 0;
+        }
+    }
+    if (config->sparse == H3_SPARSE_VEDA) {
+        if (config->token_reduction) {
+            h3_set_error(ctx,
+                "Veda sparse attention cannot be combined with token "
+                "reduction");
+            return 0;
+        }
+        if (!(config->veda_sparsity > 0.0f) ||
+            config->veda_sparsity > 0.99f) {
+            h3_set_error(ctx, "Veda sparsity must be in (0, 0.99]");
+            return 0;
+        }
+        if (!(config->veda_reference_sparsity >= 0.0f) ||
+            config->veda_reference_sparsity > 0.99f) {
+            h3_set_error(ctx,
+                "Veda reference sparsity must be in [0, 0.99]");
+            return 0;
+        }
+        const char *predictor = config->veda_predictor;
+        char *derived = NULL;
+        if ((!predictor || !*predictor) && ctx->model_dir) {
+            derived = (char *)h3_path_join(ctx->model_dir,
+                                           H3_VEDA_DEFAULT_PREDICTOR);
+            predictor = derived;
+        }
+        if (!predictor || !*predictor) {
+            h3_set_error(ctx, "Veda sparse attention needs a model directory "
+                              "or a veda-predictor path");
+            free(derived);
+            return 0;
+        }
+        struct stat predictor_stat;
+        if (stat(predictor, &predictor_stat) != 0) {
+            h3_set_error(ctx, "the Veda predictor is not installed at %s",
+                         predictor);
+            free(derived);
+            return 0;
+        }
+        free(derived);
+        if (config->steps != 8) {
+            fprintf(stderr,
+                    "h3: warning: the released Veda predictor was trained "
+                    "for 8 steps, rendering with %u\n",
+                    config->steps);
+        }
     }
     if (config->use_int8_row_fc2 != 0 &&
         config->use_int8_row_fc2 != 1) {

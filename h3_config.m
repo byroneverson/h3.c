@@ -58,6 +58,8 @@ h3_config *h3_config_load(const char *filepath) {
             @"lup-enabled", @"lup-scale", @"lup-denoise", @"lup-steps",
             @"lup-shift", @"lup-start-offset",
             @"token-reduction", @"ssd-streaming", @"use-int8-row-fc2", @"use-reference-rope",
+            @"sparse", @"sol-tau", @"sol-min-tokens", @"sol-start-fraction",
+            @"veda-predictor", @"veda-sparsity", @"veda-reference-sparsity",
             @"use-slower-bf16-mlp", @"use-slower-bf16-qkv", @"use-slower-bf16-attention-output",
             @"use-slower-row-major-attention-output", @"use-slower-unfused-int8-inputs",
             @"use-slower-unfused-qkv-rope", @"use-slower-scalar-qkv-rms",
@@ -317,6 +319,27 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"ssd-streaming", config->ssd_streaming);
         PARSE_BOOL(@"use-int8-row-fc2", config->use_int8_row_fc2);
         PARSE_BOOL(@"use-reference-rope", config->use_reference_rope);
+        if (dict[@"sparse"]) {
+            id sparseVal = dict[@"sparse"];
+            if ([sparseVal isKindOfClass:[NSString class]]) {
+                if ([sparseVal caseInsensitiveCompare:@"off"] == NSOrderedSame) config->sparse = H3_SPARSE_OFF;
+                else if ([sparseVal caseInsensitiveCompare:@"sol"] == NSOrderedSame) config->sparse = H3_SPARSE_SOL;
+                else if ([sparseVal caseInsensitiveCompare:@"veda"] == NSOrderedSame) config->sparse = H3_SPARSE_VEDA;
+                else {
+                    fprintf(stderr, "Config Error: 'sparse' must be 'off', 'sol', or 'veda'\n");
+                    hasError = YES;
+                }
+            } else {
+                hasError = YES;
+            }
+        }
+        PARSE_FLOAT(@"sol-tau", config->sol_tau);
+        PARSE_INT(@"sol-min-tokens", config->sol_min_tokens);
+        PARSE_FLOAT(@"sol-start-fraction", config->sol_start_fraction);
+        config->veda_predictor =
+            h3_dup_string(dict, @"veda-predictor", &hasError);
+        PARSE_FLOAT(@"veda-sparsity", config->veda_sparsity);
+        PARSE_FLOAT(@"veda-reference-sparsity", config->veda_reference_sparsity);
         PARSE_BOOL(@"use-slower-bf16-mlp", config->use_slower_bf16_mlp);
         PARSE_BOOL(@"use-slower-bf16-qkv", config->use_slower_bf16_qkv);
         PARSE_BOOL(@"use-slower-bf16-attention-output", config->use_slower_bf16_attention_output);
@@ -354,6 +377,7 @@ void h3_config_free(h3_config *config) {
     free(config->first_frame);
     free(config->last_frame);
     free(config->frames_dir);
+    free(config->veda_predictor);
 
     if (config->references) {
         for (size_t i = 0; i < config->reference_count; i++) {

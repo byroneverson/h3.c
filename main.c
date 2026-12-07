@@ -70,7 +70,25 @@ static void usage(const char *program) {
         "      \"lup-start-offset\"   Latent upscaler explicit Step-0 index offset (default: 0.5)\n"
         "  • Memory Optimization:\n"
         "      \"token-reduction\"    Reduce token count (default: false)\n"
-        "      \"ssd-streaming\"      Stream DiT layers from disk (default: false)\n"
+        "      \"ssd-streaming\"      Stream DiT layers from disk (default: false)\n",
+        program, program);
+    /* The key list outgrew one ISO C99 string literal; the tail prints
+     * separately so no literal crosses the limit. */
+    fprintf(stderr,
+        "  • Sparse Attention:\n"
+        "      \"sparse\"             Block-sparse attention: \"off\", \"sol\" or\n"
+        "                            \"veda\" (default: \"off\")\n"
+        "      \"sol-tau\"            Sol: routing threshold in std deviations\n"
+        "                            (default: 1.3)\n"
+        "      \"sol-min-tokens\"     Sol: shorter sequences stay dense\n"
+        "                            (default: 12288)\n"
+        "      \"sol-start-fraction\"  Sol: fraction of steps dense before\n"
+        "                            sparse (default: 0.2)\n"
+        "      \"veda-predictor\"     Veda predictor bundle path (default: the\n"
+        "                            released bundle under <model-dir>/veda/)\n"
+        "      \"veda-sparsity\"      Fraction of video tiles dropped (default: 0.9)\n"
+        "      \"veda-reference-sparsity\"  Reference budget; 0 keeps references\n"
+        "                            dense-global (default: 0)\n"
         "  • Slower/Fallback Paths:\n"
         "      \"use-int8-row-fc2\"   Faster one-scale int8 FC2 (M5)\n"
         "      \"use-reference-rope\" Disable native 256 RoPE adaptation\n"
@@ -88,8 +106,7 @@ static void usage(const char *program) {
         "      \"profile\"            Print per-phase Metal timing and allocation data (bool)\n"
         "      \"info\"               Inspect model/device without mapping weights (bool)\n\n"
         "  -c, --config CONFIG_FILE Configuration file path\n"
-        "  -h, --help               Show this help\n",
-        program, program);
+        "  -h, --help               Show this help\n");
 }
 
 static double gib(uint64_t bytes) {

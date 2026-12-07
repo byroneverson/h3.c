@@ -129,12 +129,18 @@ char *h3_cache_prepared_key(const char *conditioning,
             &key,
             "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d"
+            "|sparse=%d|sol-tau=%g|sol-min-tokens=%u|sol-start=%g"
+            "|veda-sp=%g|veda-ref-sp=%g"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, config->frames,
             config->steps, config->layers, config->core_reuse,
             config->token_reduction, config->use_int8_row_fc2,
             config->use_reference_rope,
             config->ssd_streaming,
+            config->sparse, (double)config->sol_tau,
+            config->sol_min_tokens, (double)config->sol_start_fraction,
+            (double)config->veda_sparsity,
+            (double)config->veda_reference_sparsity,
             config->use_slower_bf16_mlp,
             config->use_slower_bf16_qkv,
             config->use_slower_bf16_attention_output,

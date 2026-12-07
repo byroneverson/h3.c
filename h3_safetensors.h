@@ -20,8 +20,14 @@ typedef enum {
     H3_DTYPE_F32,
     H3_DTYPE_I64,
     H3_DTYPE_U64,
-    H3_DTYPE_F64
+    H3_DTYPE_F64,
+    H3_DTYPE_F8_E4M3
 } h3_dtype;
+
+typedef struct {
+    char *key;
+    char *value;
+} h3_st_meta;
 
 typedef struct {
     char *name;
@@ -39,12 +45,15 @@ typedef struct {
     uint64_t header_size;
     h3_st_tensor *tensors;
     size_t tensor_count;
+    h3_st_meta *metadata;
+    size_t metadata_count;
 } h3_st_header;
 
 int h3_st_read_header(const char *path, h3_st_header *header,
                       char *error, size_t error_size);
 void h3_st_free_header(h3_st_header *header);
 const h3_st_tensor *h3_st_find(const h3_st_header *header, const char *name);
+const char *h3_st_metadata(const h3_st_header *header, const char *key);
 uint64_t h3_st_tensor_elements(const h3_st_tensor *tensor);
 int h3_st_read_data(const h3_st_header *header, const h3_st_tensor *tensor,
                     void *data, size_t bytes, char *error, size_t error_size);

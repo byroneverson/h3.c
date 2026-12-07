@@ -194,6 +194,7 @@ static h3_dtype h3_parse_dtype(const char *name) {
     if (!strcmp(name, "I64")) return H3_DTYPE_I64;
     if (!strcmp(name, "U64")) return H3_DTYPE_U64;
     if (!strcmp(name, "F64")) return H3_DTYPE_F64;
+    if (!strcmp(name, "F8_E4M3")) return H3_DTYPE_F8_E4M3;
     return H3_DTYPE_UNKNOWN;
 }
 
@@ -201,7 +202,8 @@ size_t h3_dtype_size(h3_dtype dtype) {
     switch (dtype) {
         case H3_DTYPE_BOOL:
         case H3_DTYPE_I8:
-        case H3_DTYPE_U8: return 1;
+        case H3_DTYPE_U8:
+        case H3_DTYPE_F8_E4M3: return 1;
         case H3_DTYPE_I16:
         case H3_DTYPE_U16:
         case H3_DTYPE_F16:
@@ -232,6 +234,7 @@ const char *h3_dtype_name(h3_dtype dtype) {
         case H3_DTYPE_I64: return "I64";
         case H3_DTYPE_U64: return "U64";
         case H3_DTYPE_F64: return "F64";
+        case H3_DTYPE_F8_E4M3: return "F8_E4M3";
         case H3_DTYPE_UNKNOWN: return "UNKNOWN";
     }
     return "UNKNOWN";
@@ -356,6 +359,58 @@ static int h3_append_tensor(h3_st_header *header, h3_st_tensor tensor,
     return 1;
 }
 
+static int h3_append_meta(h3_st_header *header, char *key, char *value,
+                          size_t *capacity, h3_json_cursor *cursor) {
+    if (header->metadata_count == *capacity) {
+        size_t next = *capacity ? *capacity * 2 : 8;
+        h3_st_meta *values = realloc(header->metadata, next * sizeof(*values));
+        if (!values) {
+            free(key);
+            free(value);
+            return h3_json_fail(cursor, "out of memory indexing metadata");
+        }
+        header->metadata = values;
+        *capacity = next;
+    }
+    header->metadata[header->metadata_count++] = (h3_st_meta){key, value};
+    return 1;
+}
+
+/* The __metadata__ object of a safetensors file: string keys to string
+ * values. Values keep their unescaped text (bundle formats embed JSON in
+ * them); unknown members are simply recorded. */
+static int h3_parse_metadata(h3_st_header *header, h3_json_cursor *cursor,
+                             size_t *capacity) {
+    if (!h3_json_take(cursor, '{')) return 0;
+    h3_json_ws(cursor);
+    if (cursor->at < cursor->end && *cursor->at == '}') {
+        cursor->at++;
+        return 1;
+    }
+    for (;;) {
+        char *key = h3_json_string(cursor);
+        if (!key || !h3_json_take(cursor, ':')) {
+            free(key);
+            return 0;
+        }
+        char *value = h3_json_string(cursor);
+        if (!value) {
+            free(key);
+            return h3_json_fail(cursor, "metadata value is not a string");
+        }
+        if (!h3_append_meta(header, key, value, capacity, cursor)) return 0;
+        h3_json_ws(cursor);
+        if (cursor->at >= cursor->end) {
+            return h3_json_fail(cursor, "unterminated metadata object");
+        }
+        if (*cursor->at == '}') {
+            cursor->at++;
+            return 1;
+        }
+        if (*cursor->at++ != ',') return h3_json_fail(cursor, "expected metadata comma");
+    }
+}
+
 static uint64_t h3_u64_le(const unsigned char bytes[8]) {
     uint64_t value = 0;
     for (unsigned index = 0; index < 8; index++) {
@@ -408,6 +463,7 @@ int h3_st_read_header(const char *path, h3_st_header *header,
     }
     h3_json_cursor cursor = {json, json + header_size, error, error_size};
     size_t capacity = 0;
+    size_t meta_capacity = 0;
     if (!h3_json_take(&cursor, '{')) goto fail;
     h3_json_ws(&cursor);
     if (cursor.at < cursor.end && *cursor.at == '}') cursor.at++;
@@ -419,7 +475,7 @@ int h3_st_read_header(const char *path, h3_st_header *header,
         }
         if (!strcmp(name, "__metadata__")) {
             free(name);
-            if (!h3_json_skip(&cursor)) goto fail;
+            if (!h3_parse_metadata(header, &cursor, &meta_capacity)) goto fail;
         } else {
             h3_st_tensor tensor;
             memset(&tensor, 0, sizeof(tensor));
@@ -464,6 +520,11 @@ void h3_st_free_header(h3_st_header *header) {
     for (size_t index = 0; index < header->tensor_count; index++) {
         free(header->tensors[index].name);
     }
+    for (size_t index = 0; index < header->metadata_count; index++) {
+        free(header->metadata[index].key);
+        free(header->metadata[index].value);
+    }
+    free(header->metadata);
     free(header->tensors);
     free(header->path);
     memset(header, 0, sizeof(*header));
@@ -473,6 +534,14 @@ const h3_st_tensor *h3_st_find(const h3_st_header *header, const char *name) {
     if (!header || !name) return NULL;
     for (size_t index = 0; index < header->tensor_count; index++) {
         if (!strcmp(header->tensors[index].name, name)) return &header->tensors[index];
+    }
+    return NULL;
+}
+
+const char *h3_st_metadata(const h3_st_header *header, const char *key) {
+    if (!header || !key) return NULL;
+    for (size_t index = 0; index < header->metadata_count; index++) {
+        if (!strcmp(header->metadata[index].key, key)) return header->metadata[index].value;
     }
     return NULL;
 }

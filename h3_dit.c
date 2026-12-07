@@ -6,6 +6,7 @@
 #include "h3_host.h"
 #include "h3_lup.h"
 #include "h3_safetensors.h"
+#include "h3_sol.h"
 #include "h3_text_encoder.h"
 #include "h3_weights.h"
 
@@ -135,6 +136,10 @@ struct h3_dit {
     unsigned active_block_count;
     uint8_t block_active[H3_DIT_BLOCKS];
     h3_layout *layout;
+    h3_veda_gpu_pass *veda;
+    h3_veda_predictor *predictor;
+    h3_sol_gpu_pass *sol;
+    float sol_start_fraction;
     h3_sigma_schedule sigmas;
     int latent_t;
     int latent_h;
@@ -1928,6 +1933,153 @@ static void lup_free_dit(h3_dit *dit) {
     h3_layout_free(dit->layout);
 }
 
+/* Veda sparse attention turns on with the "sparse" config key set to
+ * "veda"; the predictor bundle is "veda-predictor" (defaulting to the
+ * released bundle under the model directory), with "veda-sparsity" (0.9)
+ * and "veda-reference-sparsity" (0) beside it. H3_DISABLE_VEDA turns it
+ * off again and H3_VEDA_PREDICTOR / H3_VEDA_SPARSITY /
+ * H3_VEDA_REFERENCE_SPARSITY override the config, which the studio Env
+ * field can set per render for A/B runs. */
+static int prepare_veda(h3_dit *dit, const h3_config *config,
+                        char *error, size_t error_size) {
+    if (config->sparse != H3_SPARSE_VEDA || getenv("H3_DISABLE_VEDA"))
+        return 1;
+    if (dit->token_reduction) {
+        fail(error, error_size,
+             "Veda sparse attention does not go with token reduction");
+        return 0;
+    }
+    if (config->lup_config.enabled) {
+        fail(error, error_size,
+             "Veda sparse attention does not go with the latent upscaler yet");
+        return 0;
+    }
+    char derived[1024];
+    const char *path = getenv("H3_VEDA_PREDICTOR");
+    if ((!path || !*path) && config->veda_predictor &&
+        *config->veda_predictor)
+        path = config->veda_predictor;
+    if ((!path || !*path) && config->model_dir) {
+        snprintf(derived, sizeof(derived), "%s/%s", config->model_dir,
+                 H3_VEDA_DEFAULT_PREDICTOR);
+        path = derived;
+    }
+    if (!path || !*path) {
+        fail(error, error_size,
+             "Veda sparse attention needs a predictor bundle path");
+        return 0;
+    }
+    h3_veda_predictor *predictor = NULL;
+    if (!h3_veda_open(path, &predictor, error, error_size)) return 0;
+    if (predictor->layers != H3_DIT_BLOCKS || predictor->heads != HEADS ||
+        predictor->head_dim != HEAD_DIM) {
+        fail(error, error_size,
+             "the Veda predictor is %u layers of %u heads of %u, "
+             "not %u of %u",
+             predictor->layers, predictor->heads, predictor->head_dim,
+             (unsigned)H3_DIT_BLOCKS, (unsigned)HEADS);
+        h3_veda_free(predictor);
+        return 0;
+    }
+    double sparsity = config->veda_sparsity > 0.0f ?
+        config->veda_sparsity : H3_VEDA_DEFAULT_SPARSITY;
+    const char *text = getenv("H3_VEDA_SPARSITY");
+    if (text && *text) {
+        char *end = NULL;
+        sparsity = strtod(text, &end);
+        if (!end || *end || !(sparsity > 0.0) || sparsity > 0.99) {
+            fail(error, error_size, "H3_VEDA_SPARSITY must be in (0, 0.99]");
+            h3_veda_free(predictor);
+            return 0;
+        }
+    }
+    double reference_sparsity = config->veda_reference_sparsity > 0.0f ?
+        (double)config->veda_reference_sparsity : 0.0;
+    text = getenv("H3_VEDA_REFERENCE_SPARSITY");
+    if (text && *text) {
+        char *end = NULL;
+        reference_sparsity = strtod(text, &end);
+        if (!end || *end || !(reference_sparsity >= 0.0) ||
+            reference_sparsity > 0.99) {
+            fail(error, error_size,
+                 "H3_VEDA_REFERENCE_SPARSITY must be in [0, 0.99]");
+            h3_veda_free(predictor);
+            return 0;
+        }
+    }
+    dit->veda = h3_veda_gpu_pass_create(dit->gpu, predictor, dit->layout,
+                                        sparsity, reference_sparsity, error,
+                                        error_size);
+    if (!dit->veda) {
+        h3_veda_free(predictor);
+        return 0;
+    }
+    dit->predictor = predictor;
+    uint32_t grid[3];
+    h3_veda_gpu_pass_plan_grid(dit->veda, grid);
+    fprintf(stderr,
+            "h3: Veda tiles the %ux%ux%u video grid with plan %s, %s\n",
+            grid[0], grid[1], grid[2],
+            h3_veda_gpu_pass_plan_name(dit->veda),
+            h3_veda_gpu_pass_plan_exact(dit->veda)
+                ? "which the predictor was trained for"
+                : "the nearest the predictor was trained for");
+    fprintf(stderr, "h3: Veda attention runs %s\n",
+            h3_veda_gpu_pass_uses_mpp(dit->veda)
+                ? "on the matrix units (FP16)"
+                : "on the scalar FP32 kernel");
+    return 1;
+}
+
+static int prepare_sol(h3_dit *dit, const h3_config *config,
+                       char *error, size_t error_size) {
+    if (config->sparse != H3_SPARSE_SOL || getenv("H3_DISABLE_SOL"))
+        return 1;
+    if (dit->token_reduction) {
+        fail(error, error_size,
+             "Sol-Attn sparse attention does not go with token reduction");
+        return 0;
+    }
+    if (config->lup_config.enabled) {
+        fail(error, error_size,
+             "Sol-Attn sparse attention does not go with the latent "
+             "upscaler yet");
+        return 0;
+    }
+    dit->sol_start_fraction = config->sol_start_fraction;
+    /* Below the gate the routing has little to route: short renders stay
+     * dense, as the sol-min-tokens config item decides. */
+    if (dit->layout && dit->layout->seq_len < config->sol_min_tokens) {
+        fprintf(stderr,
+                "h3: Sol-Attn stays dense: the %zu token sequence is below "
+                "the %u token sol-min-tokens gate\n",
+                dit->layout ? dit->layout->seq_len : (size_t)0,
+                config->sol_min_tokens);
+        return 1;
+    }
+    float tau = config->sol_tau;
+    const char *text = getenv("H3_SOL_TAU");
+    if (text && *text) {
+        char *end = NULL;
+        tau = strtof(text, &end);
+        if (!end || *end || !(tau > 0.0f) || !isfinite(tau)) {
+            fail(error, error_size, "H3_SOL_TAU must be positive");
+            return 0;
+        }
+    }
+    dit->sol = h3_sol_gpu_pass_create(dit->gpu, dit->layout, tau, HEADS,
+                                      error, error_size);
+    if (!dit->sol) return 0;
+    size_t tokens = dit->layout ? dit->layout->seq_len : (size_t)0;
+    size_t blocks = (tokens + H3_SOL_BLOCK - 1) / H3_SOL_BLOCK;
+    fprintf(stderr,
+            "h3: Sol-Attn routes %zu token blocks of %d with tau %.2f, "
+            "dense for the first %.0f%% of steps\n",
+            blocks, H3_SOL_BLOCK, h3_sol_gpu_pass_tau(dit->sol),
+            100.0 * (double)config->sol_start_fraction);
+    return 1;
+}
+
 h3_dit *h3_dit_load(h3_config *config,
                     const char *weight_directory,
                     const char *shader_source_path,
@@ -2010,6 +2162,9 @@ h3_dit *h3_dit_load(h3_config *config,
     dit->keep_bf16_qkv = dit->int8_qkv &&
         (getenv("H3_INT8_KEEP_BF16_QKV") ||
          getenv("H3_BENCH_INT8_QKV_AB"));
+    /* Before the weights load, so a bad predictor path fails fast. */
+    if (!prepare_veda(dit, config, error, error_size)) goto failed;
+    if (!prepare_sol(dit, config, error, error_size)) goto failed;
     dit->use_slower_grouped_quantizer = config->use_slower_grouped_quantizer;
     dit->use_int8_row_fc2 = dit->int8_mlp && config->use_int8_row_fc2;
     dit->use_f16_dit = config->use_f16_dit;
@@ -2219,11 +2374,31 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     }
     int int8_attention_output = dit->int8_attention_out &&
         !getenv("H3_DISABLE_INT8_ATTENTION_OUT");
+    /* Veda attends from the packed Q/K/V in any of the tensor dtypes and
+     * scatters its FP32 result back into the packed head layout; the
+     * head-major fast path assumes the fused SDPA's layout, so it stays
+     * off with Veda on. Sol-Attn reads and writes the packed order too,
+     * and only once its dense-start schedule says so. */
+    int veda_attention = dit->veda != NULL && !getenv("H3_DISABLE_VEDA");
+    int sol_attention = dit->sol != NULL && !getenv("H3_DISABLE_SOL") &&
+        h3_sol_applies_to_step(step, h3_dit_schedule_steps(dit->schedule),
+                               dit->sol_start_fraction);
     int head_major_attention_output = int8_attention_output &&
+        !veda_attention && !sol_attention &&
         !dit->use_slower_row_major_attention_output &&
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
-    if (head_major_attention_output) {
+    if (veda_attention) {
+        OP(h3_veda_gpu_pass_attend(dit->veda, dit->gpu, dit->attention_heads,
+                                   dit->query, dit->key, dit->value, rows,
+                                   HEADS, index),
+           "DiT Veda sparse attention");
+    } else if (sol_attention) {
+        OP(h3_sol_gpu_pass_attend(dit->sol, dit->gpu, dit->attention_heads,
+                                  dit->query, dit->key, dit->value, rows,
+                                  HEADS),
+           "DiT Sol-Attn sparse attention");
+    } else if (head_major_attention_output) {
         OP(h3_gpu_sdpa_head_major_output(
             dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
             rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
@@ -3415,6 +3590,28 @@ void h3_dit_free(h3_dit *dit) {
     free_previous_velocities(dit);
     free_activations(dit);
     h3_dit_schedule_free(&dit->schedule);
+    if (dit->veda && getenv("H3_PROFILE")) {
+        uint32_t kept = 0;
+        uint64_t possible = 0;
+        if (h3_veda_gpu_pass_read_kept_slots(dit->veda, &kept, &possible) &&
+            possible)
+            fprintf(stderr,
+                    "h3: Veda kept %llu of %llu video tile slots (%.1f%%)\n",
+                    (unsigned long long)kept, (unsigned long long)possible,
+                    100.0 * (double)kept / (double)possible);
+    }
+    h3_veda_gpu_pass_free(dit->veda);
+    h3_veda_free(dit->predictor);
+    if (dit->sol && getenv("H3_PROFILE")) {
+        uint64_t routed = 0, slots = 0;
+        if (h3_sol_gpu_pass_read_routed(dit->sol, &routed, &slots) && slots)
+            fprintf(stderr,
+                    "h3: Sol routed %llu of %llu (head, query block, key "
+                    "block) triples (%.1f%%)\n",
+                    (unsigned long long)routed, (unsigned long long)slots,
+                    100.0 * (double)routed / (double)slots);
+    }
+    h3_sol_gpu_pass_free(dit->sol);
     free_tensor(&dit->refined_text);
     if (dit->ssd_streaming && getenv("H3_PROFILE")) {
         double gib = (double)dit->stream_bytes / (1024.0 * 1024.0 * 1024.0);

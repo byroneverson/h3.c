@@ -7,13 +7,13 @@
 The binary is driven by a single JSON configuration file:
 
 ```sh
-./h3 --config config.json      # or: ./h3 -c config.json
+./build/h3 --config config.json      # or: ./build/h3 -c config.json
 ```
 
 Only `"model-dir"` and `"prompt"` are required (`"output"` defaults to
 `outputs/h3.mp4`); every other key is optional and falls back to a built-in
 default. Unknown keys produce a warning. A config without `"prompt"` starts an
-interactive session instead of a one-shot generation. `./h3 --help` prints the
+interactive session instead of a one-shot generation. `./build/h3 --help` prints the
 full key reference. Minimal example:
 
 ```json
@@ -107,7 +107,7 @@ This fork drives the binary with a single JSON configuration file. All
 examples below assume the Hugging Face snapshot is in `./MiniMax-H3` and that
 FFmpeg and FFprobe are available on `PATH`. Each example shows a **delta**:
 only the config keys that matter for that example, merged into the base
-config. Everything else uses built-in defaults; `./h3 --help` is the complete
+config. Everything else uses built-in defaults; `./build/h3 --help` is the complete
 key reference and unknown keys produce a warning.
 
 Base config used by the examples:
@@ -126,7 +126,7 @@ Base config used by the examples:
 Run any example with:
 
 ```sh
-./h3 --config fox.json
+./build/h3 --config fox.json
 ```
 
 ### From flags to config keys
@@ -167,8 +167,12 @@ mkdir -p outputs
 cat > info.json <<'EOF'
 { "model-dir": "./MiniMax-H3", "info": true }
 EOF
-./h3 --config info.json
+./build/h3 --config info.json
 ```
+
+All build outputs land under `build/`: the `h3` executable and `libh3.a` sit
+directly in it, object files in `build/obj/` (test objects in
+`build/obj/tests/`), and the test and bench executables in `build/tests/`.
 
 `"info": true` checks the model layout and prints the selected Metal device
 without mapping all weights or generating media.
@@ -327,6 +331,7 @@ These controls are independent unless noted otherwise:
 | Active DiT blocks | `"layers": 50` | `"layers": 45` | `"layers": 40` | Fewer blocks reduce compute and resident transformer weights. |
 | Core residual reuse | `"core-reuse": 1` | `"core-reuse": 4` | `"core-reuse": 6` | Refreshes patch/head work every step but runs the expensive core less often. |
 | Token reduction | off | optional | `"token-reduction": true` | Pairs horizontal video tokens inside middle blocks; faster but may change composition. |
+| Sparse attention | off | optional | `"sparse": "veda"` or `"sol"` | Block-sparse attention; Veda learns which 128-token video tiles to keep (275 MB predictor), Sol-Attn routes 64-token blocks by pooled-score threshold with no predictor. See below. |
 | Internal canvas | `"render-width"/"render-height"` | output size | e.g. 320×320 inside a 512 output | Runs DiT/VAE smaller, then upscales with vImage. |
 
 On M5, `"use-int8-row-fc2": true` uses one activation scale per FC2 row and a single
@@ -350,6 +355,62 @@ At the validated 512 square shape, token reduction cut the `45 layers + reuse
 2` denoise profile from 16.69 to 12.60 seconds on the IT M5 Max. Independent
 fox and surfer renders stayed coherent, but composition can diverge more from
 the close path.
+
+### Sparse attention
+
+`"sparse"` selects the block-sparse attention method; at most one runs at a
+time (`"off"`, `"sol"`, or `"veda"`; default `"off"`). The environment
+variable `H3_SPARSE` overrides the method per process.
+
+**Veda** replaces dense attention in every DiT block with learned
+block-sparse attention: a distilled predictor scores 128-token video tiles
+and each query tile attends only its top-scoring ones (plus all text/audio
+tiles). Human eval at the default 90% sparsity rated it tied with full
+attention, and renders get much faster on long clips.
+
+The predictor bundle is not part of the checkpoint; download it once (275 MB)
+into the model directory:
+
+```sh
+# from https://huggingface.co/Veda-Sparse/Minimax-H3-T2VA-Veda-8NFE-600Step-Preview
+curl -L -o MiniMax-H3/veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors \
+  https://huggingface.co/Veda-Sparse/Minimax-H3-T2VA-Veda-8NFE-600Step-Preview/resolve/main/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safetensors
+```
+
+```json
+{
+  "sparse": "veda",
+  "veda-sparsity": 0.9,
+  "veda-reference-sparsity": 0
+}
+```
+
+`"veda-predictor"` points at another bundle when the default location is not
+used. The released predictor was trained for 8-step Turbo LoRA renders; other
+step counts warn but run. It cannot be combined with `"token-reduction"`, and
+the latent upscaler is not supported with it yet. `H3_DISABLE_VEDA=1` turns it
+off per process (handy for A/B renders); `H3_VEDA_SPARSITY` and
+`H3_VEDA_REFERENCE_SPARSITY` override the config. In the interactive session,
+use `!sparse veda` and `!veda-sparsity 0.9`.
+
+**Sol-Attn** (`"sparse": "sol"`) is the training-free method (arXiv 2607.24027):
+the packed sequence is cut into 64-token blocks, each query block routes the
+key blocks whose pooled score clears `sol-tau` standard deviations of its
+pooled-score spread (plus the diagonal blocks, the conditioning prefix, and
+the audio rows' blocks, which always route), and every dropped block still
+contributes one pooled term, so the softmax covers the whole sequence. No
+predictor download. Its knobs are `"sol-tau"` (routing threshold in standard
+deviations, default 1.3), `"sol-min-tokens"` (shorter sequences stay dense,
+default 12288), and `"sol-start-fraction"` (fraction of steps dense before
+sparse, default 0.2); the interactive session takes `!sol-tau`,
+`!sol-min-tokens`, and `!sol-start-fraction`. Like Veda it cannot be combined
+with `"token-reduction"`, and the latent upscaler is not supported with it
+yet. `H3_DISABLE_SOL=1` turns it off per process (handy for A/B renders);
+`H3_SOL_TAU` overrides the threshold. `H3_PROFILE` reports the routed
+fraction. Note that typical h3c renders stay under the default
+`"sol-min-tokens"` (a 512-square 21-frame clip is about 1,700 tokens; a
+768×1344 121-frame clip is about 32,000), so lower it to see Sol take effect
+on short clips.
 
 For an aggressive preview, render internally at 320 square and upscale to the
 requested 512 square output:
@@ -678,6 +739,46 @@ The video VAE automatically chooses a 256-320 pixel spatial tile from the
 requested canvas geometry, minimizing repeated overlap work while keeping peak
 storage bounded. `H3_VAE_TILE_PIXELS=256` restores the original conservative
 tile plan for close-reference diagnosis.
+
+### Sparse-attention internals
+
+`"sparse": "veda"` swaps each block's dense SDPA for Veda learned
+block-sparse attention (arXiv 2605.30325), ported from mmh3. The packed
+sequence's video
+spans are cut into 128-token 3D boxes by a per-(layer, head) tile shape from
+the bundle's plans; a distilled FP8 predictor pools each tile's queries and
+keys, projects them, scores the tiles, and each video query tile keeps its
+highest-scoring tiles (its own first, ties to the lower tile) within a
+Bresenham-spread budget, plus every text/audio tile. Attention is exact over
+the kept tiles. Text, audio and reference rows stay global; with
+`"veda-reference-sparsity": 0` references attend densely like the others.
+
+The GPU pass (gather → pool → project → select → sparse attend → scatter, per
+layer and head group) runs in FP32 from BF16/FP16 tensors; the head-major int8
+attention-output fast path stays off while Veda is on. On M5 GPUs the attend
+step runs on the matrix units (`h3_attention_sparse_128_mpp`, after mmh3's
+`mpp_sparse_attention_128`): the gather writes FP16 copies and each SIMD group
+holds 16 query rows' scores, softmax and output in cooperative-tensor
+fragments. `H3_VEDA_MPP=0` forces the scalar FP32 kernel for A/B runs; the
+load announces which path runs. The load also announces the chosen plan and
+whether it was trained for the exact video grid. Tests:
+`h3_veda_tests` (host tiling/selection/reference), `h3_veda_gpu_tests`
+(Metal-vs-CPU parity, FP32 and BF16, both attend paths where the device has
+the matrix units), `h3_real_veda_test` (the released bundle), and
+`h3_veda_dit_test` (real-weights dense-vs-Veda PSNR gate).
+
+The Sol-Attn pass (pool → center keys → route → attention, per attend) runs
+directly on the packed order — no gather and no head groups, unlike Veda —
+and its kernels read and write the tensors' own FP32/FP16/BF16 dtype.
+Routing is per-head tau-σ over pooled scores in the log2 domain, with the
+diagonal ±1 blocks, the conditioning-prefix key blocks, and the audio rows'
+query blocks always exact; dropped blocks merge through their pooled tail
+(summed values, maximum, and length-weighted sum). The head-major int8
+attention-output fast path stays off while Sol is on. Tests:
+`h3_sol_tests` (host plan, sinks, step schedule, and the f64 CPU reference
+against dense attention at tau 0), `h3_sol_gpu_tests` (Metal-vs-CPU parity,
+FP32 and BF16, exact routed-fraction match), and `h3_sol_dit_test`
+(real-weights dense-vs-Sol PSNR gate, skipped without the weights).
 
 ### Weight residency and streamed prompt encoding
 

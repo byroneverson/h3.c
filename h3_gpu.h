@@ -5,6 +5,8 @@
 #include <stdint.h>
 
 #include "h3_host.h"
+#include "h3_veda.h"
+#include "h3_sol.h"
 
 #define H3_VIDEO_CHANNELS 24
 #define H3_VIDEO_PATCH_SIZE 2
@@ -617,5 +619,94 @@ int h3_gpu_temporal_blend(h3_gpu *gpu, h3_gpu_tensor *inout, const h3_gpu_tensor
                     uint32_t t_chunk,
                     uint32_t overlap_start, uint32_t overlap_end,
                     uint32_t offset);
+
+/* ------------------------------------------------------------------ */
+/* Veda learned sparse attention                                       */
+
+/* One predictor's Veda attention on one packed layout: the uploaded
+ * projections, one table set per tile shape the chosen plan uses, and each
+ * layer's head groups. The GPU must outlive the pass. Owned by the
+ * caller. */
+typedef struct h3_veda_gpu_pass h3_veda_gpu_pass;
+
+h3_veda_gpu_pass *h3_veda_gpu_pass_create(
+    h3_gpu *gpu, const h3_veda_predictor *predictor,
+    const h3_layout *layout, double sparsity, double reference_sparsity,
+    char *error, size_t error_size);
+void h3_veda_gpu_pass_free(h3_veda_gpu_pass *pass);
+
+/* Block `layer`'s Veda attention of [rows, heads, 128] query, key and
+ * value in the packed order, into [rows, heads * 128] output in the packed
+ * order. The head dimension is 128, the predictor's; query, key and value
+ * must share one of FP32, FP16 or BF16, and the output may be any of the
+ * three (the gather/scatter kernels convert). */
+int h3_veda_gpu_pass_attend(h3_veda_gpu_pass *pass, h3_gpu *gpu,
+                            h3_gpu_tensor *output,
+                            const h3_gpu_tensor *query,
+                            const h3_gpu_tensor *key,
+                            const h3_gpu_tensor *value, uint32_t rows,
+                            uint32_t heads, uint32_t layer);
+
+/* How many video tiles the query tiles of the attends so far kept, in
+ * total over their heads; valid once h3_gpu_submit() has waited. Zeroed
+ * when the pass is created and by h3_veda_gpu_pass_reset_kept(). */
+int h3_veda_gpu_pass_read_kept(h3_veda_gpu_pass *pass, uint32_t *kept);
+/* As h3_veda_gpu_pass_read_kept, with the slots the selects of the attends
+ * so far could have kept filled: kept / possible is the kept fraction. */
+int h3_veda_gpu_pass_read_kept_slots(h3_veda_gpu_pass *pass, uint32_t *kept,
+                                     uint64_t *possible);
+/* Only with no GPU work in flight, as right after h3_gpu_submit(). */
+void h3_veda_gpu_pass_reset_kept(h3_veda_gpu_pass *pass);
+/* The plan the pass tiles its layout with, its exact flag, and the grid it
+ * was chosen for. The pointers stay valid until h3_veda_gpu_pass_free. */
+const char *h3_veda_gpu_pass_plan_name(const h3_veda_gpu_pass *pass);
+int h3_veda_gpu_pass_plan_exact(const h3_veda_gpu_pass *pass);
+void h3_veda_gpu_pass_plan_grid(const h3_veda_gpu_pass *pass,
+                                uint32_t grid[3]);
+/* Whether the pass attends on the matrix units (FP16 gathered copies and
+ * h3_attention_sparse_128_mpp) rather than the scalar FP32 kernel. */
+int h3_veda_gpu_pass_uses_mpp(const h3_veda_gpu_pass *pass);
+/* Debug: copy the route counts of the last attend to the host. */
+int h3_veda_gpu_pass_debug_counts(h3_veda_gpu_pass *pass, uint32_t *counts,
+                                  size_t count);
+
+/* ------------------------------------------------------------------ */
+/* Sol-Attn block-sparse attention                                     */
+
+/* One Sol-Attn pass over one packed layout: the uniform blocks of 64 and
+ * their sinks, and the scratch every block and layer routes and attends in.
+ * The routing recomputes from the queries and keys of each attend, so one
+ * pass serves every layer and step. The GPU must outlive the pass. Owned by
+ * the caller. */
+typedef struct h3_sol_gpu_pass h3_sol_gpu_pass;
+
+h3_sol_gpu_pass *h3_sol_gpu_pass_create(h3_gpu *gpu,
+                                        const h3_layout *layout, float tau,
+                                        uint32_t heads, char *error,
+                                        size_t error_size);
+void h3_sol_gpu_pass_free(h3_sol_gpu_pass *pass);
+
+/* The Sol-Attn attention of [rows, heads, 128] query, key and value in the
+ * packed order, into [rows, heads * 128] output in the packed order. Query,
+ * key and value must share one of FP32, FP16 or BF16, and the output may be
+ * any of the three. */
+int h3_sol_gpu_pass_attend(h3_sol_gpu_pass *pass, h3_gpu *gpu,
+                           h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t rows,
+                           uint32_t heads);
+
+/* How many (head, query block, key block) triples the routes of the attends
+ * so far marked exact, over the slots those attends had; valid once
+ * h3_gpu_submit() has waited. Zeroed when the pass is created and by
+ * h3_sol_gpu_pass_reset(). Counted per head on the device, so a whole
+ * render's routes cannot overflow the counter. */
+int h3_sol_gpu_pass_read_routed(h3_sol_gpu_pass *pass, uint64_t *routed,
+                                uint64_t *slots);
+/* Only with no GPU work in flight, as right after h3_gpu_submit(). */
+void h3_sol_gpu_pass_reset(h3_sol_gpu_pass *pass);
+/* The routing threshold the pass routes with. */
+float h3_sol_gpu_pass_tau(const h3_sol_gpu_pass *pass);
 
 #endif

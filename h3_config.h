@@ -72,6 +72,13 @@ enum {
     H3_TEXT_ENC_4B
 };
 
+// Sparse Attention Methods
+enum {
+    H3_SPARSE_OFF = 0,
+    H3_SPARSE_SOL,  // Sol-Attn: training-free, threshold-routed blocks of 64
+    H3_SPARSE_VEDA  // Veda: learned predictor over 128-token video tiles
+};
+
 // Main configuration structure containing all scheduler and runtime parameters
 typedef struct {
     // Core Paths & Prompt
@@ -127,6 +134,15 @@ typedef struct {
     bool ssd_streaming;
     bool use_int8_row_fc2;
     bool use_reference_rope;
+
+    // Sparse attention: one method at a time, "off", "sol" or "veda"
+    uint32_t sparse;
+    float sol_tau;                  // Sol: routing threshold in std deviations
+    uint32_t sol_min_tokens;        // Sol: shorter sequences stay dense
+    float sol_start_fraction;       // Sol: fraction of steps dense before sparse
+    char *veda_predictor;          // NULL: <model-dir>/veda/<released bundle>
+    float veda_sparsity;           // fraction of video tiles dropped
+    float veda_reference_sparsity; // 0: references stay dense-global
     bool use_slower_bf16_mlp;
     bool use_slower_bf16_qkv;
     bool use_slower_bf16_attention_output;
@@ -179,6 +195,13 @@ typedef struct {
     .ssd_streaming = false, \
     .use_int8_row_fc2 = false, \
     .use_reference_rope = false, \
+    .sparse = H3_SPARSE_OFF, \
+    .sol_tau = 1.3f, \
+    .sol_min_tokens = 12288, \
+    .sol_start_fraction = 0.2f, \
+    .veda_predictor = NULL, \
+    .veda_sparsity = 0.9f, \
+    .veda_reference_sparsity = 0.0f, \
     .use_slower_bf16_mlp = false, \
     .use_slower_bf16_qkv = false, \
     .use_slower_bf16_attention_output = false, \

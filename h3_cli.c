@@ -162,6 +162,11 @@ static void print_help(void) {
     puts("  !layers [N]              Set or show active DiT blocks");
     puts("  !core-reuse [N]          Set or show core reuse");
     puts("  !token-reduction [on|off]  Toggle token reduction");
+    puts("  !sparse [off|sol|veda] Set or show the sparse attention method");
+    puts("  !veda-sparsity [N]      Set or show the Veda tile-drop fraction");
+    puts("  !sol-tau [N]            Set or show Sol's routing threshold");
+    puts("  !sol-min-tokens [N]     Set or show Sol's minimum token count");
+    puts("  !sol-start-fraction [N]  Set or show Sol's dense-start fraction");
     puts("  !ssd-streaming [on|off]   Toggle original-BF16 SSD streaming");
     puts("  !use-int8-row-fc2 [on|off]  Toggle faster one-scale FC2");
     puts("  !reference-rope [on|off]  Toggle released spatial RoPE");
@@ -183,6 +188,17 @@ static void print_help(void) {
     puts("\nType a prompt on a line by itself to generate a video.");
 }
 
+static const char *sparse_method_name(uint32_t method) {
+    switch (method) {
+        case H3_SPARSE_SOL:
+            return "sol";
+        case H3_SPARSE_VEDA:
+            return "veda";
+        default:
+            return "off";
+    }
+}
+
 static void print_status(const h3_cli_state *state) {
     int aligned = h3_align_frame_count(state->config->frames);
     printf("Size: %dx%d", state->config->width, state->config->height);
@@ -201,6 +217,17 @@ static void print_status(const h3_cli_state *state) {
            state->config->use_int8_row_fc2 ? "int8 row" : "int8 grouped");
     printf("Spatial RoPE: %s\n", state->config->use_reference_rope ?
            "released reference" : "native 256 adapted");
+    printf("Sparse attention: %s\n",
+           sparse_method_name(state->config->sparse));
+    if (state->config->sparse == H3_SPARSE_VEDA)
+        printf("  sparsity: %g | reference sparsity: %g\n",
+               (double)state->config->veda_sparsity,
+               (double)state->config->veda_reference_sparsity);
+    else if (state->config->sparse == H3_SPARSE_SOL)
+        printf("  tau: %g | min tokens: %u | dense start: %g\n",
+               (double)state->config->sol_tau,
+               state->config->sol_min_tokens,
+               (double)state->config->sol_start_fraction);
     if (state->random_seed) puts("Seed: random");
     else printf("Seed: %" PRIu64 "\n", state->config->seed);
     printf("First: %s\n", state->first_frame ? state->first_frame : "none");
@@ -590,6 +617,77 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         else {
             state->config->token_reduction = value;
             printf("Token reduction: %s\n", value ? "on" : "off");
+        }
+    } else if (!strcasecmp(command, "sparse")) {
+        if (!argument || !*argument) {
+            printf("Sparse attention: %s\n", sparse_method_name(
+                state->config->sparse));
+        } else if (!strcasecmp(argument, "off")) {
+            state->config->sparse = H3_SPARSE_OFF;
+            printf("Sparse attention: off\n");
+        } else if (!strcasecmp(argument, "sol")) {
+            state->config->sparse = H3_SPARSE_SOL;
+            printf("Sparse attention: sol\n");
+        } else if (!strcasecmp(argument, "veda")) {
+            state->config->sparse = H3_SPARSE_VEDA;
+            printf("Sparse attention: veda\n");
+        } else {
+            fprintf(stderr, "h3: use off, sol or veda\n");
+        }
+    } else if (!strcasecmp(command, "veda-sparsity")) {
+        if (!argument || !*argument) {
+            printf("Veda sparsity: %g\n",
+                   (double)state->config->veda_sparsity);
+        } else {
+            char *end = NULL;
+            double value = strtod(argument, &end);
+            if (!end || *end || !(value > 0.0) || value > 0.99)
+                fprintf(stderr, "h3: Veda sparsity must be in (0, 0.99]\n");
+            else {
+                state->config->veda_sparsity = (float)value;
+                printf("Veda sparsity: %g\n", value);
+            }
+        }
+    } else if (!strcasecmp(command, "sol-tau")) {
+        if (!argument || !*argument) {
+            printf("Sol tau: %g\n", (double)state->config->sol_tau);
+        } else {
+            char *end = NULL;
+            double value = strtod(argument, &end);
+            if (!end || *end || !(value > 0.0))
+                fprintf(stderr, "h3: Sol's tau must be positive\n");
+            else {
+                state->config->sol_tau = (float)value;
+                printf("Sol tau: %g\n", value);
+            }
+        }
+    } else if (!strcasecmp(command, "sol-min-tokens")) {
+        if (!argument || !*argument) {
+            printf("Sol min tokens: %u\n", state->config->sol_min_tokens);
+        } else {
+            char *end = NULL;
+            unsigned long value = strtoul(argument, &end, 10);
+            if (!end || *end || value > 0xFFFFFFFFu)
+                fprintf(stderr, "h3: Sol min tokens must be a count\n");
+            else {
+                state->config->sol_min_tokens = (uint32_t)value;
+                printf("Sol min tokens: %lu\n", value);
+            }
+        }
+    } else if (!strcasecmp(command, "sol-start-fraction")) {
+        if (!argument || !*argument) {
+            printf("Sol start fraction: %g\n",
+                   (double)state->config->sol_start_fraction);
+        } else {
+            char *end = NULL;
+            double value = strtod(argument, &end);
+            if (!end || *end || !(value >= 0.0) || value >= 1.0)
+                fprintf(stderr,
+                        "h3: Sol's dense-start fraction must be in [0, 1)\n");
+            else {
+                state->config->sol_start_fraction = (float)value;
+                printf("Sol start fraction: %g\n", value);
+            }
         }
     } else if (!strcasecmp(command, "ssd-streaming")) {
         int value;
