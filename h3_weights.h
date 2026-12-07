@@ -7,6 +7,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#define H3_MAX_DIMS 8
+
 typedef struct h3_weight_store h3_weight_store;
 
 /* Open every safetensors header in a component directory without reading
@@ -20,37 +22,35 @@ const h3_st_tensor *h3_weight_find(const h3_weight_store *store,
                                    const char *name,
                                    const h3_st_header **header);
 
+h3_gpu_dtype h3_weight_find_dtype(const h3_weight_store *store,
+                             const char *name,
+                             char *error, size_t error_size);
+
+int h3_weight_find_shape(const h3_weight_store *store,
+                                const char *name,
+                                uint32_t *shape,
+                                char *error, size_t error_size);
+
 /* Validate an exact BF16 shape, allocate a shared Metal buffer, and read the
  * payload directly into that buffer with no intermediate host allocation. */
-h3_gpu_tensor *h3_weight_load_bf16(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
-                                   char *error, size_t error_size);
-h3_gpu_tensor *h3_weight_load_f32(const h3_weight_store *store, h3_gpu *gpu,
-                                  const char *name, int ndim,
-                                  const uint64_t *shape,
-                                  char *error, size_t error_size);
+ h3_gpu_tensor *h3_weight_load(const h3_weight_store *store, h3_gpu *gpu,
+                                    const char *name,
+                                    char *error, size_t error_size);
 
-h3_gpu_tensor *h3_weight_load_f32_from_f16(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
+h3_gpu_tensor *h3_weight_load_as(const h3_weight_store *store, h3_gpu *gpu,
+                                   const char *name, h3_gpu_dtype dtype,
                                    char *error, size_t error_size);
 
-h3_gpu_tensor *h3_weight_load_f16_from_bf16(const h3_weight_store *store, h3_gpu *gpu,
-                                            const char *name, int ndim,
-                                            const uint64_t *shape,
+h3_gpu_tensor *h3_weight_load_bf16_to_f16(const h3_weight_store *store, h3_gpu *gpu,
+                                            const char *name,
                                             char *error, size_t error_size);
 
-h3_gpu_tensor *h3_weight_load_bf16_lora(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
-                                   const char *lora_a, const char *lora_b, uint64_t rank,
+h3_gpu_tensor *h3_weight_load_lora(const h3_weight_store *store, h3_weight_store **loras,
+                                   h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size);
 
-h3_gpu_tensor *h3_weight_load_f16_from_bf16_lora(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
-                                   const char *lora_a, const char *lora_b, uint64_t rank,
+h3_gpu_tensor *h3_weight_load_lora_bf16_to_f16(const h3_weight_store *store, h3_weight_store **loras,
+                                   h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size);
 
 #endif

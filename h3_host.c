@@ -147,15 +147,39 @@ int h3_schedule_build(int steps, h3_sigma_schedule *schedule) {
     return 1;
 }
 
-int h3_serving_schedule_build(int evaluations, float denoise, h3_sigma_schedule *schedule) {
+int h3_serving_schedule_build(int evaluations, h3_sigma_schedule *schedule) {
     if (!schedule || evaluations < 2 || evaluations > H3_MAX_STEPS) return 0;
     memset(schedule, 0, sizeof(*schedule));
     schedule->steps = evaluations;
     float denominator = (float)evaluations;
     for (int index = 0; index <= evaluations; index++) {
-        float base = denoise * (1.0f - (float)index / denominator);
+        float base = 1.0f - (float)index / denominator;
         schedule->video[index] = (float)H3_VIDEO_SIGMA_SHIFT * base /
             (1.0f + ((float)H3_VIDEO_SIGMA_SHIFT - 1.0f) * base);
+        schedule->audio[index] = (float)H3_AUDIO_SIGMA_SHIFT * base /
+            (1.0f + ((float)H3_AUDIO_SIGMA_SHIFT - 1.0f) * base);
+    }
+    schedule->video[evaluations] = 0.0f;
+    schedule->audio[evaluations] = 0.0f;
+    return 1;
+}
+
+int h3_upscaler_schedule_build(int evaluations, float denoise, int video_shift, float start_step_offset, h3_sigma_schedule *schedule) {
+    memset(schedule, 0, sizeof(*schedule));
+    if (!schedule || evaluations < 2 || evaluations > H3_MAX_STEPS) return 0;
+    if (denoise <= 0.0f) return 1;
+    if (denoise > 1.0f) denoise = 1.0f;
+    schedule->steps = evaluations;
+    float total_evaluations = (float)evaluations / denoise;
+    if (total_evaluations < (float)evaluations) total_evaluations = (float)evaluations;
+    float start_index = total_evaluations - (float)evaluations;
+    for (int index = 0; index < evaluations; index++) {
+        float offset = (index == 0) ? start_step_offset : 0.0f;
+        float global_index = start_index + (float)index + offset;
+        if (global_index > total_evaluations) global_index = total_evaluations;
+        float base = 1.0f - (global_index / total_evaluations);
+        schedule->video[index] = (float)video_shift * base /
+            (1.0f + ((float)video_shift - 1.0f) * base);
         schedule->audio[index] = (float)H3_AUDIO_SIGMA_SHIFT * base /
             (1.0f + ((float)H3_AUDIO_SIGMA_SHIFT - 1.0f) * base);
     }
@@ -498,6 +522,36 @@ const char *h3_path_join(const char *base, const char *relative) {
     return result;
 }
 
+const char* h3_extension_replace(const char *str, const char *old_ext, const char *new_ext) {
+    char *last_dot = strrchr(str, '.');
+    if (!last_dot) return NULL;
+    if (strcmp(last_dot, old_ext) != 0) return NULL;
+    size_t base_len = last_dot - str;
+    size_t new_ext_len = strlen(new_ext);
+    size_t total_len = base_len + new_ext_len + 1;
+    char *result = (char *)malloc(total_len);
+    if (!result) return NULL;
+    memcpy(result, str, base_len);
+    memcpy(result + base_len, new_ext, new_ext_len);
+    result[total_len - 1] = '\0';
+    return result;
+}
+
+void h3_rng_seed(h3_rng *rng, uint64_t seed) {
+    if (rng) {
+        rng->seed = seed;
+        rng->counter = 0;
+    }
+}
+
+uint64_t h3_rng_next(h3_rng *rng, size_t element_count) {
+    if (!rng) return 0;
+    uint64_t current_offset = rng->counter;
+    rng->counter += element_count;
+    return current_offset;
+}
+
+/*
 uint32_t h3_rng_u32(h3_rng *rng) {
     uint64_t old_state = rng->state;
     rng->state = old_state * UINT64_C(6364136223846793005) + rng->increment;
@@ -533,6 +587,7 @@ void h3_rng_fill_normal(h3_rng *rng, float *values, size_t count) {
         values[index] = h3_rng_normal(rng);
     }
 }
+*/
 
 int h3_resize_rgb24_high_quality(const uint8_t *input, int frames,
                                  int input_width, int input_height,

@@ -86,10 +86,8 @@ typedef struct {
 } h3_sigma_schedule;
 
 typedef struct {
-    uint64_t state;
-    uint64_t increment;
-    float spare;
-    int has_spare;
+    uint64_t seed;
+    uint64_t counter;
 } h3_rng;
 
 int h3_align_frame_count(int requested);
@@ -113,7 +111,8 @@ double h3_time_shift_sigma(double sigma, double from_shift, double to_shift);
 double h3_time_shift_slope(double sigma, double from_shift, double to_shift);
 int h3_schedule_build(int steps, h3_sigma_schedule *schedule);
 /* Released linear base grid: evaluations model forwards plus terminal zero. */
-int h3_serving_schedule_build(int evaluations, float denoise, h3_sigma_schedule *schedule);
+int h3_serving_schedule_build(int evaluations, h3_sigma_schedule *schedule);
+int h3_upscaler_schedule_build(int evaluations, float denoise, int video_shift, float start_step_offset, h3_sigma_schedule *schedule);
 
 int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
                     char *error, size_t error_size);
@@ -121,11 +120,19 @@ void h3_layout_free(h3_layout *layout);
 const char *h3_segment_name(h3_segment_kind kind);
 
 const char *h3_path_join(const char *base, const char *relative);
+const char* h3_extension_replace(const char *str, const char *old_ext, const char *new_ext);
 
+// Reset RNG object with a new seed
+void h3_rng_seed(h3_rng *rng, uint64_t seed);
+// Consume a chunk of the stream for a given element count and advance the counter
+uint64_t h3_rng_next(h3_rng *rng, size_t element_count);
+
+/*
 void h3_rng_seed(h3_rng *rng, uint64_t seed);
 uint32_t h3_rng_u32(h3_rng *rng);
 float h3_rng_normal(h3_rng *rng);
 void h3_rng_fill_normal(h3_rng *rng, float *values, size_t count);
+*/
 
 /* Resize interleaved RGB24 frames with Accelerate/vImage high-quality
  * resampling. The caller owns *output. Identity geometry still returns an

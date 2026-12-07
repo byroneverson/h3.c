@@ -1,5 +1,5 @@
-#ifndef H3_VIDEO_VAE_H
-#define H3_VIDEO_VAE_H
+#ifndef H3_VIDEO_DECODER_H
+#define H3_VIDEO_DECODER_H
 
 #include "h3_gpu.h"
 
@@ -28,18 +28,14 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
                         int latent_height, int latent_width,
                         h3_video_vae_progress progress, void *progress_opaque,
                         char *error, size_t error_size);
+// Decode N frames from the middle chunk of the given latent
 int h3_video_vae_decoder_preview(h3_video_vae_decoder *decoder,
-                        const float *normalized_latent, int latent_time,
-                        h3_video_frames *output, int *output_frame_index,
-                        char *error, size_t error_size);
-// Decode N frames from the middle chunk of the given latent.
-int h3_video_vae_decoder_decode_range(h3_video_vae_decoder *decoder,
-                        const float *normalized_latent, int latent_time,
+                        h3_gpu_tensor *video_latent, int latent_time,
                         int frame_count,
                         h3_video_frames *output, int *output_frame_index,
                         char *error, size_t error_size);
 int h3_video_vae_decoder_decode(h3_video_vae_decoder *decoder,
-                        const float *normalized_latent, int latent_time,
+                        h3_gpu_tensor *video_latent, int latent_time,
                         h3_video_frames *output,
                         char *error, size_t error_size);
 void h3_video_vae_decoder_free(h3_video_vae_decoder *decoder);
@@ -47,13 +43,14 @@ void h3_video_vae_decoder_free(h3_video_vae_decoder *decoder);
 /* Decode aligned H3 temporal chunks, using the released overlap/blend rules in
  * time and 256-pixel overlapping tiles in space. The two-token mode remains
  * available only for the diagnostic MLX fixture. */
-int h3_video_vae_decode(const char *weight_directory,
+/*int h3_video_vae_decode(const char *weight_directory,
                         const char *shader_source_path,
-                        const float *normalized_latent, int latent_time,
+                        h3_gpu_tensor *video_latent, int latent_time,
                         int latent_height, int latent_width,
                         h3_video_vae_progress progress, void *progress_opaque,
                         h3_video_frames *output,
-                        char *error, size_t error_size);
+                        char *error, size_t error_size);*/
+
 void h3_video_frames_free(h3_video_frames *frames);
 
 #endif

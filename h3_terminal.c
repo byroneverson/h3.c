@@ -16,7 +16,7 @@ extern char **environ;
 
 /* Match Iris: macOS graphical terminals otherwise display generated pixels at
  * roughly half their intended logical size on Retina screens. */
-static int terminal_zoom = 2;
+static uint32_t terminal_zoom = 2;
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
     if (!error || !error_size) return;
@@ -45,16 +45,16 @@ const char *h3_terminal_protocol_name(h3_terminal_protocol protocol) {
     }
 }
 
-int h3_terminal_set_zoom(int zoom) {
+int h3_terminal_set_zoom(uint32_t zoom) {
     if (zoom < 1) return 0;
     terminal_zoom = zoom;
     return 1;
 }
 
-int h3_terminal_display_dimensions(int width, int height,
-                                   int *display_width, int *display_height) {
+int h3_terminal_display_dimensions(uint32_t width, uint32_t height,
+                                   uint32_t *display_width, uint32_t *display_height) {
     if (!display_width || !display_height || width < 1 || height < 1 ||
-        width > INT_MAX / terminal_zoom || height > INT_MAX / terminal_zoom)
+        width > UINT32_MAX / terminal_zoom || height > UINT32_MAX / terminal_zoom)
         return 0;
     *display_width = width * terminal_zoom;
     *display_height = height * terminal_zoom;
@@ -121,7 +121,7 @@ static int packed_rgb(const uint8_t *rgb, int width, int height, int stride,
 static int kitty_display(const uint8_t *pixels, size_t size,
                          int width, int height,
                          char *error, size_t error_size) {
-    int display_width = 0, display_height = 0;
+    uint32_t display_width = 0, display_height = 0;
     if (!h3_terminal_display_dimensions(width, height,
                                         &display_width, &display_height)) {
         fail(error, error_size, "invalid Kitty display dimensions");
@@ -253,9 +253,9 @@ failure:
 }
 
 static int iterm2_display(const uint8_t *pixels, size_t size,
-                          int width, int height,
+                          uint32_t width, uint32_t height,
                           char *error, size_t error_size) {
-    int display_width = 0, display_height = 0;
+    uint32_t display_width = 0, display_height = 0;
     if (!h3_terminal_display_dimensions(width, height,
                                         &display_width, &display_height)) {
         fail(error, error_size, "invalid iTerm2 display dimensions");
@@ -286,7 +286,7 @@ static int iterm2_display(const uint8_t *pixels, size_t size,
 }
 
 int h3_terminal_display_rgb24(h3_terminal_protocol protocol,
-                              const uint8_t *rgb, int width, int height,
+                              const uint8_t *rgb, uint32_t width, uint32_t height,
                               int stride, char *error, size_t error_size) {
     uint8_t *copy = NULL;
     const uint8_t *pixels = NULL;

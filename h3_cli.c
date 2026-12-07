@@ -3,6 +3,7 @@
 #include "h3_ffmpeg.h"
 #include "h3_host.h"
 #include "h3_terminal.h"
+#include "h3_cache.h"
 #include "linenoise.h"
 
 #include <ctype.h>
@@ -25,7 +26,7 @@ extern char **environ;
 typedef struct {
     h3_ctx *ctx;
     const char *model_dir;
-    h3_params params;
+    h3_config *config;
     h3_reference references[12];
     char *first_frame;
     char *last_frame;
@@ -55,18 +56,18 @@ static void trim_trailing(char *text) {
         text[--length] = '\0';
 }
 
-static int parse_i32(const char *text, int minimum, int maximum, int *value) {
+static int parse_u32(const char *text, uint32_t minimum, uint32_t maximum, uint32_t *value) {
     char *end = NULL;
     errno = 0;
-    long parsed = strtol(text, &end, 10);
+    unsigned long parsed = strtoul(text, &end, 10);
     while (end && isspace((unsigned char)*end)) end++;
     if (errno || end == text || !end || *end || parsed < minimum ||
         parsed > maximum) return 0;
-    *value = (int)parsed;
+    *value = (uint32_t)parsed;
     return 1;
 }
 
-static int parse_u64_value(const char *text, uint64_t *value) {
+static int parse_u64(const char *text, uint64_t *value) {
     char *end = NULL;
     errno = 0;
     unsigned long long parsed = strtoull(text, &end, 10);
@@ -162,12 +163,12 @@ static void print_help(void) {
     puts("  !core-reuse [N]          Set or show core reuse");
     puts("  !token-reduction [on|off]  Toggle token reduction");
     puts("  !ssd-streaming [on|off]   Toggle original-BF16 SSD streaming");
-    puts("  !int8-row-fc2 [on|off]    Toggle faster one-scale FC2");
+    puts("  !use-int8-row-fc2 [on|off]  Toggle faster one-scale FC2");
     puts("  !reference-rope [on|off]  Toggle released spatial RoPE");
-    puts("  !first [PATH|clear]      Set, show, or clear first frame");
-    puts("  !last [PATH|clear]       Set, show, or clear last frame");
+    puts("  !first [PATH|free]       Set, show, or free first frame");
+    puts("  !last [PATH|free]        Set, show, or free last frame");
     puts("  !ref-image PATH          Append an ordered Ref2VA image");
-    puts("  !refs [clear]            List or clear ordered references");
+    puts("  !refs [free]             List or free ordered references");
     puts("  !ref-remove N            Remove ordered reference N");
     puts("  !show [on|off]           Toggle denoising previews");
     puts("  !zoom N                  Set terminal image zoom");
@@ -177,35 +178,35 @@ static void print_help(void) {
     puts("  !save [PATH]             Copy the last generated video");
     puts("  !again                   Repeat the last prompt");
     puts("  !cache                   Show reusable-session cache state");
-    puts("  !cache clear             Clear reusable-session caches");
+    puts("  !cache free              Free reusable-session caches");
     puts("  !quit                    Exit");
     puts("\nType a prompt on a line by itself to generate a video.");
 }
 
 static void print_status(const h3_cli_state *state) {
-    int aligned = h3_align_frame_count(state->params.frames);
-    printf("Size: %dx%d", state->params.width, state->params.height);
-    if (state->params.render_width)
-        printf(" (render %dx%d)", state->params.render_width,
-               state->params.render_height);
+    int aligned = h3_align_frame_count(state->config->frames);
+    printf("Size: %dx%d", state->config->width, state->config->height);
+    if (state->config->render_width)
+        printf(" (render %dx%d)", state->config->render_width,
+               state->config->render_height);
     printf("\nFrames: %d requested, %d generated (%.3g seconds)\n",
-           state->params.frames, aligned, (double)aligned / H3_FPS);
+           state->config->frames, aligned, (double)aligned / H3_FPS);
     printf("Steps: %d | reuse: %d | layers: %d | core reuse: %d | "
            "tokens: %s | weights: %s | FC2: %s\n",
-           state->params.steps, state->params.denoise_reuse,
-           state->params.dit_layers, state->params.core_reuse,
-           state->params.token_reduction ? "reduced" : "full",
-           state->params.ssd_streaming ? "SSD BF16" : "resident",
-           state->params.ssd_streaming ? "BF16" :
-           state->params.use_int8_row_fc2 ? "int8 row" : "int8 grouped");
-    printf("Spatial RoPE: %s\n", state->params.use_reference_rope ?
+           state->config->steps, state->config->reuse,
+           state->config->layers, state->config->core_reuse,
+           state->config->token_reduction ? "reduced" : "full",
+           state->config->ssd_streaming ? "SSD BF16" : "resident",
+           state->config->ssd_streaming ? "BF16" :
+           state->config->use_int8_row_fc2 ? "int8 row" : "int8 grouped");
+    printf("Spatial RoPE: %s\n", state->config->use_reference_rope ?
            "released reference" : "native 256 adapted");
     if (state->random_seed) puts("Seed: random");
-    else printf("Seed: %" PRIu64 "\n", state->params.seed);
+    else printf("Seed: %" PRIu64 "\n", state->config->seed);
     printf("First: %s\n", state->first_frame ? state->first_frame : "none");
     printf("Last: %s\n", state->last_frame ? state->last_frame : "none");
-    printf("References: %zu%s\n", state->params.reference_count,
-           state->params.reference_count ? " (use !refs to list)" : "");
+    printf("References: %zu%s\n", state->config->reference_count,
+           state->config->reference_count ? " (use !refs to list)" : "");
     printf("Show: %s | open: %s | output: %s\n",
            state->show ? "on" : "off", state->open_output ? "on" : "off",
            state->output_dir);
@@ -269,21 +270,21 @@ static int copy_reference(h3_reference *destination,
     return 1;
 }
 
-static void clear_references(h3_cli_state *state) {
-    for (size_t index = 0; index < state->params.reference_count; index++)
+static void free_references(h3_cli_state *state) {
+    for (size_t index = 0; index < state->config->reference_count; index++)
         free_reference(&state->references[index]);
-    state->params.reference_count = 0;
-    h3_cache_clear(state->ctx);
+    state->config->reference_count = 0;
+    h3_cache_free(state->ctx);
 }
 
 static void list_references(const h3_cli_state *state) {
-    if (!state->params.reference_count) {
+    if (!state->config->reference_count) {
         puts("References: none");
         return;
     }
     size_t picture = 0, video = 0, audio = 0;
     puts("Ordered references:");
-    for (size_t index = 0; index < state->params.reference_count; index++) {
+    for (size_t index = 0; index < state->config->reference_count; index++) {
         const h3_reference *reference = &state->references[index];
         size_t ordinal = 0;
         const char *label = NULL;
@@ -320,13 +321,13 @@ static void add_reference_image(h3_cli_state *state, char *argument) {
         return;
     }
     size_t images = 0;
-    for (size_t index = 0; index < state->params.reference_count; index++)
+    for (size_t index = 0; index < state->config->reference_count; index++)
         if (state->references[index].kind == H3_REFERENCE_IMAGE) images++;
     if (images >= 9) {
         fprintf(stderr, "h3: Ref2VA supports at most 9 image references\n");
         return;
     }
-    if (state->params.reference_count >= 12) {
+    if (state->config->reference_count >= 12) {
         fprintf(stderr, "h3: Ref2VA supports at most 12 ordered references\n");
         return;
     }
@@ -336,28 +337,28 @@ static void add_reference_image(h3_cli_state *state, char *argument) {
         fprintf(stderr, "h3: out of memory copying reference path\n");
         return;
     }
-    size_t index = state->params.reference_count++;
+    size_t index = state->config->reference_count++;
     state->references[index] = (h3_reference){H3_REFERENCE_IMAGE, path, NULL, 0};
-    h3_cache_clear(state->ctx);
+    h3_cache_free(state->ctx);
     printf("Added reference %zu as <Picture %zu>: %s\n",
            index + 1, images + 1, path);
 }
 
 static void remove_reference(h3_cli_state *state, char *argument) {
-    int number;
-    if (!parse_i32(skip_spaces(argument), 1, 12, &number) ||
-        (size_t)number > state->params.reference_count) {
+    uint32_t number;
+    if (!parse_u32(skip_spaces(argument), 1, 12, &number) ||
+        (size_t)number > state->config->reference_count) {
         fprintf(stderr, "Usage: !ref-remove N (see !refs)\n");
         return;
     }
     size_t index = (size_t)number - 1;
     free_reference(&state->references[index]);
-    for (size_t next = index + 1; next < state->params.reference_count; next++)
+    for (size_t next = index + 1; next < state->config->reference_count; next++)
         state->references[next - 1] = state->references[next];
-    state->params.reference_count--;
-    memset(&state->references[state->params.reference_count], 0,
+    state->config->reference_count--;
+    memset(&state->references[state->config->reference_count], 0,
            sizeof(state->references[0]));
-    h3_cache_clear(state->ctx);
+    h3_cache_free(state->ctx);
     printf("Removed reference %d.\n", number);
     list_references(state);
 }
@@ -370,14 +371,14 @@ static void set_anchor(h3_cli_state *state, int first, char *argument) {
         printf("%s: %s\n", name, *slot ? *slot : "none");
         return;
     }
-    if (!strcasecmp(argument, "clear")) {
+    if (!strcasecmp(argument, "free")) {
         free(*slot);
         *slot = NULL;
-        h3_cache_clear(state->ctx);
+        h3_cache_free(state->ctx);
         printf("%s: none\n", name);
         return;
     }
-    if (state->params.reference_count) {
+    if (state->config->reference_count) {
         fprintf(stderr, "h3: frame anchors cannot be combined with Ref2VA references\n");
         return;
     }
@@ -389,7 +390,7 @@ static void set_anchor(h3_cli_state *state, int first, char *argument) {
     }
     free(*slot);
     *slot = copy;
-    h3_cache_clear(state->ctx);
+    h3_cache_free(state->ctx);
     printf("%s: %s\n", name, *slot);
 }
 
@@ -424,7 +425,10 @@ static void open_video(const char *path) {
         fprintf(stderr, "h3: cannot open %s: %s\n", path, strerror(status));
 }
 
-static int generate(h3_cli_state *state, const char *prompt) {
+static int generate(h3_cli_state *state, const char *prompt,
+                    h3_frame_callback on_frame,
+                    h3_progress_callback on_progress,
+                    void *callback_opaque) {
     char output[H3_CLI_PATH];
     unsigned number = ++state->output_count;
     int length = snprintf(output, sizeof(output), "%s/video-%04u.mp4",
@@ -433,23 +437,23 @@ static int generate(h3_cli_state *state, const char *prompt) {
         fprintf(stderr, "h3: output path is too long\n");
         return 0;
     }
-    h3_params params = state->params;
-    params.seed = state->random_seed ? random_seed() : state->params.seed;
-    params.first_frame = state->first_frame;
-    params.last_frame = state->last_frame;
-    params.output_path = output;
-    params.preview_denoise = state->show && state->terminal != H3_TERM_NONE;
-    params.on_frame = params.preview_denoise ? cli_frame : NULL;
-    params.on_progress = cli_progress;
-    params.callback_opaque = state;
+    h3_config *config = state->config;
+    config->seed = state->random_seed ? random_seed() : state->config->seed;
+    config->first_frame = state->first_frame;
+    config->last_frame = state->last_frame;
+    config->output = output;
+    config->preview_denoise = state->show && state->terminal != H3_TERM_NONE;
+    on_frame = config->preview_denoise ? cli_frame : NULL;
+    on_progress = cli_progress;
+    callback_opaque = state;
     state->phase[0] = '\0';
     state->progress_active = 0;
     state->display_failed = 0;
-    printf("Seed: %" PRIu64 "\n", params.seed);
+    printf("Seed: %" PRIu64 "\n", config->seed);
     fflush(stdout);
     struct timespec begin, end;
     clock_gettime(CLOCK_MONOTONIC, &begin);
-    h3_result *result = h3_generate(state->ctx, prompt, &params);
+    h3_result *result = h3_generate(state->ctx, config, on_frame, on_progress, callback_opaque);
     clock_gettime(CLOCK_MONOTONIC, &end);
     if (!result) {
         if (state->progress_active) fputc('\n', stderr);
@@ -467,15 +471,15 @@ static int generate(h3_cli_state *state, const char *prompt) {
     return 1;
 }
 
-static int set_integer(char *argument, const char *name, int minimum,
-                       int maximum, int *slot) {
+static int set_u32(char *argument, const char *name, uint32_t minimum,
+                       uint32_t maximum, uint32_t *slot) {
     argument = skip_spaces(argument);
     if (!*argument) {
         printf("%s: %d\n", name, *slot);
         return 1;
     }
-    int value;
-    if (!parse_i32(argument, minimum, maximum, &value)) {
+    uint32_t value;
+    if (!parse_u32(argument, minimum, maximum, &value)) {
         fprintf(stderr, "h3: invalid %s\n", name);
         return 0;
     }
@@ -501,59 +505,59 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
     } else if (!strcasecmp(command, "seed")) {
         if (!*argument) {
             if (state->random_seed) puts("Seed: random");
-            else printf("Seed: %" PRIu64 "\n", state->params.seed);
+            else printf("Seed: %" PRIu64 "\n", state->config->seed);
         } else if (!strcasecmp(argument, "random") || !strcmp(argument, "-1")) {
             state->random_seed = 1;
             puts("Seed: random");
         } else {
             uint64_t value;
-            if (!parse_u64_value(argument, &value))
+            if (!parse_u64(argument, &value))
                 fprintf(stderr, "h3: invalid seed\n");
             else {
-                state->params.seed = value;
+                state->config->seed = value;
                 state->random_seed = 0;
                 printf("Seed: %" PRIu64 "\n", value);
             }
         }
     } else if (!strcasecmp(command, "size")) {
-        if (!*argument) printf("Size: %dx%d\n", state->params.width,
-                               state->params.height);
+        if (!*argument) printf("Size: %dx%d\n", state->config->width,
+                               state->config->height);
         else {
             int width, height;
             if (!parse_size(argument, &width, &height))
                 fprintf(stderr, "h3: size must be WxH\n");
             else {
-                state->params.width = width;
-                state->params.height = height;
+                state->config->width = width;
+                state->config->height = height;
                 printf("Size: %dx%d\n", width, height);
             }
         }
     } else if (!strcasecmp(command, "render-size")) {
         if (!*argument) {
-            if (state->params.render_width)
-                printf("Render size: %dx%d\n", state->params.render_width,
-                       state->params.render_height);
+            if (state->config->render_width)
+                printf("Render size: %dx%d\n", state->config->render_width,
+                       state->config->render_height);
             else puts("Render size: native");
         } else if (!strcasecmp(argument, "native")) {
-            state->params.render_width = state->params.render_height = 0;
+            state->config->render_width = state->config->render_height = 0;
             puts("Render size: native");
         } else {
             int width, height;
             if (!parse_size(argument, &width, &height))
                 fprintf(stderr, "h3: render size must be WxH or native\n");
             else {
-                state->params.render_width = width;
-                state->params.render_height = height;
+                state->config->render_width = width;
+                state->config->render_height = height;
                 printf("Render size: %dx%d\n", width, height);
             }
         }
     } else if (!strcasecmp(command, "frames")) {
-        set_integer(argument, "Frames", 1, INT32_MAX, &state->params.frames);
+        set_u32(argument, "Frames", 1, UINT32_MAX, &state->config->frames);
     } else if (!strcasecmp(command, "seconds")) {
         if (!*argument) {
             printf("Seconds: %.3g (%d aligned frames)\n",
-                   (double)h3_align_frame_count(state->params.frames) / H3_FPS,
-                   h3_align_frame_count(state->params.frames));
+                   (double)h3_align_frame_count(state->config->frames) / H3_FPS,
+                   h3_align_frame_count(state->config->frames));
         } else {
             char *end = NULL;
             errno = 0;
@@ -565,56 +569,56 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
                 frames > INT32_MAX) {
                 fprintf(stderr, "h3: invalid duration\n");
             } else {
-                state->params.frames = (int)llround(frames);
+                state->config->frames = (int)llround(frames);
                 printf("Seconds: %.3g (%d aligned frames)\n", seconds,
-                       h3_align_frame_count(state->params.frames));
+                       h3_align_frame_count(state->config->frames));
             }
         }
     } else if (!strcasecmp(command, "steps")) {
-        set_integer(argument, "Steps", 1, H3_MAX_STEPS, &state->params.steps);
+        set_u32(argument, "Steps", 1, H3_MAX_STEPS, &state->config->steps);
     } else if (!strcasecmp(command, "reuse")) {
-        set_integer(argument, "Reuse", 1, 32, &state->params.denoise_reuse);
+        set_u32(argument, "Reuse", 1, 32, &state->config->reuse);
     } else if (!strcasecmp(command, "layers")) {
-        set_integer(argument, "Layers", H3_MIN_DIT_LAYERS,
-                    H3_DEFAULT_DIT_LAYERS, &state->params.dit_layers);
+        set_u32(argument, "Layers", H3_MIN_DIT_LAYERS,
+                    H3_DEFAULT_DIT_LAYERS, &state->config->layers);
     } else if (!strcasecmp(command, "core-reuse")) {
-        set_integer(argument, "Core reuse", 1, 6, &state->params.core_reuse);
+        set_u32(argument, "Core reuse", 1, 6, &state->config->core_reuse);
     } else if (!strcasecmp(command, "token-reduction")) {
         int value;
-        if (!parse_toggle(argument, state->params.token_reduction, &value))
+        if (!parse_toggle(argument, state->config->token_reduction, &value))
             fprintf(stderr, "h3: use on or off\n");
         else {
-            state->params.token_reduction = value;
+            state->config->token_reduction = value;
             printf("Token reduction: %s\n", value ? "on" : "off");
         }
     } else if (!strcasecmp(command, "ssd-streaming")) {
         int value;
-        if (!parse_toggle(argument, state->params.ssd_streaming, &value))
+        if (!parse_toggle(argument, state->config->ssd_streaming, &value))
             fprintf(stderr, "h3: use on or off\n");
-        else if (value && state->params.use_int8_row_fc2)
+        else if (value && state->config->use_int8_row_fc2)
             fprintf(stderr,
                     "h3: disable !int8-row-fc2 before SSD streaming\n");
         else {
-            state->params.ssd_streaming = value;
+            state->config->ssd_streaming = value;
             printf("SSD streaming: %s\n", value ? "on" : "off");
         }
-    } else if (!strcasecmp(command, "int8-row-fc2")) {
+    } else if (!strcasecmp(command, "use-int8-row-fc2")) {
         int value;
-        if (!parse_toggle(argument, state->params.use_int8_row_fc2, &value))
+        if (!parse_toggle(argument, state->config->use_int8_row_fc2, &value))
             fprintf(stderr, "h3: use on or off\n");
-        else if (value && state->params.ssd_streaming)
+        else if (value && state->config->ssd_streaming)
             fprintf(stderr,
                     "h3: disable !ssd-streaming before int8 row FC2\n");
         else {
-            state->params.use_int8_row_fc2 = value;
+            state->config->use_int8_row_fc2 = value;
             printf("FC2 int8 row scaling: %s\n", value ? "on" : "off");
         }
     } else if (!strcasecmp(command, "reference-rope")) {
         int value;
-        if (!parse_toggle(argument, state->params.use_reference_rope, &value))
+        if (!parse_toggle(argument, state->config->use_reference_rope, &value))
             fprintf(stderr, "h3: use on or off\n");
         else {
-            state->params.use_reference_rope = value;
+            state->config->use_reference_rope = value;
             printf("Reference spatial RoPE: %s\n", value ? "on" : "off");
         }
     } else if (!strcasecmp(command, "first")) set_anchor(state, 1, argument);
@@ -623,10 +627,10 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         add_reference_image(state, argument);
     else if (!strcasecmp(command, "refs")) {
         if (!*argument) list_references(state);
-        else if (!strcasecmp(argument, "clear")) {
-            clear_references(state);
+        else if (!strcasecmp(argument, "free")) {
+            free_references(state);
             puts("References: none");
-        } else fprintf(stderr, "h3: use !refs or !refs clear\n");
+        } else fprintf(stderr, "h3: use !refs or !refs free\n");
     } else if (!strcasecmp(command, "ref-remove"))
         remove_reference(state, argument);
     else if (!strcasecmp(command, "show")) {
@@ -640,19 +644,19 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
             printf("Show: %s\n", value ? "on" : "off");
         }
     } else if (!strcasecmp(command, "zoom")) {
-        int value;
-        if (!parse_i32(argument, 1, INT32_MAX, &value) ||
+        uint32_t value;
+        if (!parse_u32(argument, 1, UINT32_MAX, &value) ||
             !h3_terminal_set_zoom(value)) fprintf(stderr, "h3: invalid zoom\n");
         else printf("Zoom: %dx\n", value);
     } else if (!strcasecmp(command, "preview-mode")) {
         if (!*argument)
-            printf("Preview mode: %s\n", state->params.preview_mode ==
+            printf("Preview mode: %s\n", state->config->preview_mode ==
                    H3_PREVIEW_ESTIMATE ? "estimate" : "raw");
         else if (!strcasecmp(argument, "raw")) {
-            state->params.preview_mode = H3_PREVIEW_RAW;
+            state->config->preview_mode = H3_PREVIEW_RAW;
             puts("Preview mode: raw");
         } else if (!strcasecmp(argument, "estimate")) {
-            state->params.preview_mode = H3_PREVIEW_ESTIMATE;
+            state->config->preview_mode = H3_PREVIEW_ESTIMATE;
             puts("Preview mode: estimate");
         } else fprintf(stderr, "h3: use raw or estimate\n");
     } else if (!strcasecmp(command, "open")) {
@@ -681,11 +685,11 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
             else printf("Saved: %s\n", destination);
         }
     } else if (!strcasecmp(command, "cache")) {
-        if (!strcasecmp(argument, "clear")) {
-            h3_cache_clear(state->ctx);
-            puts("Cache cleared.");
+        if (!strcasecmp(argument, "free")) {
+            h3_cache_free(state->ctx);
+            puts("Cache freed.");
         } else if (*argument) {
-            fprintf(stderr, "h3: use !cache or !cache clear\n");
+            fprintf(stderr, "h3: use !cache or !cache free\n");
         } else {
             h3_cache_info info;
             h3_cache_get_info(state->ctx, &info);
@@ -701,26 +705,24 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
     return 0;
 }
 
-int h3_cli_run(h3_ctx *ctx, const char *model_dir,
-               const h3_params *initial, int show,
-               int seed_was_given) {
+int h3_cli_run(h3_ctx *ctx, h3_config *initial, int show) {
     h3_cli_state state;
     memset(&state, 0, sizeof(state));
     state.ctx = ctx;
     h3_cache_set_enabled(ctx, 1);
-    state.model_dir = model_dir;
-    state.params = *initial;
-    const h3_reference *initial_references = initial->references;
+    state.model_dir = initial->model_dir;
+    state.config = initial;
+    h3_reference *initial_references = initial->references;
     size_t initial_reference_count = initial->reference_count;
-    state.params.references = state.references;
-    state.params.reference_count = 0;
-    state.params.output_path = NULL;
-    state.params.first_frame = NULL;
-    state.params.last_frame = NULL;
-    state.params.on_frame = NULL;
-    state.params.on_progress = NULL;
-    state.params.callback_opaque = NULL;
-    state.random_seed = !seed_was_given;
+    state.config->references = state.references;
+    state.config->reference_count = 0;
+    state.config->output = NULL;
+    state.config->first_frame = NULL;
+    state.config->last_frame = NULL;
+    h3_frame_callback on_frame = NULL;
+    h3_progress_callback on_progress = NULL;
+    void *callback_opaque = NULL;
+    state.random_seed = (initial->seed < 0);
     state.terminal = h3_terminal_detect();
     state.show = show && state.terminal != H3_TERM_NONE;
     if (initial->first_frame) state.first_frame = strdup(initial->first_frame);
@@ -739,12 +741,12 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
                             &initial_references[index])) {
             fprintf(stderr, "h3: cannot copy initial reference %zu\n",
                     index + 1);
-            clear_references(&state);
+            free_references(&state);
             free(state.first_frame);
             free(state.last_frame);
             return 1;
         }
-        state.params.reference_count++;
+        state.config->reference_count++;
     }
     snprintf(state.output_dir, sizeof(state.output_dir), "/tmp/h3-XXXXXX");
     if (!mkdtemp(state.output_dir)) {
@@ -752,7 +754,7 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
                 strerror(errno));
         free(state.first_frame);
         free(state.last_frame);
-        clear_references(&state);
+        free_references(&state);
         return 1;
     }
 
@@ -765,7 +767,7 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
     linenoiseHistorySetMaxLen(500);
     linenoiseSetMultiLine(1);
 
-    printf("H3 Interactive Mode\nModel: %s\nOutputs: %s\n", model_dir,
+    printf("H3 Interactive Mode\nModel: %s\nOutputs: %s\n", initial->model_dir,
            state.output_dir);
     if (show && state.terminal == H3_TERM_NONE)
         puts("Display unavailable in this terminal.");
@@ -788,11 +790,11 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
                 char *prompt = strdup(state.last_prompt);
                 if (!prompt) fprintf(stderr, "h3: out of memory copying prompt\n");
                 else {
-                    generate(&state, prompt);
+                    generate(&state, prompt, on_frame, on_progress, callback_opaque);
                     free(prompt);
                 }
             }
-            else if (*input != '!') generate(&state, input);
+            else if (*input != '!') generate(&state, input, on_frame, on_progress, callback_opaque);
         }
         free(line);
     }
@@ -800,7 +802,7 @@ int h3_cli_run(h3_ctx *ctx, const char *model_dir,
     free(state.first_frame);
     free(state.last_frame);
     free(state.last_prompt);
-    clear_references(&state);
+    free_references(&state);
     puts("Goodbye.");
     return 0;
 }

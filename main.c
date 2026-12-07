@@ -1,13 +1,12 @@
 #include "h3.h"
 #include "h3_cli.h"
-#include "h3_host.h"
+#include "h3_config.h"
 #include "h3_terminal.h"
 
 #include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <inttypes.h>
-#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,152 +15,81 @@
 
 static void usage(const char *program) {
     fprintf(stderr,
-        "Usage: %s -d MODEL_DIR [options]              # interactive\n"
-        "       %s -d MODEL_DIR -p PROMPT [-o OUTPUT] [options]\n"
-        "       %s -d MODEL_DIR --info\n\n"
-        "Options:\n"
-        "  -d, --model-dir PATH   MiniMax-H3 local directory\n"
-        "  -p, --prompt TEXT      Raw H3 prompt\n"
-        "  -o, --output PATH      Output MP4 (default: outputs/h3.mp4)\n"
-        "      --width N          Output width (default: 864)\n"
-        "      --height N         Output height (default: 480)\n"
-        "      --render-width N   Lower internal model width (optional)\n"
-        "      --render-height N  Lower internal model height (optional)\n"
-        "      --frames N         Requested frames (default: 56)\n"
-        "      --seconds N        Requested duration at 24 fps (instead of --frames)\n"
-        "      --steps N          Denoising passes (default: 20)\n"
-        "      --reuse N          Denoiser reuse: 1 close, 2 fast, 3 aggressive\n"
-        "      --layers N         DiT blocks: 50 exact, 45 fast, 40 aggressive\n"
-        "      --core-reuse N     Core refresh: 1 exact, 4 fast, 6 aggressive\n"
-        "      --token-reduction  Pair video tokens in middle DiT blocks\n"
-        "      --ssd-streaming    Stream original BF16 DiT layers from SSD\n"
-        "      --use-int8-row-fc2 Faster one-scale int8 FC2 (M5)\n"
-        "      --use-reference-rope  Disable native 256 RoPE adaptation\n"
-        "      --use-slower-bf16-mlp  Force close-reference BF16/MPS MLP\n"
-        "      --use-slower-bf16-qkv  Force close-reference BF16 QKV\n"
-        "      --use-slower-bf16-attention-output  Force BF16 attention output\n"
-        "      --use-slower-row-major-attention-output  Restore SDPA transpose\n"
-        "      --use-slower-unfused-int8-inputs  Keep standalone quantizers\n"
-        "      --use-slower-unfused-qkv-rope  Keep separate Q/K norm/RoPE\n"
-        "      --use-slower-scalar-qkv-rms  Force scalar Q/K RMS loads\n"
-        "      --use-slower-uncached-int8-scales  Reread projection scales\n"
-        "      --use-slower-dynamic-fc1-k  Use runtime-bound FC1 K loop\n"
-        "      --use-slower-grouped-quantizer  Force 256-thread FC2 quantizer\n"
-        "      --seed N           Random seed (default: 42)\n"
-        "      --first-frame PATH First-frame conditioning image\n"
-        "      --last-frame PATH  Last-frame conditioning image\n"
-        "      --ref-image PATH    Append an ordered Ref2VA image\n"
-        "      --ref-image-size S  Image sizing: match (default) or max\n"
-        "      --ref-video PATH    Append video, including embedded audio\n"
-        "      --ref-silent-video PATH  Append video without its audio\n"
-        "      --ref-video-audio VIDEO AUDIO  Append video + soundtrack\n"
-        "      --ref-audio PATH    Append an ordered standalone audio clip\n"
-        "      --frames-dir PATH  Write generated frames as PPM files\n"
-        "      --show             Display a frame after every denoising step (M5)\n"
-        "      --zoom N           Terminal image zoom (default: 2 for Retina)\n"
-        "      --preview-frames N Decode N frames from the middle chunk per\n"
-        "                         denoising step (default: 1, middle frame only)\n"
-        "      --preview-mode M   Preview reconstruction: raw (default, shows the\n"
-        "                         literal noisy sample) or estimate (reconstructs\n"
-        "                         the estimated clean sample, sharpens earlier)\n"
-        "      --use-text-encoder S  Text encoder size: 32b (default), 8b, or 4b\n"
-        "      --use-f16-dit      Use f16 for dit blocks (Amduraznak's fix modified for M1)\n"
-        "      --lup-enabled      Enable latent upscaler (LBH-123-AI's latent upscaler)\n"
-        "      --lup-scale S      Latent upscaler scale (default: 2.0)\n"
-        "      --lup-steps S      Latent upscaler hi-res steps (default: 4)\n"
-        "      --profile          Print per-phase Metal timing and allocation data\n"
-        "      --info             Inspect model/device without mapping weights\n"
-        "  -h, --help             Show this help\n",
-        program, program, program);
-}
-
-static float parse_float(const char *value, const char *label) {
-    char *end = NULL;
-    errno = 0;
-    float parsed = strtof(value, &end);
-    if (errno || !end || *end) {
-        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
-        exit(2);
-    }
-    return parsed;
-}
-
-static int parse_int(const char *value, const char *label) {
-    char *end = NULL;
-    errno = 0;
-    long parsed = strtol(value, &end, 10);
-    if (errno || !end || *end || parsed < 0 || parsed > INT32_MAX) {
-        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
-        exit(2);
-    }
-    return (int)parsed;
-}
-
-static int frames_from_seconds(const char *value) {
-    char *end = NULL;
-    errno = 0;
-    double seconds = strtod(value, &end);
-    double frames = seconds * (double)H3_FPS;
-    if (errno || !end || *end || !isfinite(seconds) || seconds <= 0.0 ||
-        !isfinite(frames) || frames > (double)INT32_MAX) {
-        fprintf(stderr, "h3: invalid seconds: %s\n", value);
-        exit(2);
-    }
-    long long rounded = llround(frames);
-    if (rounded < 1 || rounded > INT32_MAX) {
-        fprintf(stderr, "h3: invalid seconds: %s\n", value);
-        exit(2);
-    }
-    return (int)rounded;
-}
-
-static uint32_t parse_u32(const char *value, const char *label) {
-    char *end = NULL;
-    errno = 0;
-    const char *ptr = value;
-    while (isspace((unsigned char)*ptr)) {
-        ptr++;
-    }
-    if (*ptr == '-') {
-        fprintf(stderr, "h3: invalid %s (negative value not allowed): %s\n", label, value);
-        exit(2);
-    }
-    unsigned long parsed = strtoul(value, &end, 10);
-    if (errno || !end || *end) {
-        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
-        exit(2);
-    }
-    return (uint32_t)parsed;
-}
-
-static uint64_t parse_u64(const char *value, const char *label) {
-    char *end = NULL;
-    errno = 0;
-    const char *ptr = value;
-    while (isspace((unsigned char)*ptr)) {
-        ptr++;
-    }
-    if (*ptr == '-') {
-        fprintf(stderr, "h3: invalid %s (negative value not allowed): %s\n", label, value);
-        exit(2);
-    }
-    unsigned long long parsed = strtoull(value, &end, 10);
-    if (errno || !end || *end) {
-        fprintf(stderr, "h3: invalid %s: %s\n", label, value);
-        exit(2);
-    }
-    return (uint64_t)parsed;
-}
-
-static h3_reference *append_reference(h3_reference references[12],
-                                      size_t *count) {
-    if (*count >= 12) {
-        fprintf(stderr, "h3: Ref2VA supports at most 12 references\n");
-        exit(2);
-    }
-    h3_reference *reference = &references[(*count)++];
-    memset(reference, 0, sizeof(*reference));
-    return reference;
+        "Usage: %s --config CONFIG_FILE\n"
+        "       %s --help\n\n"
+        "Description:\n"
+        "  MiniMax-H3 inference harness driven by a JSON configuration file.\n\n"
+        "Supported JSON Configuration Keys:\n"
+        "  • Paths:\n"
+        "      \"model-dir\"          MiniMax-H3 local directory (required: string)\n"
+        "      \"output\"             Output MP4 path (string)\n"
+        "  • Prompt:\n"
+        "      \"prompt\"             Raw H3 prompt (required: string)\n"
+        "  • Resolution:\n"
+        "      \"width\"              Output width (default: 512)\n"
+        "      \"height\"             Output height (default: 512)\n"
+        "      \"render-width\"       Lower internal model width (optional)\n"
+        "      \"render-height\"      Lower internal model height (optional)\n"
+        "  • Timing:\n"
+        "      \"frames\"             Requested frames (default: 1)\n"
+        "      \"seconds\"            Requested duration at 24 fps (instead of frames)\n"
+        "  • Iteration:\n"
+        "      \"steps\"              Denoising passes (default: 20)\n"
+        "      \"reuse\"              Denoiser reuse: 1 close, 2 fast, 3 aggressive\n"
+        "      \"layers\"             DiT blocks: 50 exact, 45 fast, 40 aggressive\n"
+        "      \"core-reuse\"         Core refresh: 1 exact, 4 fast, 6 aggressive\n"
+        "  • Seed:\n"
+        "      \"seed\"               Random seed (default: 42)\n"
+        "  • References:\n"
+        "      \"first-frame\"        First-frame conditioning image path\n"
+        "      \"last-frame\"         Last-frame conditioning image path\n"
+        "      \"ref-image-size\"     Image sizing: \"match\" (default) or \"max\"\n"
+        "      \"references\"         Array of conditioning reference objects (max 12):\n"
+        "                             - {\"type\": \"image\", \"path\": \"...\"}\n"
+        "                             - {\"type\": \"video\", \"path\": \"...\", \"audio\": true/false}\n"
+        "                             - {\"type\": \"video-audio\", \"path\": \"...\", \"audio-path\": \"...\"}\n"
+        "                             - {\"type\": \"audio\", \"path\": \"...\"}\n"
+        "      \"frames-dir\"         Write generated frames as PPM files path\n"
+        "  • Preview:\n"
+        "      \"show\"               Display a frame after every denoising step (M5) (bool)\n"
+        "      \"zoom\"               Terminal image zoom (default: 1.0)\n"
+        "      \"preview-frames\"     Decode N frames from middle chunk per step\n"
+        "      \"preview-mode\"       Preview reconstruction: \"raw\" or \"estimate\"\n"
+        "  • Text Encoder Adapter:\n"
+        "      \"text-enc-size\"      Text encoder size: \"32b\" (default), \"8b\", or \"4b\"\n"
+        "  • Float16 Support (M1):\n"
+        "      \"use-f16-dit\"        Use f16 for dit blocks (bool)\n"
+        "  • Loras:\n"
+        "      \"loras\"              LoRA objects {\"path\": \"...\", \"strength\": 1.0}, max 8\n"
+        "  • Latent Upscaler:\n"
+        "      \"lup-enabled\"        Enable latent upscaler (bool)\n"
+        "      \"lup-scale\"          Latent upscaler scale (default: 1.0)\n"
+        "      \"lup-denoise\"        Latent upscaler schedule denoise (default: 0.75)\n"
+        "      \"lup-steps\"          Latent upscaler hi-res steps (default: 3)\n"
+        "      \"lup-shift\"          Latent upscaler video sigma shift (default: 6.0)\n"
+        "      \"lup-start-offset\"   Latent upscaler explicit Step-0 index offset (default: 0.5)\n"
+        "  • Memory Optimization:\n"
+        "      \"token-reduction\"    Reduce token count (default: false)\n"
+        "      \"ssd-streaming\"      Stream DiT layers from disk (default: false)\n"
+        "  • Slower/Fallback Paths:\n"
+        "      \"use-int8-row-fc2\"   Faster one-scale int8 FC2 (M5)\n"
+        "      \"use-reference-rope\" Disable native 256 RoPE adaptation\n"
+        "      \"use-slower-bf16-mlp\"  Force close-reference BF16/MPS MLP\n"
+        "      \"use-slower-bf16-qkv\"  Force close-reference BF16 QKV\n"
+        "      \"use-slower-bf16-attention-output\"  Force BF16 attention output\n"
+        "      \"use-slower-row-major-attention-output\"  Restore SDPA transpose\n"
+        "      \"use-slower-unfused-int8-inputs\"  Keep standalone quantizers\n"
+        "      \"use-slower-unfused-qkv-rope\"  Keep separate Q/K norm/RoPE\n"
+        "      \"use-slower-scalar-qkv-rms\"  Force scalar Q/K RMS loads\n"
+        "      \"use-slower-uncached-int8-scales\"  Reread projection scales\n"
+        "      \"use-slower-dynamic-fc1-k\"  Use runtime-bound FC1 K loop\n"
+        "      \"use-slower-grouped-quantizer\"  Force 256-thread FC2 quantizer\n"
+        "  • Utility:\n"
+        "      \"profile\"            Print per-phase Metal timing and allocation data (bool)\n"
+        "      \"info\"               Inspect model/device without mapping weights (bool)\n\n"
+        "  -c, --config CONFIG_FILE Configuration file path\n"
+        "  -h, --help               Show this help\n",
+        program, program);
 }
 
 static double gib(uint64_t bytes) {
@@ -278,340 +206,75 @@ static int cli_frame(const h3_frame *frame, void *opaque) {
     return 0;
 }
 
+static const struct option options[] = {
+    {"config", required_argument, NULL, 'c'},
+    {"help", no_argument, NULL, 'h'},
+    {NULL, 0, NULL, 0}
+};
+
 int main(int argc, char **argv) {
-    enum { OPT_WIDTH = 1000, OPT_HEIGHT, OPT_RENDER_WIDTH, OPT_RENDER_HEIGHT,
-           OPT_FRAMES, OPT_SECONDS, OPT_STEPS, OPT_REUSE,
-           OPT_LAYERS,
-           OPT_CORE_REUSE,
-           OPT_TOKEN_REDUCTION,
-           OPT_SSD_STREAMING,
-           OPT_USE_INT8_ROW_FC2,
-           OPT_USE_REFERENCE_ROPE,
-           OPT_USE_SLOWER_BF16_MLP,
-           OPT_USE_SLOWER_BF16_QKV,
-           OPT_USE_SLOWER_BF16_ATTENTION_OUTPUT,
-           OPT_USE_SLOWER_ROW_MAJOR_ATTENTION_OUTPUT,
-           OPT_USE_SLOWER_UNFUSED_INT8_INPUTS,
-           OPT_USE_SLOWER_UNFUSED_QKV_ROPE,
-           OPT_USE_SLOWER_SCALAR_QKV_RMS,
-           OPT_USE_SLOWER_UNCACHED_INT8_SCALES,
-           OPT_USE_SLOWER_DYNAMIC_FC1_K,
-           OPT_USE_SLOWER_GROUPED_QUANTIZER,
-           OPT_SEED,
-           OPT_FIRST, OPT_LAST, OPT_REF_IMAGE, OPT_REF_IMAGE_SIZE,
-           OPT_REF_VIDEO, OPT_REF_SILENT_VIDEO, OPT_REF_VIDEO_AUDIO,
-           OPT_REF_AUDIO, OPT_FRAMES_DIR, OPT_SHOW, OPT_ZOOM,
-           OPT_PREVIEW_FRAMES, OPT_PREVIEW_MODE,
-           OPT_TEXT_ENC_SIZE,
-           OPT_USE_F16_DIT,
-           OPT_LUP_ENABLED,
-           OPT_LUP_SCALE,
-           OPT_LUP_STEPS,
-           OPT_PROFILE, OPT_INFO };
-    static const struct option options[] = {
-        {"model-dir", required_argument, NULL, 'd'},
-        {"prompt", required_argument, NULL, 'p'},
-        {"output", required_argument, NULL, 'o'},
-        {"width", required_argument, NULL, OPT_WIDTH},
-        {"height", required_argument, NULL, OPT_HEIGHT},
-        {"render-width", required_argument, NULL, OPT_RENDER_WIDTH},
-        {"render-height", required_argument, NULL, OPT_RENDER_HEIGHT},
-        {"frames", required_argument, NULL, OPT_FRAMES},
-        {"seconds", required_argument, NULL, OPT_SECONDS},
-        {"steps", required_argument, NULL, OPT_STEPS},
-        {"reuse", required_argument, NULL, OPT_REUSE},
-        {"layers", required_argument, NULL, OPT_LAYERS},
-        {"core-reuse", required_argument, NULL, OPT_CORE_REUSE},
-        {"token-reduction", no_argument, NULL, OPT_TOKEN_REDUCTION},
-        {"ssd-streaming", no_argument, NULL, OPT_SSD_STREAMING},
-        {"use-int8-row-fc2", no_argument, NULL, OPT_USE_INT8_ROW_FC2},
-        {"use-reference-rope", no_argument, NULL, OPT_USE_REFERENCE_ROPE},
-        {"use-slower-bf16-mlp", no_argument, NULL,
-         OPT_USE_SLOWER_BF16_MLP},
-        {"use-slower-bf16-qkv", no_argument, NULL,
-         OPT_USE_SLOWER_BF16_QKV},
-        {"use-slower-bf16-attention-output", no_argument, NULL,
-         OPT_USE_SLOWER_BF16_ATTENTION_OUTPUT},
-        {"use-slower-row-major-attention-output", no_argument, NULL,
-         OPT_USE_SLOWER_ROW_MAJOR_ATTENTION_OUTPUT},
-        {"use-slower-unfused-int8-inputs", no_argument, NULL,
-         OPT_USE_SLOWER_UNFUSED_INT8_INPUTS},
-        {"use-slower-unfused-qkv-rope", no_argument, NULL,
-         OPT_USE_SLOWER_UNFUSED_QKV_ROPE},
-        {"use-slower-scalar-qkv-rms", no_argument, NULL,
-         OPT_USE_SLOWER_SCALAR_QKV_RMS},
-        {"use-slower-uncached-int8-scales", no_argument, NULL,
-         OPT_USE_SLOWER_UNCACHED_INT8_SCALES},
-        {"use-slower-dynamic-fc1-k", no_argument, NULL,
-         OPT_USE_SLOWER_DYNAMIC_FC1_K},
-        {"use-slower-grouped-quantizer", no_argument, NULL,
-         OPT_USE_SLOWER_GROUPED_QUANTIZER},
-        {"seed", required_argument, NULL, OPT_SEED},
-        {"first-frame", required_argument, NULL, OPT_FIRST},
-        {"last-frame", required_argument, NULL, OPT_LAST},
-        {"ref-image", required_argument, NULL, OPT_REF_IMAGE},
-        {"ref-image-size", required_argument, NULL, OPT_REF_IMAGE_SIZE},
-        {"ref-video", required_argument, NULL, OPT_REF_VIDEO},
-        {"ref-silent-video", required_argument, NULL, OPT_REF_SILENT_VIDEO},
-        {"ref-video-audio", required_argument, NULL, OPT_REF_VIDEO_AUDIO},
-        {"ref-audio", required_argument, NULL, OPT_REF_AUDIO},
-        {"frames-dir", required_argument, NULL, OPT_FRAMES_DIR},
-        {"show", no_argument, NULL, OPT_SHOW},
-        {"zoom", required_argument, NULL, OPT_ZOOM},
-        {"preview-frames", required_argument, NULL, OPT_PREVIEW_FRAMES},
-        {"preview-mode", required_argument, NULL, OPT_PREVIEW_MODE},
-        {"use-text-encoder", required_argument, NULL, OPT_TEXT_ENC_SIZE},
-        {"use-f16-dit", no_argument, NULL, OPT_USE_F16_DIT},
-        {"lup-enabled", no_argument, NULL, OPT_LUP_ENABLED},
-        {"lup-scale", required_argument, NULL, OPT_LUP_SCALE},
-        {"lup-steps", required_argument, NULL, OPT_LUP_STEPS},
-        {"profile", no_argument, NULL, OPT_PROFILE},
-        {"info", no_argument, NULL, OPT_INFO},
-        {"help", no_argument, NULL, 'h'},
-        {NULL, 0, NULL, 0}
-    };
-    const char *model_dir = NULL;
-    const char *prompt = NULL;
-    const char *output = "outputs/h3.mp4";
-    h3_params params = H3_PARAMS_DEFAULT;
-    h3_reference references[12];
-    size_t reference_count = 0;
+    char *output_default = "outputs/h3.mp4";
+    h3_frame_callback on_frame;
+    h3_progress_callback on_progress;
+    void *callback_opaque;
     cli_state cli = {{0}, 0, -1, -1, H3_TERM_NONE, 0, NULL, 0};
-    int show = 0;
-    int profile = 0;
-    int info = 0;
-    int frames_given = 0;
-    int seconds_given = 0;
-    int seed_given = 0;
+
+    char *config_path = NULL;
     int option;
-    while ((option = getopt_long(argc, argv, "d:p:o:h", options, NULL)) != -1) {
+    while ((option = getopt_long(argc, argv, "c:h", options, NULL)) != -1) {
         switch (option) {
-            case 'd': model_dir = optarg; break;
-            case 'p': prompt = optarg; break;
-            case 'o': output = optarg; break;
-            case 'h': usage(argv[0]); return 0;
-            case OPT_WIDTH: params.width = parse_int(optarg, "width"); break;
-            case OPT_HEIGHT: params.height = parse_int(optarg, "height"); break;
-            case OPT_RENDER_WIDTH:
-                params.render_width = parse_int(optarg, "render width");
+            case 'c':
+                config_path = optarg;
                 break;
-            case OPT_RENDER_HEIGHT:
-                params.render_height = parse_int(optarg, "render height");
-                break;
-            case OPT_FRAMES:
-                params.frames = parse_int(optarg, "frames");
-                frames_given = 1;
-                break;
-            case OPT_SECONDS:
-                params.frames = frames_from_seconds(optarg);
-                seconds_given = 1;
-                break;
-            case OPT_STEPS: params.steps = parse_int(optarg, "steps"); break;
-            case OPT_REUSE:
-                params.denoise_reuse = parse_int(optarg, "reuse");
-                break;
-            case OPT_LAYERS:
-                params.dit_layers = parse_int(optarg, "layers");
-                break;
-            case OPT_CORE_REUSE:
-                params.core_reuse = parse_int(optarg, "core reuse");
-                break;
-            case OPT_TOKEN_REDUCTION: params.token_reduction = 1; break;
-            case OPT_SSD_STREAMING: params.ssd_streaming = 1; break;
-            case OPT_USE_INT8_ROW_FC2:
-                params.use_int8_row_fc2 = 1;
-                break;
-            case OPT_USE_REFERENCE_ROPE:
-                params.use_reference_rope = 1;
-                break;
-            case OPT_USE_SLOWER_BF16_MLP:
-                params.use_slower_bf16_mlp = 1;
-                break;
-            case OPT_USE_SLOWER_BF16_QKV:
-                params.use_slower_bf16_qkv = 1;
-                break;
-            case OPT_USE_SLOWER_BF16_ATTENTION_OUTPUT:
-                params.use_slower_bf16_attention_output = 1;
-                break;
-            case OPT_USE_SLOWER_ROW_MAJOR_ATTENTION_OUTPUT:
-                params.use_slower_row_major_attention_output = 1;
-                break;
-            case OPT_USE_SLOWER_UNFUSED_INT8_INPUTS:
-                params.use_slower_unfused_int8_inputs = 1;
-                break;
-            case OPT_USE_SLOWER_UNFUSED_QKV_ROPE:
-                params.use_slower_unfused_qkv_rope = 1;
-                break;
-            case OPT_USE_SLOWER_SCALAR_QKV_RMS:
-                params.use_slower_scalar_qkv_rms = 1;
-                break;
-            case OPT_USE_SLOWER_UNCACHED_INT8_SCALES:
-                params.use_slower_uncached_int8_scales = 1;
-                break;
-            case OPT_USE_SLOWER_DYNAMIC_FC1_K:
-                params.use_slower_dynamic_fc1_k = 1;
-                break;
-            case OPT_USE_SLOWER_GROUPED_QUANTIZER:
-                params.use_slower_grouped_quantizer = 1;
-                break;
-            case OPT_SEED:
-                params.seed = parse_u64(optarg, "seed");
-                seed_given = 1;
-                break;
-            case OPT_FIRST: params.first_frame = optarg; break;
-            case OPT_LAST: params.last_frame = optarg; break;
-            case OPT_REF_IMAGE: {
-                h3_reference *reference = append_reference(
-                    references, &reference_count);
-                reference->kind = H3_REFERENCE_IMAGE;
-                reference->path = optarg;
-                break;
-            }
-            case OPT_REF_IMAGE_SIZE:
-                if (!strcmp(optarg, "match"))
-                    params.reference_image_size = H3_REFERENCE_IMAGE_MATCH;
-                else if (!strcmp(optarg, "max"))
-                    params.reference_image_size = H3_REFERENCE_IMAGE_MAX;
-                else {
-                    fprintf(stderr,
-                        "h3: --ref-image-size must be match or max\n");
-                    return 2;
-                }
-                break;
-            case OPT_REF_VIDEO: {
-                h3_reference *reference = append_reference(
-                    references, &reference_count);
-                reference->kind = H3_REFERENCE_VIDEO;
-                reference->path = optarg;
-                reference->include_embedded_audio = 1;
-                break;
-            }
-            case OPT_REF_SILENT_VIDEO: {
-                h3_reference *reference = append_reference(
-                    references, &reference_count);
-                reference->kind = H3_REFERENCE_VIDEO;
-                reference->path = optarg;
-                reference->include_embedded_audio = 0;
-                break;
-            }
-            case OPT_REF_VIDEO_AUDIO: {
-                if (optind >= argc) {
-                    fprintf(stderr,
-                        "h3: --ref-video-audio requires VIDEO and AUDIO\n");
-                    return 2;
-                }
-                h3_reference *reference = append_reference(
-                    references, &reference_count);
-                reference->kind = H3_REFERENCE_VIDEO_AUDIO;
-                reference->path = optarg;
-                reference->audio_path = argv[optind++];
-                break;
-            }
-            case OPT_REF_AUDIO: {
-                h3_reference *reference = append_reference(
-                    references, &reference_count);
-                reference->kind = H3_REFERENCE_AUDIO;
-                reference->path = optarg;
-                break;
-            }
-            case OPT_FRAMES_DIR: cli.frames_dir = optarg; break;
-            case OPT_SHOW: show = 1; break;
-            case OPT_ZOOM:
-                if (!h3_terminal_set_zoom(parse_int(optarg, "zoom"))) {
-                    fprintf(stderr, "h3: --zoom must be at least 1\n");
-                    return 2;
-                }
-                break;
-            case OPT_PREVIEW_FRAMES:
-                params.preview_frame_count = parse_int(optarg, "preview frames");
-                break;
-            case OPT_PREVIEW_MODE:
-                if (!strcasecmp(optarg, "raw")) {
-                    params.preview_mode = H3_PREVIEW_RAW;
-                } else if (!strcasecmp(optarg, "estimate")) {
-                    params.preview_mode = H3_PREVIEW_ESTIMATE;
-                } else {
-                    fprintf(stderr,
-                            "h3: --preview-mode must be raw or estimate\n");
-                    return 2;
-                }
-                break;
-            case OPT_TEXT_ENC_SIZE:
-                if (!strcasecmp(optarg, "8b")) {
-                    params.text_enc_size = H3_TEXT_ENC_8B;
-                } else if (!strcasecmp(optarg, "4b")) {
-                    params.text_enc_size = H3_TEXT_ENC_4B;
-                } else if (!strcasecmp(optarg, "32b")) {
-                    params.text_enc_size = H3_TEXT_ENC_32B;
-                } else {
-                    fprintf(stderr, "h3: --text-encoder must be 4b, 8b, or 32b\n");
-                    return 2;
-                }
-                break;
-            case OPT_USE_F16_DIT:
-                params.use_f16_dit = 1;
-                break;
-            case OPT_LUP_ENABLED:
-                params.lup_enabled = 1;
-                break;
-            case OPT_LUP_SCALE:
-                params.lup_scale = parse_float(optarg, "latent upscaler scale");
-                break;
-            case OPT_LUP_STEPS:
-                params.lup_steps = parse_u32(optarg, "latent upscaler steps");
-                break;
-            case OPT_PROFILE: profile = 1; break;
-            case OPT_INFO: info = 1; break;
-            default: usage(argv[0]); return 2;
+            case 'h':
+                usage(argv[0]);
+                return 0;
+            default:
+                usage(argv[0]);
+                return 2;
         }
     }
-    if (!model_dir) {
+
+    h3_config *config = h3_config_load(config_path);
+    if (!config || !config->model_dir) {
         usage(argv[0]);
         return 2;
     }
-    if (frames_given && seconds_given) {
-        fprintf(stderr, "h3: --seconds and --frames are mutually exclusive\n");
-        return 2;
+    if (config->steps >= 2 && config->steps <= 7 && config->reuse > 1) {
+        fprintf(stderr, "h3: warning: reuse with only %d denoising steps leaves very "
+                        "few fresh model evaluations\n", config->steps);
     }
-    if (prompt && params.steps >= 2 && params.steps <= 7 &&
-        params.denoise_reuse > 1) {
-        fprintf(stderr,
-            "h3: warning: --reuse with only %d denoising steps leaves very "
-            "few fresh model evaluations\n", params.steps);
-    }
-    params.references = references;
-    params.reference_count = reference_count;
-    if (cli.frames_dir && mkdir(cli.frames_dir, 0755) != 0 &&
+    if (config->frames_dir && mkdir(config->frames_dir, 0755) != 0 &&
         errno != EEXIST) {
         fprintf(stderr, "h3: cannot create frames directory %s: %s\n",
-                cli.frames_dir, strerror(errno));
+                config->frames_dir, strerror(errno));
         return 1;
     }
-    if (profile) setenv("H3_PROFILE", "1", 1);
-    h3_ctx *ctx = h3_load_dir(model_dir);
+    if (config->profile) setenv("H3_PROFILE", "1", 1);
+    h3_ctx *ctx = h3_load_dir(config->model_dir);
     if (!ctx) {
         fprintf(stderr, "h3: %s\n", h3_last_error(NULL));
         return 1;
     }
-    if (info) print_info(ctx);
-    if (prompt) {
-        params.output_path = output;
-        params.on_progress = cli_progress;
-        params.callback_opaque = &cli;
-        if (cli.frames_dir) params.on_frame = cli_frame;
-        if (show) {
+    if (config->info) print_info(ctx);
+    if (config->prompt) {
+        if (!config->output) config->output = output_default;
+        on_progress = cli_progress;
+        callback_opaque = &cli;
+        if (config->frames_dir) on_frame = cli_frame;
+        if (config->show) {
             cli.terminal = h3_terminal_detect();
             if (cli.terminal == H3_TERM_NONE) {
-                fprintf(stderr, "h3: warning: --show needs Kitty, Ghostty, "
+                fprintf(stderr, "h3: warning: show needs Kitty, Ghostty, "
                         "iTerm2, WezTerm, or Konsole\n");
             } else {
                 fprintf(stderr, "h3: graphical output uses %s\n",
                         h3_terminal_protocol_name(cli.terminal));
-                params.on_frame = cli_frame;
-                params.preview_denoise = 1;
+                on_frame = cli_frame;
+                config->preview_denoise = 1;
             }
         }
-        h3_result *result = h3_generate(ctx, prompt, &params);
+        h3_result *result = h3_generate(ctx, config, on_frame, on_progress, callback_opaque);
         if (!result) {
             if (cli.active) fputc('\n', stderr);
             fprintf(stderr, "h3: %s\n", h3_last_error(ctx));
@@ -619,11 +282,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         h3_result_free(result);
-        if (output && *output) fprintf(stderr, "h3: wrote %s\n", output);
+        if (config->output && *config->output) fprintf(stderr, "h3: wrote %s\n", config->output);
         if (cli.frames_dir)
             fprintf(stderr, "h3: wrote frames to %s\n", cli.frames_dir);
-    } else if (!info) {
-        int cli_status = h3_cli_run(ctx, model_dir, &params, show, seed_given);
+    } else if (!config->info) {
+        int cli_status = h3_cli_run(ctx, config, config->show);
         h3_free(ctx);
         return cli_status;
     }

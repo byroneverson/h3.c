@@ -1,0 +1,203 @@
+#ifndef H3_CONFIG_H
+#define H3_CONFIG_H
+
+#include <stdbool.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#include "h3_host.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define H3_VERSION "0.1.0-dev"
+#define H3_DEFAULT_WIDTH 864
+#define H3_DEFAULT_HEIGHT 480
+#define H3_DEFAULT_FRAMES 56
+#define H3_DEFAULT_STEPS 20
+#define H3_DEFAULT_DIT_LAYERS 50
+#define H3_MIN_DIT_LAYERS 35
+#define H3_DEFAULT_SEED 42
+#define H3_MAX_REFERENCES 12
+#define H3_MAX_IMAGE_REFERENCES 9
+#define H3_MAX_VIDEO_REFERENCES 3
+#define H3_MAX_AUDIO_REFERENCES 3
+#define H3_MAX_LORAS 8
+
+// Original Reference Type & Enums
+typedef enum {
+    H3_REFERENCE_IMAGE = 0,
+    H3_REFERENCE_VIDEO,
+    H3_REFERENCE_AUDIO,
+    H3_REFERENCE_VIDEO_AUDIO
+} h3_reference_kind;
+
+typedef enum {
+    H3_REFERENCE_IMAGE_MATCH = 0,
+    H3_REFERENCE_IMAGE_MAX = 1
+} h3_reference_image_size;
+
+typedef struct {
+    int kind;                   // H3_REFERENCE_IMAGE, H3_REFERENCE_VIDEO, etc.
+    char *path;                 // Primary file path
+    char *audio_path;           // Secondary audio path (for video-audio combos)
+    int include_embedded_audio; // For video: 1 to include audio, 0 for silent
+} h3_reference;
+
+typedef struct {
+    char *path;                 // Directory path
+    float strength;             // Strength
+} h3_lora;
+
+typedef struct {
+    bool enabled;
+    float scale;
+    float denoise;
+    float start_offset;
+    uint32_t steps;
+    uint32_t shift;
+} h3_lup_config;
+
+// Preview Modes
+enum {
+    H3_PREVIEW_RAW = 0,
+    H3_PREVIEW_ESTIMATE = 1,
+};
+
+// Text Encoder Sizes
+enum {
+    H3_TEXT_ENC_32B = 0,
+    H3_TEXT_ENC_8B,
+    H3_TEXT_ENC_4B
+};
+
+// Main configuration structure containing all scheduler and runtime parameters
+typedef struct {
+    // Core Paths & Prompt
+    char *model_dir;
+    char *output;
+
+    char *prompt;
+
+    // Resolution & Timing
+    uint32_t width;
+    uint32_t height;
+    uint32_t render_width;
+    uint32_t render_height;
+
+    uint32_t frames;
+    float seconds;
+
+    // Execution & Iteration
+    uint32_t steps;
+    uint32_t reuse;
+    uint32_t layers;
+    uint32_t core_reuse;
+
+    int64_t seed;
+
+    // Reference Media & Directories
+    char *first_frame;
+    char *last_frame;
+    uint32_t reference_image_size;
+    h3_reference *references;   // Dynamically allocated array (up to H3_MAX_REFERENCES)
+    size_t reference_count;
+    char *frames_dir;
+
+    // Preview & Display
+    bool show;
+    float zoom;
+    uint32_t preview_denoise;
+    uint32_t preview_frames;
+    uint32_t preview_mode;
+
+    // Architecture & Encoders
+    uint32_t text_enc_size;
+    bool use_f16_dit;
+
+    h3_lora *loras;   // Dynamically allocated array (up to H3_MAX_LORAS)
+    size_t lora_count;
+
+    // Latent Upscaler Parameters
+    h3_lup_config lup_config;
+
+    // Optimization & Hardware Flags
+    bool token_reduction;
+    bool ssd_streaming;
+    bool use_int8_row_fc2;
+    bool use_reference_rope;
+    bool use_slower_bf16_mlp;
+    bool use_slower_bf16_qkv;
+    bool use_slower_bf16_attention_output;
+    bool use_slower_row_major_attention_output;
+    bool use_slower_unfused_int8_inputs;
+    bool use_slower_unfused_qkv_rope;
+    bool use_slower_scalar_qkv_rms;
+    bool use_slower_uncached_int8_scales;
+    bool use_slower_dynamic_fc1_k;
+    bool use_slower_grouped_quantizer;
+
+    // Utility
+    bool profile;
+    bool info;
+} h3_config;
+
+// Default configuration macro
+#define H3_CONFIG_DEFAULT { \
+    .model_dir = NULL, \
+    .output = NULL, \
+    .prompt = NULL, \
+    .width = 512, \
+    .height = 512, \
+    .render_width = 0, \
+    .render_height = 0, \
+    .frames = 1, \
+    .seconds = 1.0f, \
+    .steps = 20, \
+    .reuse = 1, \
+    .layers = H3_DEFAULT_DIT_LAYERS, \
+    .core_reuse = 1, \
+    .seed = H3_DEFAULT_SEED, \
+    .first_frame = NULL, \
+    .last_frame = NULL, \
+    .reference_image_size = 0, \
+    .references = NULL, \
+    .reference_count = 0, \
+    .frames_dir = NULL, \
+    .show = false, \
+    .zoom = 1.0f, \
+    .preview_denoise = 0, \
+    .preview_frames = 0, \
+    .preview_mode = H3_PREVIEW_RAW, \
+    .text_enc_size = H3_TEXT_ENC_32B, \
+    .use_f16_dit = false, \
+    .loras = NULL, \
+    .lora_count = 0, \
+    .lup_config = { false, 1.0f, 1.0f, 0.0f, 0, H3_VIDEO_SIGMA_SHIFT }, \
+    .token_reduction = false, \
+    .ssd_streaming = false, \
+    .use_int8_row_fc2 = false, \
+    .use_reference_rope = false, \
+    .use_slower_bf16_mlp = false, \
+    .use_slower_bf16_qkv = false, \
+    .use_slower_bf16_attention_output = false, \
+    .use_slower_row_major_attention_output = false, \
+    .use_slower_unfused_int8_inputs = false, \
+    .use_slower_unfused_qkv_rope = false, \
+    .use_slower_scalar_qkv_rms = false, \
+    .use_slower_uncached_int8_scales = false, \
+    .use_slower_dynamic_fc1_k = false, \
+    .use_slower_grouped_quantizer = false, \
+    .profile = false, \
+    .info = false \
+}
+
+h3_config *h3_config_load(const char *filepath);
+void h3_config_free(h3_config *config);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* H3_CONFIG_H */

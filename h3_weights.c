@@ -1,8 +1,10 @@
 #include "h3_weights.h"
 #include "h3_gpu.h"
+#include "h3_host.h"
 
 #include <dirent.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -10,6 +12,23 @@
 struct h3_weight_store {
     h3_st_header *headers;
     size_t count;
+};
+
+static int dtype_to_gpu[] = {
+    -1,
+    -1,
+    H3_GPU_I8,
+    -1,
+    -1,
+    -1,
+    H3_GPU_F16,
+    H3_GPU_BF16,
+    -1,
+    H3_GPU_U32,
+    H3_GPU_F32,
+    -1,
+    -1,
+    -1,
 };
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
@@ -142,91 +161,88 @@ const h3_st_tensor *h3_weight_find(const h3_weight_store *store,
     return NULL;
 }
 
-static h3_gpu_tensor *load_tensor(const h3_weight_store *store, h3_gpu *gpu,
-                                  const char *name, int ndim,
-                                  const uint64_t *shape, h3_dtype dtype,
+h3_gpu_dtype h3_weight_find_dtype(const h3_weight_store *store,
+                             const char *name,
+                             char *error, size_t error_size) {
+    const h3_st_header *header = NULL;
+    const h3_st_tensor *st_tensor = h3_weight_find(store, name, &header);
+    if (!st_tensor) {
+        fail(error, error_size, "required weight is absent: %s", name);
+        return -1;
+    }
+    return dtype_to_gpu[st_tensor->dtype];
+}
+
+int h3_weight_find_shape(const h3_weight_store *store,
+                                const char *name,
+                                uint32_t *shape,
+                                char *error, size_t error_size) {
+    const h3_st_header *header = NULL;
+    const h3_st_tensor *st_tensor = h3_weight_find(store, name, &header);
+    if (!st_tensor) {
+        fail(error, error_size, "required weight is absent: %s", name);
+        return 0;
+    }
+    for (int i = 0; i < H3_MAX_DIMS; i++) shape[i] = (uint32_t)st_tensor->shape[i];
+    return 1;
+}
+
+h3_gpu_tensor *h3_weight_load(const h3_weight_store *store, h3_gpu *gpu,
+                                  const char *name,
                                   char *error, size_t error_size) {
+    const int max_dims = 8;
     const h3_st_header *header = NULL;
     const h3_st_tensor *tensor = h3_weight_find(store, name, &header);
     if (!tensor) {
         fail(error, error_size, "required weight is absent: %s", name);
         return NULL;
     }
-    if (tensor->dtype != dtype || tensor->ndim != ndim) {
-        fail(error, error_size, "weight %s has dtype/rank %s/%d, expected %s/%d",
-             name, h3_dtype_name(tensor->dtype), tensor->ndim,
-             h3_dtype_name(dtype), ndim);
-        return NULL;
-    }
     uint64_t elements = 1;
-    for (int dimension = 0; dimension < ndim; dimension++) {
-        if (tensor->shape[dimension] != shape[dimension]) {
-            fail(error, error_size, "weight %s shape mismatch at dimension %d",
-                 name, dimension);
-            return NULL;
-        }
-        if (shape[dimension] && elements > UINT64_MAX / shape[dimension]) {
-            fail(error, error_size, "weight %s shape overflows", name);
-            return NULL;
-        }
-        elements *= shape[dimension];
+    for (int dim = 0; dim < max_dims; dim++) {
+        if (tensor->shape[dim] == 0) break;
+        elements *= tensor->shape[dim];
     }
     if (elements > SIZE_MAX) {
-        fail(error, error_size, "weight %s is too large for this process", name);
+        fail(error, error_size, "weight %s is too large", name);
         return NULL;
     }
-    h3_gpu_tensor *result = dtype == H3_DTYPE_BF16 ?
-        h3_gpu_tensor_load_bf16(gpu, header->path, tensor->file_offset,
-                                (size_t)elements) :
-        h3_gpu_tensor_load_f32(gpu, header->path, tensor->file_offset,
-                               (size_t)elements);
+    int dtype_gpu = dtype_to_gpu[tensor->dtype];
+    if (dtype_gpu < 0) {
+        fail(error, error_size, "cannot load %s: dtype not implemented", name);
+        return NULL;
+    }
+    h3_gpu_tensor *result = h3_gpu_tensor_load_file(gpu, header->path, tensor->file_offset, dtype_gpu, (size_t)elements);
     if (!result) {
         fail(error, error_size, "cannot load %s: %s", name, h3_gpu_error(gpu));
     }
     return result;
 }
 
-h3_gpu_tensor *h3_weight_load_bf16(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
+h3_gpu_tensor *h3_weight_load_as(const h3_weight_store *store, h3_gpu *gpu,
+                                   const char *name, h3_gpu_dtype dtype,
                                    char *error, size_t error_size) {
-    return load_tensor(store, gpu, name, ndim, shape, H3_DTYPE_BF16,
-                       error, error_size);
-}
-
-h3_gpu_tensor *h3_weight_load_f32(const h3_weight_store *store, h3_gpu *gpu,
-                                  const char *name, int ndim,
-                                  const uint64_t *shape,
-                                  char *error, size_t error_size) {
-    return load_tensor(store, gpu, name, ndim, shape, H3_DTYPE_F32,
-                       error, error_size);
-}
-
-h3_gpu_tensor *h3_weight_load_f32_from_f16(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
-                                   char *error, size_t error_size) {
-    h3_gpu_tensor *tensor = load_tensor(store, gpu, name, ndim, shape, H3_DTYPE_F16, error, error_size);
+    h3_gpu_tensor *tensor = h3_weight_load(store, gpu, name, error, error_size);
     if (!tensor) return NULL;
     size_t elements = h3_gpu_tensor_elements(tensor);
-    h3_gpu_tensor *tensor_f32 = h3_gpu_tensor_new(gpu, elements, H3_GPU_F32);
+    h3_gpu_tensor *tensor_new = h3_gpu_tensor_new(gpu, elements, dtype);
     h3_gpu_begin(gpu);
-    if (!h3_gpu_cast(gpu, tensor_f32, tensor, (uint32_t)elements)) {
+    if (!h3_gpu_cast(gpu, tensor_new, tensor, (uint32_t)elements)) {
         h3_gpu_tensor_free(tensor);
-        h3_gpu_tensor_free(tensor_f32);
+        h3_gpu_tensor_free(tensor_new);
         return NULL;
     }
-    h3_gpu_tensor_free(tensor);
     h3_gpu_submit(gpu);
-    return tensor_f32;
+    h3_gpu_tensor_free(tensor);
+    return tensor_new;
 }
 
-h3_gpu_tensor *h3_weight_load_f16_from_bf16(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
+h3_gpu_tensor *h3_weight_load_bf16_to_f16(const h3_weight_store *store, h3_gpu *gpu,
+                                   const char *name,
                                    char *error, size_t error_size) {
-    h3_gpu_tensor *tensor = load_tensor(store, gpu, name, ndim, shape, H3_DTYPE_BF16, error, error_size);
+    h3_gpu_tensor *tensor = h3_weight_load(store, gpu, name, error, error_size);
     if (!tensor) return NULL;
+    // Only cast bf16 to f16
+    if (h3_gpu_tensor_dtype(tensor) != H3_GPU_BF16) return tensor;
     size_t elements = h3_gpu_tensor_elements(tensor);
     h3_gpu_begin(gpu);
     if (!h3_gpu_cast_bf16_to_f16_inplace(gpu, tensor, (uint32_t)elements)) {
@@ -237,86 +253,88 @@ h3_gpu_tensor *h3_weight_load_f16_from_bf16(const h3_weight_store *store, h3_gpu
     return tensor;
 }
 
-h3_gpu_tensor *h3_weight_load_bf16_lora(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
-                                   const char *lora_a, const char *lora_b, uint64_t rank,
+h3_gpu_tensor *h3_weight_load_lora(const h3_weight_store *store, h3_weight_store **loras,
+                                   h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size) {
-    // target tensor
-    h3_gpu_tensor *tensor = h3_weight_load_bf16(store, gpu, name, ndim, shape, error, error_size);
+    h3_gpu_tensor *tensor = h3_weight_load(store, gpu, name, error, error_size);
     if (!tensor) {
         return NULL;
     }
-    if (!lora_a || !lora_b) return tensor;
-    // lora_a
-    uint64_t input_dim = shape[1];
-    uint64_t shape_a[] = {rank, input_dim};
-    h3_gpu_tensor *tensor_a = h3_weight_load_bf16(store, gpu, lora_a, 2, shape_a, error, error_size);
-    if (!tensor_a) {
-        return tensor;
-    }
-    // lora_b
-    uint64_t output_dim = shape[0];
-    uint64_t shape_b[] = {output_dim, rank};
-    h3_gpu_tensor *tensor_b = h3_weight_load_bf16(store, gpu, lora_b, 2, shape_b, error, error_size);
-    if (!tensor_b) {
-        h3_gpu_tensor_free(tensor_a);
-        return tensor;
-    }
-    // apply lora
-    h3_gpu_begin(gpu);
-    if (!h3_gpu_lora_bf16(gpu, tensor, tensor_b, tensor_a,
-                           (uint32_t)output_dim, (uint32_t)rank, (uint32_t)input_dim)) {
+    const char *lora_a = h3_extension_replace(name, ".weight", ".lora_A.weight");
+    const char *lora_b = h3_extension_replace(name, ".weight", ".lora_B.weight");
+    for (int i = 0; i < H3_MAX_LORAS; i++) {
+        const h3_weight_store *lora_store = loras[i];
+        if (!lora_store || !lora_a || !lora_b) goto end;
+        h3_gpu_tensor *tensor_a = h3_weight_load(lora_store, gpu, lora_a, error, error_size);
+        if (!tensor_a) {
+            goto end;
+        }
+        h3_gpu_tensor *tensor_b = h3_weight_load(lora_store, gpu, lora_b, error, error_size);
+        if (!tensor_b) {
+            h3_gpu_tensor_free(tensor_a);
+            goto end;
+        }
+        uint32_t shape[8];
+        if (!h3_weight_find_shape(lora_store, lora_a, shape, error, error_size)) return tensor;
+        uint32_t rank = shape[0];
+        if (!h3_weight_find_shape(store, name, shape, error, error_size)) return tensor;
+        uint32_t output_dim = shape[0];
+        uint32_t input_dim = shape[1];
+        h3_gpu_begin(gpu);
+        if (!h3_gpu_lora(gpu, tensor, tensor_b, tensor_a, output_dim, rank, input_dim)) {
+            h3_gpu_tensor_free(tensor_a);
+            h3_gpu_tensor_free(tensor_b);
+            goto end;
+        }
+        h3_gpu_submit(gpu);
         h3_gpu_tensor_free(tensor_a);
         h3_gpu_tensor_free(tensor_b);
-        return tensor;
     }
-    h3_gpu_submit(gpu);
-    // free loras
-    h3_gpu_tensor_free(tensor_a);
-    h3_gpu_tensor_free(tensor_b);
-    // return tensor
+end:
+    free((void *)lora_a);
+    free((void *)lora_b);
     return tensor;
 }
 
-h3_gpu_tensor *h3_weight_load_f16_from_bf16_lora(const h3_weight_store *store, h3_gpu *gpu,
-                                   const char *name, int ndim,
-                                   const uint64_t *shape,
-                                   const char *lora_a, const char *lora_b, uint64_t rank,
+h3_gpu_tensor *h3_weight_load_lora_bf16_to_f16(const h3_weight_store *store, h3_weight_store **loras,
+                                   h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size) {
-    // target tensor
-    h3_gpu_tensor *tensor = h3_weight_load_f16_from_bf16(store, gpu, name, ndim, shape, error, error_size);
+    h3_gpu_tensor *tensor = h3_weight_load_bf16_to_f16(store, gpu, name, error, error_size);
     if (!tensor) {
         return NULL;
     }
-    if (!lora_a || !lora_b) return tensor;
-    // lora_a
-    uint64_t input_dim = shape[1];
-    uint64_t shape_a[] = {rank, input_dim};
-    h3_gpu_tensor *tensor_a = h3_weight_load_f16_from_bf16(store, gpu, lora_a, 2, shape_a, error, error_size);
-    if (!tensor_a) {
-        return tensor;
-    }
-    // lora_b
-    uint64_t output_dim = shape[0];
-    uint64_t shape_b[] = {output_dim, rank};
-    h3_gpu_tensor *tensor_b = h3_weight_load_f16_from_bf16(store, gpu, lora_b, 2, shape_b, error, error_size);
-    if (!tensor_b) {
-        h3_gpu_tensor_free(tensor_a);
-        return tensor;
-    }
-    // apply lora
-    h3_gpu_begin(gpu);
-    if (!h3_gpu_lora_f16(gpu, tensor, tensor_b, tensor_a,
-                           (uint32_t)output_dim, (uint32_t)rank, (uint32_t)input_dim)) {
+    const char *lora_a = h3_extension_replace(name, ".weight", ".lora_A.weight");
+    const char *lora_b = h3_extension_replace(name, ".weight", ".lora_B.weight");
+    for (int i = 0; i < H3_MAX_LORAS; i++) {
+        const h3_weight_store *lora_store = loras[i];
+        if (!lora_store || !lora_a || !lora_b) goto end;
+        h3_gpu_tensor *tensor_a = h3_weight_load_bf16_to_f16(lora_store, gpu, lora_a, error, error_size);
+        if (!tensor_a) {
+            goto end;
+        }
+        h3_gpu_tensor *tensor_b = h3_weight_load_bf16_to_f16(lora_store, gpu, lora_b, error, error_size);
+        if (!tensor_b) {
+            h3_gpu_tensor_free(tensor_a);
+            goto end;
+        }
+        uint32_t shape[8];
+        if (!h3_weight_find_shape(lora_store, lora_a, shape, error, error_size)) return tensor;
+        uint32_t rank = shape[0];
+        if (!h3_weight_find_shape(store, name, shape, error, error_size)) return tensor;
+        uint32_t output_dim = shape[0];
+        uint32_t input_dim = shape[1];
+        h3_gpu_begin(gpu);
+        if (!h3_gpu_lora(gpu, tensor, tensor_b, tensor_a, output_dim, rank, input_dim)) {
+            h3_gpu_tensor_free(tensor_a);
+            h3_gpu_tensor_free(tensor_b);
+            goto end;
+        }
+        h3_gpu_submit(gpu);
         h3_gpu_tensor_free(tensor_a);
         h3_gpu_tensor_free(tensor_b);
-        return tensor;
     }
-    h3_gpu_submit(gpu);
-    // free loras
-    h3_gpu_tensor_free(tensor_a);
-    h3_gpu_tensor_free(tensor_b);
-    // return tensor
+end:
+    free((void *)lora_a);
+    free((void *)lora_b);
     return tensor;
 }
