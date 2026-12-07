@@ -182,7 +182,7 @@ static double compare_bf16(test_context *test, const char *name,
     uint16_t *got = malloc(elements * sizeof(*got));
     uint16_t *want = fixture_load(test, name, H3_DTYPE_BF16, elements);
     require(got != NULL, "comparison allocation failed");
-    require(h3_gpu_tensor_read_bf16(got_tensor, got, elements),
+    require(h3_gpu_tensor_read(got_tensor, got, elements),
             "cannot read BF16 result");
     double max_error = 0.0, max_value = 0.0, square_error = 0.0, square_value = 0.0;
     for (size_t index = 0; index < elements; index++) {
@@ -217,7 +217,7 @@ static void print_compare_f32(test_context *test, const char *name,
     float *got = malloc(elements * sizeof(*got));
     float *want = fixture_load(test, name, H3_DTYPE_F32, elements);
     require(got != NULL, "F32 comparison allocation failed");
-    require(h3_gpu_tensor_read_f32(tensor, got, elements),
+    require(h3_gpu_tensor_read(tensor, got, elements),
             "cannot read F32 result");
     double max_error = 0.0, max_value = 0.0, square_error = 0.0, square_value = 0.0;
     for (size_t index = 0; index < elements; index++) {
@@ -271,8 +271,8 @@ static void run_refiner_block(test_context *test,
                                         TEXT_ROWS, HIDDEN, 1e-5f), label);
     gpu_call(test, h3_gpu_linear_bf16(test->gpu, fc1, norm, weight->fc1, NULL,
                                       TEXT_ROWS, HIDDEN, FFN * 2), label);
-    gpu_call(test, h3_gpu_swiglu_bf16(test->gpu, activated, fc1,
-                                      TEXT_ROWS, FFN), label);
+    gpu_call(test, h3_gpu_swiglu(test->gpu, activated, fc1,
+                                 TEXT_ROWS, FFN), label);
     gpu_call(test, h3_gpu_linear_bf16(test->gpu, branch, activated, weight->fc2,
                                       NULL, TEXT_ROWS, FFN, HIDDEN), label);
     gpu_call(test, h3_gpu_add_bf16(test->gpu, hidden, hidden, branch,
@@ -304,7 +304,7 @@ static void run_dit_block_inplace(test_context *test,
     gpu_call(test, h3_gpu_linear_bf16(
         test->gpu, modulation, time_silu, adaln_w, adaln_b, 1, TIME_DIM,
         MODALITIES * SLOTS * HIDDEN), label);
-    gpu_call(test, h3_gpu_adaln_bf16(
+    gpu_call(test, h3_gpu_adaln(
         test->gpu, mod_attention, hidden, weight->norm1, modulation, row_map,
         SEQUENCE, HIDDEN, SLOTS, 0, 1, 1e-5f), label);
     gpu_call(test, h3_gpu_linear_bf16(test->gpu, qkv, mod_attention,
@@ -319,20 +319,20 @@ static void run_dit_block_inplace(test_context *test,
     gpu_call(test, h3_gpu_linear_bf16(
         test->gpu, attention_output, attention_heads, weight->out, NULL,
         SEQUENCE, INNER, HIDDEN), label);
-    gpu_call(test, h3_gpu_gate_bf16(
+    gpu_call(test, h3_gpu_gate(
         test->gpu, hidden, hidden, attention_output, modulation, row_map,
         SEQUENCE, HIDDEN, SLOTS, 2), label);
-    gpu_call(test, h3_gpu_adaln_bf16(
+    gpu_call(test, h3_gpu_adaln(
         test->gpu, mod_mlp, hidden, weight->norm2, modulation, row_map,
         SEQUENCE, HIDDEN, SLOTS, 3, 4, 1e-5f), label);
     gpu_call(test, h3_gpu_linear_bf16(test->gpu, fc1, mod_mlp, weight->fc1,
                                       NULL, SEQUENCE, HIDDEN, FFN * 2), label);
-    gpu_call(test, h3_gpu_swiglu_bf16(test->gpu, activated, fc1, SEQUENCE,
-                                      FFN), label);
+    gpu_call(test, h3_gpu_swiglu(test->gpu, activated, fc1, SEQUENCE,
+                                 FFN), label);
     gpu_call(test, h3_gpu_linear_bf16(test->gpu, mlp_output, activated,
                                       weight->fc2, NULL, SEQUENCE, FFN,
                                       HIDDEN), label);
-    gpu_call(test, h3_gpu_gate_bf16(
+    gpu_call(test, h3_gpu_gate(
         test->gpu, hidden, hidden, mlp_output, modulation, row_map, SEQUENCE,
         HIDDEN, SLOTS, 5), label);
 }
@@ -501,7 +501,7 @@ int main(int argc, char **argv) {
     gpu_call(&test, h3_gpu_linear_bf16(
         test.gpu, modulation, time_bf16_silu, adaln_w, adaln_b, 1, TIME_DIM,
         MODALITIES * SLOTS * HIDDEN), "block-0 AdaLN projection");
-    gpu_call(&test, h3_gpu_adaln_bf16(
+    gpu_call(&test, h3_gpu_adaln(
         test.gpu, mod_attention, hidden, block0.norm1, modulation, row_map,
         SEQUENCE, HIDDEN, SLOTS, 0, 1, 1e-5f), "block-0 attention AdaLN");
     gpu_call(&test, h3_gpu_linear_bf16(test.gpu, qkv, mod_attention, block0.qkv,
@@ -517,21 +517,21 @@ int main(int argc, char **argv) {
     gpu_call(&test, h3_gpu_linear_bf16(
         test.gpu, attention_output, attention_heads, block0.out, NULL,
         SEQUENCE, INNER, HIDDEN), "block-0 attention output");
-    gpu_call(&test, h3_gpu_gate_bf16(
+    gpu_call(&test, h3_gpu_gate(
         test.gpu, after_attention, hidden, attention_output, modulation,
         row_map, SEQUENCE, HIDDEN, SLOTS, 2), "block-0 attention gate");
-    gpu_call(&test, h3_gpu_adaln_bf16(
+    gpu_call(&test, h3_gpu_adaln(
         test.gpu, mod_mlp, after_attention, block0.norm2, modulation, row_map,
         SEQUENCE, HIDDEN, SLOTS, 3, 4, 1e-5f), "block-0 MLP AdaLN");
     gpu_call(&test, h3_gpu_linear_bf16(test.gpu, fc1, mod_mlp, block0.fc1,
                                         NULL, SEQUENCE, HIDDEN, FFN * 2),
              "block-0 MLP input");
-    gpu_call(&test, h3_gpu_swiglu_bf16(test.gpu, activated, fc1, SEQUENCE,
+    gpu_call(&test, h3_gpu_swiglu(test.gpu, activated, fc1, SEQUENCE,
                                         FFN), "block-0 SwiGLU");
     gpu_call(&test, h3_gpu_linear_bf16(test.gpu, mlp_output, activated,
                                         block0.fc2, NULL, SEQUENCE, FFN,
                                         HIDDEN), "block-0 MLP output");
-    gpu_call(&test, h3_gpu_gate_bf16(
+    gpu_call(&test, h3_gpu_gate(
         test.gpu, block_output, after_attention, mlp_output, modulation,
         row_map, SEQUENCE, HIDDEN, SLOTS, 5), "block-0 MLP gate");
     gpu_call(&test, h3_gpu_submit(test.gpu), "submit command stream");
@@ -624,11 +624,11 @@ int main(int argc, char **argv) {
         test.gpu, final_video_input, 0, block_output,
         (TEXT_ROWS + AUDIO_ROWS) * HIDDEN, VIDEO_ROWS * HIDDEN),
         "slice final video");
-    gpu_call(&test, h3_gpu_adaln_bf16(
+    gpu_call(&test, h3_gpu_adaln(
         test.gpu, final_audio_norm, final_audio_input, final_norm,
         final_modulation, final_rows, AUDIO_ROWS, HIDDEN, 2, 0, 1, 1e-5f),
         "final audio AdaLN");
-    gpu_call(&test, h3_gpu_adaln_bf16(
+    gpu_call(&test, h3_gpu_adaln(
         test.gpu, final_video_norm, final_video_input, final_norm,
         final_modulation, final_rows, VIDEO_ROWS, HIDDEN, 2, 0, 1, 1e-5f),
         "final video AdaLN");

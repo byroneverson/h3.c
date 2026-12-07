@@ -87,8 +87,8 @@ int main(int argc, char **argv) {
     if (!h3_st_read_data(&fixture, gold, want,
                          (size_t)BLOCK_OUTPUT * sizeof(*want),
                          error, sizeof(error))) die(error);
-    if (!h3_gpu_tensor_read_bf16(h3_dit_schedule_block(schedule, 0), got,
-                                 BLOCK_OUTPUT))
+    if (!h3_gpu_tensor_read(h3_dit_schedule_block(schedule, 0), got,
+                            BLOCK_OUTPUT))
         die("cannot read precomputed block-0 modulation");
     double max_error = 0.0, max_value = 0.0, square_error = 0.0;
     double square_value = 0.0;

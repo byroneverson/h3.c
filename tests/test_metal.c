@@ -81,14 +81,14 @@ static void *load_host(metal_test *test, const char *name, h3_dtype dtype,
 static h3_gpu_tensor *upload_f32(metal_test *test, const char *name,
                                  size_t elements) {
     float *values = load_host(test, name, H3_DTYPE_F32, elements);
-    h3_gpu_tensor *result = own(test, h3_gpu_tensor_from_f32(test->gpu, values,
-                                                             elements));
+    h3_gpu_tensor *result = own(test, h3_gpu_tensor_load(test->gpu, values,
+                                                         elements, H3_GPU_F32));
     free(values);
     return result;
 }
 
 static h3_gpu_tensor *new_f32(metal_test *test, size_t elements) {
-    return own(test, h3_gpu_tensor_new_f32(test->gpu, elements));
+    return own(test, h3_gpu_tensor_new(test->gpu, elements, H3_GPU_F32));
 }
 
 static double relative_max(const float *got, const float *want, size_t count,
@@ -111,7 +111,7 @@ static double compare(metal_test *test, const char *name,
     float *got = malloc(elements * sizeof(*got));
     float *want = load_host(test, name, H3_DTYPE_F32, elements);
     require(got != NULL, "comparison allocation failed");
-    require(h3_gpu_tensor_read_f32(got_tensor, got, elements),
+    require(h3_gpu_tensor_read(got_tensor, got, elements),
             "cannot read completed Metal tensor");
     double relative = relative_max(got, want, elements, maximum_absolute);
     free(got);
@@ -186,9 +186,9 @@ int main(int argc, char **argv) {
     for (size_t index = 0; index < SEQUENCE; index++) {
         require(row_map[index] != UINT32_MAX, "fixture runs do not cover sequence");
     }
-    h3_gpu_tensor *gpu_row_map = own(&test, h3_gpu_tensor_from_u32(test.gpu,
-                                                                   row_map,
-                                                                   SEQUENCE));
+    h3_gpu_tensor *gpu_row_map = own(&test, h3_gpu_tensor_load(
+                                         test.gpu, row_map, SEQUENCE,
+                                         H3_GPU_U32));
 
     h3_gpu_tensor *plain_qkv = new_f32(&test, SEQUENCE * INNER * 3);
     h3_gpu_tensor *plain_q = new_f32(&test, SEQUENCE * INNER);
@@ -219,74 +219,74 @@ int main(int argc, char **argv) {
 
     require_gpu(&test, h3_gpu_begin(test.gpu), "begin command stream");
 
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, plain_qkv, attn_in, qkv_w,
-                                          NULL, SEQUENCE, HIDDEN, INNER * 3),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_qkv, attn_in, qkv_w,
+                                     NULL, SEQUENCE, HIDDEN, INNER * 3),
                 "plain QKV projection");
-    require_gpu(&test, h3_gpu_qkv_rope_f32(test.gpu, plain_q, plain_k, plain_v,
-                                            plain_qkv, q_norm, k_norm, rope_cos,
-                                            rope_sin, SEQUENCE, HEADS, HEAD_DIM,
-                                            ROPE_HALF, 1e-5f),
+    require_gpu(&test, h3_gpu_qkv_rope(test.gpu, plain_q, plain_k, plain_v,
+                                       plain_qkv, q_norm, k_norm, rope_cos,
+                                       rope_sin, SEQUENCE, HEADS, HEAD_DIM,
+                                       ROPE_HALF, 1e-5f),
                 "plain QK norm and RoPE");
-    require_gpu(&test, h3_gpu_sdpa_f32(test.gpu, plain_sdpa, plain_q, plain_k,
-                                       plain_v, SEQUENCE, HEADS, HEAD_DIM,
-                                       1.0f / sqrtf((float)HEAD_DIM)),
+    require_gpu(&test, h3_gpu_sdpa(test.gpu, plain_sdpa, plain_q, plain_k,
+                                   plain_v, SEQUENCE, HEADS, HEAD_DIM,
+                                   1.0f / sqrtf((float)HEAD_DIM)),
                 "plain attention");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, plain_attn_out, plain_sdpa,
-                                          out_w, NULL, SEQUENCE, INNER, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_attn_out, plain_sdpa,
+                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
                 "plain attention output projection");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, plain_fc1, attn_in, fc1_w,
-                                          NULL, SEQUENCE, HIDDEN, FFN * 2),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_fc1, attn_in, fc1_w,
+                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
                 "plain MLP input projection");
-    require_gpu(&test, h3_gpu_swiglu_f32(test.gpu, plain_swiglu, plain_fc1,
+    require_gpu(&test, h3_gpu_swiglu(test.gpu, plain_swiglu, plain_fc1,
                                           SEQUENCE, FFN),
                 "plain SwiGLU");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, plain_mlp_out, plain_swiglu,
-                                          fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_mlp_out, plain_swiglu,
+                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
                 "plain MLP output projection");
 
-    require_gpu(&test, h3_gpu_silu_f32(test.gpu, t_silu, t_emb, T_ROWS * T_DIM),
+    require_gpu(&test, h3_gpu_silu(test.gpu, t_silu, t_emb, T_ROWS * T_DIM),
                 "AdaLN SiLU");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, modulation, t_silu, adaln_w,
-                                          adaln_b, T_ROWS, T_DIM,
-                                          MODALITIES * MODULATION_SLOTS * HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, modulation, t_silu, adaln_w,
+                                     adaln_b, T_ROWS, T_DIM,
+                                     MODALITIES * MODULATION_SLOTS * HIDDEN),
                 "AdaLN projection");
-    require_gpu(&test, h3_gpu_adaln_f32(test.gpu, mod_attn, h_in, norm1,
+    require_gpu(&test, h3_gpu_adaln(test.gpu, mod_attn, h_in, norm1,
                                          modulation, gpu_row_map, SEQUENCE, HIDDEN,
                                          MODULATION_SLOTS, 0, 1, 1e-5f),
                 "attention AdaLN");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, full_qkv, mod_attn, qkv_w,
-                                          NULL, SEQUENCE, HIDDEN, INNER * 3),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_qkv, mod_attn, qkv_w,
+                                     NULL, SEQUENCE, HIDDEN, INNER * 3),
                 "full QKV projection");
-    require_gpu(&test, h3_gpu_qkv_rope_f32(test.gpu, full_q, full_k, full_v,
-                                            full_qkv, q_norm, k_norm, rope_cos,
-                                            rope_sin, SEQUENCE, HEADS, HEAD_DIM,
-                                            ROPE_HALF, 1e-5f),
+    require_gpu(&test, h3_gpu_qkv_rope(test.gpu, full_q, full_k, full_v,
+                                       full_qkv, q_norm, k_norm, rope_cos,
+                                       rope_sin, SEQUENCE, HEADS, HEAD_DIM,
+                                       ROPE_HALF, 1e-5f),
                 "full QK norm and RoPE");
-    require_gpu(&test, h3_gpu_sdpa_f32(test.gpu, full_sdpa, full_q, full_k,
-                                       full_v, SEQUENCE, HEADS, HEAD_DIM,
-                                       1.0f / sqrtf((float)HEAD_DIM)),
+    require_gpu(&test, h3_gpu_sdpa(test.gpu, full_sdpa, full_q, full_k,
+                                   full_v, SEQUENCE, HEADS, HEAD_DIM,
+                                   1.0f / sqrtf((float)HEAD_DIM)),
                 "full attention");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, full_attn_out, full_sdpa,
-                                          out_w, NULL, SEQUENCE, INNER, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_attn_out, full_sdpa,
+                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
                 "full attention output projection");
-    require_gpu(&test, h3_gpu_gate_f32(test.gpu, after_attn, h_in,
+    require_gpu(&test, h3_gpu_gate(test.gpu, after_attn, h_in,
                                         full_attn_out, modulation, gpu_row_map,
                                         SEQUENCE, HIDDEN, MODULATION_SLOTS, 2),
                 "attention residual gate");
-    require_gpu(&test, h3_gpu_adaln_f32(test.gpu, mod_mlp, after_attn, norm2,
+    require_gpu(&test, h3_gpu_adaln(test.gpu, mod_mlp, after_attn, norm2,
                                          modulation, gpu_row_map, SEQUENCE, HIDDEN,
                                          MODULATION_SLOTS, 3, 4, 1e-5f),
                 "MLP AdaLN");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, full_fc1, mod_mlp, fc1_w,
-                                          NULL, SEQUENCE, HIDDEN, FFN * 2),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_fc1, mod_mlp, fc1_w,
+                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
                 "full MLP input projection");
-    require_gpu(&test, h3_gpu_swiglu_f32(test.gpu, full_swiglu, full_fc1,
+    require_gpu(&test, h3_gpu_swiglu(test.gpu, full_swiglu, full_fc1,
                                           SEQUENCE, FFN),
                 "full SwiGLU");
-    require_gpu(&test, h3_gpu_linear_f32(test.gpu, full_mlp_out, full_swiglu,
-                                          fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_mlp_out, full_swiglu,
+                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
                 "full MLP output projection");
-    require_gpu(&test, h3_gpu_gate_f32(test.gpu, h_out, after_attn,
+    require_gpu(&test, h3_gpu_gate(test.gpu, h_out, after_attn,
                                         full_mlp_out, modulation, gpu_row_map,
                                         SEQUENCE, HIDDEN, MODULATION_SLOTS, 5),
                 "MLP residual gate");

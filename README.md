@@ -2,36 +2,91 @@
 
 > **Notice:** This is an expanded fork of [`antirez/h3.c`](https://github.com/antirez/h3.c) featuring optimized performance, flexible text encoders, and enhanced generation pipelines.
 
+## Configuring the h3 binary
+
+The binary is driven by a single JSON configuration file:
+
+```sh
+./h3 --config config.json      # or: ./h3 -c config.json
+```
+
+Only `"model-dir"` and `"prompt"` are required (`"output"` defaults to
+`outputs/h3.mp4`); every other key is optional and falls back to a built-in
+default. Unknown keys produce a warning. A config without `"prompt"` starts an
+interactive session instead of a one-shot generation. `./h3 --help` prints the
+full key reference. Minimal example:
+
+```json
+{
+  "model-dir": "./MiniMax-H3",
+  "prompt": "A red fox walks through fresh snow in a pine forest.",
+  "output": "outputs/fox.mp4",
+  "width": 512,
+  "height": 512,
+  "frames": 22,
+  "steps": 20
+}
+```
+
 ## Key Features & Modifications
 
 * **F16 DiT Support**: Native FP16 precision support for the Diffusion Transformer (DiT) utilizing exact-math overflow protection. Originally created to enable fast execution on NVIDIA GPUs (such as Volta/V100) that lack native BF16 tensor core support. Adapted for use with the Apple M1 due to lack of native bf16 support.
   *(Based on [Amduraznak/minimax-h3-fp16-fix](https://github.com/Amduraznak/minimax-h3-fp16-fix))*
 
   Usage:
-  - `--use-f16-dit` Use f16 for dit blocks (Amduraznak's fix modified for M1)
+  ```json
+  { "use-f16-dit": true }
+  ```
 
-* **LoRA Support**: Built-in functionality for loading and applying Low-Rank Adaptation weights dynamically during inference, specifically targeted to support LoRAs from larryvrh. Only tested with `minimax_h3_turbo_v4_step600.safetensors`.  
+* **LoRA Support**: Built-in functionality for loading and applying Low-Rank Adaptation weights dynamically during inference, specifically targeted to support LoRAs from larryvrh. Only tested with `minimax_h3_turbo_v4_step600.safetensors`.
   *(Based on [larryvrh/MiniMax-H3-Turbo-Lora](https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora))*
 
-  Usage:
-  - LoRA weights will automatically be loaded for relevant tensors if the lora safetensors file is located inside the transformer weight directory.
+  Usage — up to 8 LoRAs, each with an optional `strength` (default 1.0):
+  ```json
+  {
+    "loras": [
+      { "path": "./MiniMax-H3/FL2VA/transformer/minimax_h3_turbo_v4_step600.safetensors", "strength": 1.0 }
+    ]
+  }
+  ```
 
-* **Text Encoder Adapter**: Allows the use of smaller Qwen3-VL variants (such as Qwen3-VL-4B and Qwen3-VL-8B) instead of the default text encoder, which used Qwen3-VL-32B. 
+* **Text Encoder Adapter**: Allows the use of smaller Qwen3-VL variants (such as Qwen3-VL-4B and Qwen3-VL-8B) instead of the default text encoder, which used Qwen3-VL-32B.
   *(Based on [NicoLab28/ClipProj-MiniMax-H3](https://huggingface.co/NicoLab28/ClipProj-MiniMax-H3))*
-  
-  Usage:
-  - Place the relevant text encoder model into the same directory as the default "text_encoder" folder but rename the model folder to either "text_encoder_4b" or "text_encoder_8b" depending on which model is chosen.
-  - The ClipProj "-mlp" variant is currently unsupported, tested with "mmh3-4b-ClipProj-v3.1.safetensors" and "mmh3-8b-ClipProj-v3.1.safetensors" only.
-  - Place the adapter safetensors in a subfolder named "adapter" within your text_encoder_4b/text_encoder_8b directory.
-  - `--use-text-encoder S` Text encoder size: 32b (default), 8b, or 4b
 
-* **Latent Upscaler**: Integrated latent upscaling capabilities (`h3_lup`) that bypass costly full VAE encode/decode cycles to accelerate high-resolution video frame generation.  
-  *(Based on [LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler))*
-  
   Usage:
-  - `--lup-enabled` Enable latent upscaler (LBH-123-AI's latent upscaler)
-  - `--lup-scale S` Latent upscaler scale (default: 2.0)
-  - `--lup-steps S` Latent upscaler hi-res steps (default: 4)
+  - Select the encoder size with `"text-enc-size"`: `"32b"` (default), `"8b"`, or `"4b"`. The model is loaded from `FL2VA/text_encoder_8b` (or `Ref2VA/text_encoder_8b`, likewise `_4b`) relative to `"model-dir"`.
+  - The adapter safetensors are loaded from a fixed `adapter` subfolder inside that directory, e.g. `./MiniMax-H3/FL2VA/text_encoder_4b/adapter/`. No path key is needed.
+  - The ClipProj "-mlp" variant is currently unsupported; tested with "mmh3-4b-ClipProj-v3.1.safetensors" and "mmh3-8b-ClipProj-v3.1.safetensors" only.
+
+  ```json
+  { "text-enc-size": "4b" }
+  ```
+
+* **Latent Upscaler**: Integrated latent upscaling capabilities (`h3_lup`) that bypass costly full VAE encode/decode cycles to accelerate high-resolution video frame generation.
+  *(Based on [LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler](https://github.com/LBH-123-AI/Comfyui_Minimax_h3_latent_Upscaler))*
+
+  Usage:
+  ```json
+  {
+    "lup-enabled": true,
+    "lup-scale": 1.0,
+    "lup-denoise": 0.75,
+    "lup-steps": 3,
+    "lup-shift": 6.0,
+    "lup-start-offset": 0.5
+  }
+  ```
+  (values shown are the defaults)
+
+* **Denoising Previews**: Watch generation evolve in a graphical terminal (Kitty/Ghostty/iTerm2/WezTerm/Konsole).
+  - `"show": true` displays a frame after every denoising step (adds preview decode time and temporary model residency).
+  - `"preview-mode"`: `"raw"` (default) shows the literal noisy sample; `"estimate"` reconstructs the estimated clean sample (x0), so a recognizable subject appears within the first couple of steps. Final output is unaffected by this choice.
+  - `"preview-frames": N` decodes N consecutive frames from the middle temporal chunk per step (default 1, the middle frame only).
+  - `"zoom"` scales terminal display for HiDPI screens.
+
+  ```json
+  { "show": true, "preview-mode": "estimate", "preview-frames": 1, "zoom": 2.0 }
+  ```
 
 ---
 
@@ -48,25 +103,80 @@ H3-specific Metal performance and memory optimization on M3 Max and M5 Max.
 
 ## Tutorial
 
-### 1. Build and inspect the model
+This fork drives the binary with a single JSON configuration file. All
+examples below assume the Hugging Face snapshot is in `./MiniMax-H3` and that
+FFmpeg and FFprobe are available on `PATH`. Each example shows a **delta**:
+only the config keys that matter for that example, merged into the base
+config. Everything else uses built-in defaults; `./h3 --help` is the complete
+key reference and unknown keys produce a warning.
 
-The examples assume that the Hugging Face snapshot is in `./MiniMax-H3` and
-that FFmpeg and FFprobe are available on `PATH`.
+Base config used by the examples:
+
+```json
+{
+  "model-dir": "./MiniMax-H3",
+  "prompt": "A red fox walks through fresh snow in a pine forest. Medium tracking shot, natural winter light, realistic fur, soft footsteps and wind.",
+  "output": "outputs/h3.mp4",
+  "width": 512,
+  "height": 512,
+  "frames": 22
+}
+```
+
+Run any example with:
+
+```sh
+./h3 --config fox.json
+```
+
+### From flags to config keys
+
+If you are migrating from the old flag-based CLI, the mapping is:
+
+| Old flag | Config key |
+|---|---|
+| `-d PATH` | `"model-dir"` |
+| `-p TEXT` | `"prompt"` |
+| `-o PATH` | `"output"` |
+| `--width/--height N` | `"width"` / `"height"` |
+| `--render-width/--render-height N` | `"render-width"` / `"render-height"` |
+| `--frames N` / `--seconds N` | `"frames"` / `"seconds"` |
+| `--steps/--reuse/--layers/--core-reuse N` | same-named keys |
+| `--seed N` | `"seed"` |
+| `--first-frame/--last-frame PATH` | `"first-frame"` / `"last-frame"` |
+| `--ref-image PATH` | append `{"type": "image", "path": "..."}` to `"references"` |
+| `--ref-video PATH` | append `{"type": "video", "path": "...", "audio": true}` |
+| `--ref-silent-video PATH` | append `{"type": "video", "path": "...", "audio": false}` |
+| `--ref-video-audio V A` | append `{"type": "video-audio", "path": "V", "audio-path": "A"}` |
+| `--ref-audio PATH` | append `{"type": "audio", "path": "..."}` |
+| `--ref-image-size S` | `"ref-image-size"` |
+| `--frames-dir DIR` | `"frames-dir"` |
+| `--show` / `--zoom N` | `"show": true` / `"zoom"` |
+| `--preview-frames N` / `--preview-mode M` | `"preview-frames"` / `"preview-mode"` |
+| `--use-text-encoder S` | `"text-enc-size": "32b"/"8b"/"4b"` |
+| `--use-f16-dit` | `"use-f16-dit": true` |
+| `--token-reduction`, `--ssd-streaming`, `--use-int8-row-fc2`, `--use-reference-rope`, all `--use-slower-*` | same-named boolean keys |
+| `--lup-enabled/--lup-scale/--lup-steps` | `"lup-enabled"` / `"lup-scale"` / `"lup-steps"` (plus `"lup-denoise"`, `"lup-shift"`, `"lup-start-offset"`) |
+| `--profile` / `--info` | `"profile": true` / `"info": true` |
+
+### 1. Build and inspect the model
 
 ```sh
 make -j8
 mkdir -p outputs
-./h3 --info -d ./MiniMax-H3
+cat > info.json <<'EOF'
+{ "model-dir": "./MiniMax-H3", "info": true }
+EOF
+./h3 --config info.json
 ```
 
-`--info` checks the model layout and prints the selected Metal device without
-mapping all weights or generating media. Run `./h3 --help` for the complete CLI
-reference.
+`"info": true` checks the model layout and prints the selected Metal device
+without mapping all weights or generating media.
 
-Without `-p`, the same binary starts an Iris-style interactive session:
+Without `"prompt"`, the same binary starts an Iris-style interactive session:
 
-```sh
-./h3 -d ./MiniMax-H3 --width 512 --height 512 --steps 6
+```json
+{ "model-dir": "./MiniMax-H3", "width": 512, "height": 512, "steps": 6 }
 ```
 
 Type a prompt to generate a numbered video. The session keeps the exact BF16
@@ -83,7 +193,7 @@ h3> !last ending.png
 h3> The camera moves slowly around the subject.
 ```
 
-Use `!first clear` or `!last clear` to remove an anchor. Generated videos are
+Use `!first free` or `!last free` to remove an anchor. Generated videos are
 written to the session directory printed at startup.
 
 For a general Ref2VA conditioning image, use `!ref-image PATH` instead. Images
@@ -96,7 +206,7 @@ h3> Make the person shown in Picture 1 wave to the camera.
 ```
 
 `!refs` lists the current order, `!ref-remove N` removes one entry, and
-`!refs clear` removes them all. Ref2VA references cannot be mixed with
+`!refs free` removes them all. Ref2VA references cannot be mixed with
 `!first`/`!last` anchors.
 
 ### 2. Make a first fast video
@@ -104,34 +214,33 @@ h3> Make the person shown in Picture 1 wave to the camera.
 Start with the validated balanced preset. It generates 22 frames at 24 fps
 (about 0.92 seconds), displays the evolving middle-video frame after every
 denoising transition in a supported graphical terminal, and prints phase
-timings:
+timings. Delta on top of the base config:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A red fox walks through fresh snow in a pine forest. Medium tracking shot, natural winter light, realistic fur, soft footsteps and wind." \
-  --width 512 --height 512 \
-  --frames 22 --steps 20 \
-  --layers 45 --reuse 2 \
-  --show \
-  -o outputs/fox-fast.mp4
+```json
+{
+  "steps": 20,
+  "reuse": 2,
+  "layers": 45,
+  "show": true,
+  "profile": true
+}
 ```
 
 This is deliberately not the most aggressive configuration:
 
-- `--steps 20` performs the default 20 denoising passes.
-- `--reuse 2` computes 11 fresh denoiser velocities instead of all 20 and
+- `"steps": 20` performs the default 20 denoising passes.
+- `"reuse": 2` computes 11 fresh denoiser velocities instead of all 20 and
   extrapolates the skipped transitions.
-- `--layers 45` runs 45 of the 50 transformer blocks, reducing both time and
+- `"layers": 45` runs 45 of the 50 transformer blocks, reducing both time and
   unified-memory use.
-- `--show` is optional. It supports Kitty/Ghostty and
-  iTerm2/WezTerm/Konsole graphical protocols. It loads a resident preview VAE,
-  displays one representative middle-video frame after every Euler transition,
-  and then displays all final frames. Display dimensions default to 2x so the
-  image has its intended logical size on macOS Retina screens; use `--zoom 1`
-  on a non-HiDPI display. This adds preview decode time and roughly 10 GiB of
-  temporary model residency; runs without `--show` are unchanged.
-- `--profile` is optional and does not select a different generation path.
+- `"show": true` is optional. It supports Kitty/Ghostty and
+  iTerm2/WezTerm/Konsole graphical protocols. It keeps a preview decoder
+  resident, displays one representative middle-video frame after every Euler
+  transition, and then displays all final frames. `"zoom"` controls display
+  dimensions (default 1.0; use 2 for macOS Retina terminals). This adds
+  preview decode time and temporary model residency; runs without `"show"`
+  are unchanged.
+- `"profile": true` is optional and does not select a different generation path.
 
 The first process invocation also pays model loading and filesystem-cache
 costs. Compare performance using repeated runs, and alternate variants when
@@ -140,20 +249,20 @@ throttling.
 
 For a very short iteration, request four denoising passes directly:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A red fox walks through fresh snow in a pine forest. Medium tracking shot, natural winter light, realistic fur." \
-  --width 512 --height 512 --frames 22 \
-  --steps 4 --layers 50 --reuse 1 \
-  --show \
-  -o outputs/fox-four-step.mp4
+```json
+{
+  "steps": 4,
+  "layers": 50,
+  "reuse": 1,
+  "show": true,
+  "profile": true
+}
 ```
 
-`--steps N` always means exactly N denoising passes. Four through seven passes
+`"steps": N` always means exactly N denoising passes. Four through seven passes
 use the same schedule that won the low-budget comparison; increasing from 4
-to 7 progressively improves detail and motion. Keep `--reuse 1` at such small
-budgets so every requested pass runs the model. `--show` displays one preview
+to 7 progressively improves detail and motion. Keep `"reuse": 1` at such small
+budgets so every requested pass runs the model. `"show": true` displays one preview
 after each pass.
 
 Several tail-heavy schedules were evaluated because most visible cleanup
@@ -165,15 +274,10 @@ against a 29-pass reference; an independent surfer test measured 0.547. The
 four-pass denoise took about 3.5 seconds on M5 Max, versus 26.4 seconds for the
 reference.
 
-For a low-memory run, add `--ssd-streaming`:
+For a low-memory run, add SSD streaming to the delta:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A red fox walks through fresh snow in a pine forest." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --layers 50 --reuse 1 --ssd-streaming \
-  -o outputs/fox-ssd.mp4
+```json
+{ "steps": 20, "layers": 50, "reuse": 1, "ssd-streaming": true, "profile": true }
 ```
 
 This uses the original BF16 checkpoint without conversion or quantization. It
@@ -187,11 +291,12 @@ full-residency BF16 path, and the results were byte-identical in both checks.
 The 2.0--2.1 GiB figure is the DiT's tracked tensor storage, not total system
 RAM. Prompt encoding and the two VAEs run in separate phases rather than adding
 their full peaks to it; the OS, media buffers, and output resolution still need
-headroom. `--show` keeps a preview VAE resident and adds roughly 10 GiB, so omit
-it for the lowest-memory run.
+headroom. `"show": true` keeps a preview decoder resident and adds temporary
+model residency (the pre-refactor figure was roughly 10 GiB; re-measure on
+current code), so omit it for the lowest-memory run.
 
 SSD streaming is an explicit memory/speed tradeoff and is not the default. It
-cannot be combined with `--use-int8-row-fc2`. In an interactive session, use
+cannot be combined with `"use-int8-row-fc2": true`. In an interactive session, use
 `!ssd-streaming on`.
 
 ### 3. Move toward reference quality
@@ -200,17 +305,11 @@ Change one control at a time when evaluating quality. First restore all layers,
 then all denoiser evaluations, and finally raise the default 20-pass schedule
 to the slower 50-pass reference:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A red fox walks through fresh snow in a pine forest. Medium tracking shot, natural winter light, realistic fur, soft footsteps and wind." \
-  --width 512 --height 512 \
-  --frames 22 --steps 50 \
-  --layers 50 --reuse 1 \
-  -o outputs/fox-close.mp4
+```json
+{ "steps": 50, "layers": 50, "reuse": 1, "profile": true }
 ```
 
-The defaults are `--steps 20 --layers 50 --reuse 1`; keep `--steps 50`
+The defaults are `"steps": 20`, `"layers": 50`, `"reuse": 1`; keep `"steps": 50`
 explicit for this close path. It performs 50 complete 50-block denoiser
 forwards and is much more expensive than the default, but is the right oracle
 when a fast mode changes the subject, anatomy, motion, or composition.
@@ -223,33 +322,28 @@ These controls are independent unless noted otherwise:
 
 | Control | Slow reference | Default | Aggressive | Main impact |
 |---|---:|---:|---:|---|
-| Denoising passes | `--steps 50` | `--steps 20` | `--steps 4..7` | The number always names actual denoising passes. |
-| Whole denoiser reuse | `--reuse 1` | `--reuse 2` | `--reuse 3` | At 20 steps: 20, 11, or 8 fresh DiT evaluations. |
-| Active DiT blocks | `--layers 50` | `--layers 45` | `--layers 40` | Fewer blocks reduce compute and resident transformer weights. |
-| Core residual reuse | `--core-reuse 1` | `--core-reuse 4` | `--core-reuse 6` | Refreshes patch/head work every step but runs the expensive core less often. |
-| Token reduction | off | optional | `--token-reduction` | Pairs horizontal video tokens inside middle blocks; faster but may change composition. |
-| Internal canvas | output size | `384x384` for 512 square output | `320x320` | Runs DiT/VAE smaller, then upscales with vImage. |
+| Denoising passes | `"steps": 50` | `"steps": 20` | `"steps": 4..7` | The number always names actual denoising passes. |
+| Whole denoiser reuse | `"reuse": 1` | `"reuse": 2` | `"reuse": 3` | At 20 steps: 20, 11, or 8 fresh DiT evaluations. |
+| Active DiT blocks | `"layers": 50` | `"layers": 45` | `"layers": 40` | Fewer blocks reduce compute and resident transformer weights. |
+| Core residual reuse | `"core-reuse": 1` | `"core-reuse": 4` | `"core-reuse": 6` | Refreshes patch/head work every step but runs the expensive core less often. |
+| Token reduction | off | optional | `"token-reduction": true` | Pairs horizontal video tokens inside middle blocks; faster but may change composition. |
+| Internal canvas | `"render-width"/"render-height"` | output size | e.g. 320×320 inside a 512 output | Runs DiT/VAE smaller, then upscales with vImage. |
 
-On M5, `--use-int8-row-fc2` uses one activation scale per FC2 row and a single
+On M5, `"use-int8-row-fc2": true` uses one activation scale per FC2 row and a single
 full-width TensorOps product. It is optional because it is less numerically
 conservative than grouped int8. It reduced complete denoiser forwards by about
 2.6% in reciprocal tests. Matched four-step fox and surfer videos kept the same
 subjects, setting, and motion (full-video SSIM 0.919 and 0.828). In the
 interactive session, use `!int8-row-fc2 on`.
 
-`--reuse` and `--core-reuse` are mutually exclusive. Layer thinning can be
+`"reuse"` and `"core-reuse"` are mutually exclusive. Layer thinning can be
 combined with either one.
 
 To make the first command faster while keeping its output resolution, add
 token reduction:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A surfer riding inside a sharp blue ocean wave, one rider and one white board, realistic spray." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --layers 45 --reuse 2 --token-reduction \
-  -o outputs/surfer-fast.mp4
+```json
+{ "layers": 45, "reuse": 2, "token-reduction": true }
 ```
 
 At the validated 512 square shape, token reduction cut the `45 layers + reuse
@@ -260,34 +354,28 @@ the close path.
 For an aggressive preview, render internally at 320 square and upscale to the
 requested 512 square output:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A red fox walking through snow, realistic, tracking shot." \
-  --width 512 --height 512 \
-  --render-width 320 --render-height 320 \
-  --frames 22 --steps 20 --layers 40 --reuse 3 \
-  -o outputs/fox-aggressive.mp4
+```json
+{
+  "render-width": 320,
+  "render-height": 320,
+  "layers": 40,
+  "reuse": 3
+}
 ```
 
 This combination produced a clean, recognizable 22-frame fox in validation,
-but loses fine detail and can change framing. Do **not** add `--token-reduction`
-to both `--layers 40` and `--reuse 3`: that tested combination produced color
+but loses fine detail and can change framing. Do **not** combine `"layers": 40`
+with `"reuse": 3` **and** `"token-reduction": true`: that tested combination produced color
 ringing, outlines, and ghosted limbs.
 
 As an alternative to whole-velocity reuse, this keeps the timestep-dependent
 patch and output heads fresh at every transition:
 
-```sh
-./h3 --profile \
-  -d ./MiniMax-H3 \
-  -p "A surfer riding a blue ocean wave." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --layers 45 --core-reuse 4 \
-  -o outputs/surfer-core-reuse.mp4
+```json
+{ "layers": 45, "core-reuse": 4 }
 ```
 
-Use `--core-reuse 6` only as an aggressive preview. Values above 6 are not
+Use `"core-reuse": 6` only as an aggressive preview. Values above 6 are not
 exposed because validation lost subject fidelity.
 
 ### 5. Pick resolution and duration
@@ -308,35 +396,30 @@ that every tiny canvas has good model quality. H3-Base is a 768p model.
 
 For a fast native 256-square preview:
 
-```sh
-./h3 -d ./MiniMax-H3 \
-  -p "A red fox walks through fresh snow in a pine forest." \
-  --width 256 --height 256 \
-  --frames 22 --steps 20 \
-  --layers 50 --reuse 1 \
-  -o outputs/fox-256.mp4
+```json
+{ "width": 256, "height": 256, "frames": 22, "steps": 20, "layers": 50, "reuse": 1 }
 ```
 
 At 256 square, H3 has only an `8x8` effective spatial-token grid, so it has less
 room for fine detail and complex composition. H3 automatically halves spatial
 RoPE coordinates at exactly 256 square. This removed repeating lattice
 artifacts in long fox renders and stayed coherent on an independent portrait,
-without adding tokens or runtime. Use `--use-reference-rope` to restore the
+without adding tokens or runtime. Set `"use-reference-rope": true` to restore the
 released/MLX coordinates for parity checks. Keep token reduction off at this
 size. Native 128 square remains unsupported: its `4x4` token grid did not
 recover a recognizable subject even with adjusted RoPE.
 
-`--render-width` and `--render-height` must be set together, must have the same
+`"render-width"` and `"render-height"` must be set together, must have the same
 aspect ratio as the output, and cannot exceed the output dimensions. The model
 and VAE use the internal size; terminal frames and the encoded video retain the
 requested output size.
 
 H3 emits 24 fps and aligns frame requests upward to `5 + 17*n`:
 
-Use `--seconds N` for a duration-oriented request, or `--frames N` for direct
+Use `"seconds": N` for a duration-oriented request, or `"frames": N` for direct
 frame control; the two options are mutually exclusive. Fractional seconds are
 accepted. Seconds are converted at 24 fps and then rounded upward to the next
-legal H3 temporal shape, so `--seconds 10` produces 243 frames (10.125 seconds).
+legal H3 temporal shape, so `"seconds": 10` produces 243 frames (10.125 seconds).
 
 | Frames | Approximate video duration |
 |---:|---:|
@@ -348,7 +431,7 @@ legal H3 temporal shape, so `--seconds 10` produces 243 frames (10.125 seconds).
 | 362 | 15.083 seconds |
 
 Short clips are useful for development. The released workflow is intended for
-roughly 4–15 second videos. A request such as `--frames 23` is rounded up to 39
+roughly 4–15 second videos. A request such as `"frames": 23` is rounded up to 39
 frames rather than producing an arbitrary temporal shape.
 
 ### 6. Improve the prompt
@@ -365,77 +448,106 @@ Look: photorealistic fur, cold blue ambient light, warm sunrise rim light.
 Audio: soft footsteps in snow, light wind through pine branches, no music.
 ```
 
-Keep identity and object counts explicit when they matter. `--seed N` controls
+Keep identity and object counts explicit when they matter. `"seed": N` controls
 the native random stream; the default is 42. Compare options with the same
 prompt, seed, resolution, frame count, and step count.
 
 ### 7. Preview frames and diagnose performance
 
-- `--show` displays a representative frame after every denoising transition,
-  followed by all frames from the completed video. Like Iris, it advertises 2x
-  display dimensions by default for Retina terminals; `--zoom N` changes that
-  factor without resizing the generated video or the encoded terminal image.
-- `--frames-dir DIR` writes final callback frames as PPM files. Intermediate
-  `--show` previews are not written there.
-- `-o ''` disables MP4 encoding; combine it with `--frames-dir` when FFmpeg is
-  unavailable.
-- `--profile` reports phase wall time, Metal encoding/wait time, peak live
+- `"show": true` displays a representative frame after every denoising
+  transition, followed by all frames from the completed video. Like Iris, it
+  advertises display dimensions via `"zoom"` (default 1.0; use 2 for Retina
+  terminals); `"zoom"` changes that factor without resizing the generated video
+  or the encoded terminal image.
+- `"frames-dir": "DIR"` writes final callback frames as PPM files. Intermediate
+  `"show"` previews are not written there.
+- `"output": ""` disables MP4 encoding; combine it with `"frames-dir"` when
+  FFmpeg is unavailable.
+- `"profile": true` reports phase wall time, Metal encoding/wait time, peak live
   tensor storage, cumulative allocation, and dispatch counts.
 
 For example:
 
-```sh
-./h3 --profile -d ./MiniMax-H3 -p "A hummingbird hovering over red flowers." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --layers 45 --reuse 2 --frames-dir outputs/hummingbird-frames \
-  -o ''
+```json
+{
+  "prompt": "A hummingbird hovering over red flowers.",
+  "layers": 45,
+  "reuse": 2,
+  "frames-dir": "outputs/hummingbird-frames",
+  "output": ""
+}
 ```
 
 ### 8. Add image, video, and audio references
 
 First/last-frame anchors select the FL2VA path:
 
-```sh
-./h3 -d ./MiniMax-H3 -p "The fox keeps walking through the snow." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --layers 45 --reuse 2 \
-  --first-frame fox.png --last-frame fox-later.png \
-  -o outputs/fox-anchored.mp4
+```json
+{
+  "prompt": "The fox keeps walking through the snow.",
+  "layers": 45,
+  "reuse": 2,
+  "first-frame": "fox.png",
+  "last-frame": "fox-later.png"
+}
 ```
 
-Ordered references select the distinct Ref2VA checkpoint. Use the flag matching
-the media semantics:
+Ordered references select the distinct Ref2VA checkpoint. Append objects to the
+`"references"` array using the type matching the media semantics; command-line
+order (array order) is preserved:
 
-```sh
-# One image reference.
-./h3 -d ./MiniMax-H3 -p "Use the animal and setting in the reference." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --ref-image fox.png -o outputs/fox-reference.mp4
+One image reference:
 
-# Continue a clip but ignore its soundtrack.
-./h3 -d ./MiniMax-H3 -p "Continue the motion in this clip." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --ref-silent-video fox.mp4 -o outputs/fox-video-reference.mp4
-
-# Preserve the clip's embedded audio.
-./h3 -d ./MiniMax-H3 -p "Continue this audiovisual scene." \
-  --width 512 --height 512 --frames 56 --steps 20 \
-  --ref-video fox-with-audio.mp4 -o outputs/fox-video-audio.mp4
-
-# Replace a video's soundtrack explicitly.
-./h3 -d ./MiniMax-H3 -p "Continue the scene with the supplied music." \
-  --width 512 --height 512 --frames 56 --steps 20 \
-  --ref-video-audio silent-fox.mp4 replacement.wav \
-  -o outputs/fox-replaced-audio.mp4
-
-# An ordered image plus standalone audio reference.
-./h3 -d ./MiniMax-H3 -p "Use the animal and music from the references." \
-  --width 512 --height 512 --frames 56 --steps 20 \
-  --ref-image fox.png --ref-audio music.wav \
-  -o outputs/fox-image-audio.mp4
+```json
+{
+  "prompt": "Use the animal and setting in the reference.",
+  "references": [{ "type": "image", "path": "fox.png" }]
+}
 ```
 
-Reference flags may be repeated and their command-line order is preserved.
+Continue a clip but ignore its soundtrack:
+
+```json
+{
+  "prompt": "Continue the motion in this clip.",
+  "references": [{ "type": "video", "path": "fox.mp4", "audio": false }]
+}
+```
+
+Preserve the clip's embedded audio:
+
+```json
+{
+  "prompt": "Continue this audiovisual scene.",
+  "frames": 56,
+  "references": [{ "type": "video", "path": "fox-with-audio.mp4", "audio": true }]
+}
+```
+
+Replace a video's soundtrack explicitly:
+
+```json
+{
+  "prompt": "Continue the scene with the supplied music.",
+  "frames": 56,
+  "references": [{ "type": "video-audio", "path": "silent-fox.mp4", "audio-path": "replacement.wav" }]
+}
+```
+
+An ordered image plus standalone audio reference:
+
+```json
+{
+  "prompt": "Use the animal and music from the references.",
+  "frames": 56,
+  "references": [
+    { "type": "image", "path": "fox.png" },
+    { "type": "audio", "path": "music.wav" }
+  ]
+}
+```
+
+References may be repeated and their array order is preserved.
 Standalone audio must accompany an image or video reference. Audio references
 must be 2–15 seconds; at most three audio inputs are accepted and their total
 decoded duration is capped at 15 seconds.
@@ -468,11 +580,11 @@ environment variables retained for exact A/B diagnosis.
 
 ### Sampler and DiT controls
 
-The default sampler uses the released shifted video/audio schedule. `--steps`
+The default sampler uses the released shifted video/audio schedule. `"steps"`
 always names the number of denoising passes, with terminal zero added after the
 last pass. Whole-denoiser reuse evaluates the first and last pass plus every
 requested interval, then extrapolates skipped video and audio velocities on
-their independent schedules. With very small step counts, keep `--reuse 1`.
+their independent schedules. With very small step counts, keep `"reuse": 1`.
 
 For the low-budget path, the released linear base grid won against
 actual-video-sigma linear spacing,
@@ -484,7 +596,7 @@ intervals failed much more visibly.
 
 Layer thinning ranks the checkpoint's actual AdaLN gates while protecting
 structurally important first and final blocks. Unused weights and schedule
-tensors are not retained, so `--layers 45` and `--layers 40` reduce both
+tensors are not retained, so `"layers": 45` and `"layers": 40` reduce both
 transformer time and unified-memory use. Core reuse holds the previous full
 transformer residual while refreshing the patch projection and timestep-aware
 head; it remains mutually exclusive with whole-velocity reuse.
@@ -510,7 +622,7 @@ offset-AdaLN-plus-linear oracle at load.
 
 ### Token-reduction internals
 
-`--token-reduction` is an independent aggressive DiT mode. After block 3 it
+`"token-reduction": true` is an independent aggressive DiT mode. After block 3 it
 pairs adjacent horizontal target-video tokens while leaving text, audio,
 conditions, and reference tokens exact. The complete full-resolution state is
 kept as a bypass. During the first ten noisy evaluations it restores before
@@ -541,16 +653,16 @@ disables it. `H3_DISABLE_TOKEN_REDUCTION=1` provides an in-context exact oracle.
 `H3_DISABLE_FUSED_TOKEN_POOL_ADALN=1` and
 `H3_DISABLE_FUSED_TOKEN_ADALN=1` independently restore the two-kernel entry and
 exit boundaries for diagnosis.
-Token reduction composes cleanly with the validated `--layers 45 --reuse 2`
+Token reduction composes cleanly with the validated `"layers": 45, "reuse": 2`
 settings: on the same 512 benchmark it reduced that profile from 16.69 to
 12.60 seconds (24.5% marginal), and independent fox and surfer renders stayed
-coherent. Do not combine it with both `--layers 40` and `--reuse 3`; that
+coherent. Do not combine it with both `"layers": 40` and `"reuse": 3`; that
 6.47-second experiment produced chromatic ringing and ghosted limbs despite
 acceptable latent norms.
 
 ### Internal canvas and video VAE
 
-`--render-width` and `--render-height` run the model and VAE on a lower
+`"render-width"` and `"render-height"` run the model and VAE on a lower
 same-aspect internal canvas, then high-quality vImage-scale RGB frames to the
 requested output size before callbacks, terminal display, and encoding. This is an
 explicit quality/speed tradeoff: a measured 384-to-512 prompt render reduced
@@ -581,7 +693,7 @@ M5, where the target machine has 128 GiB. `H3_QWEN_PREFETCH=0` restores the
 single-layer synchronous reference path; values 1-8 select the worker count,
 and `H3_QWEN_PREFETCH_DEPTH=1` through `6` overrides the ring depth.
 
-`--ssd-streaming` is a separate, more aggressive residency mode for the DiT.
+`"ssd-streaming": true` is a separate, more aggressive residency mode for the DiT.
 Only its small per-block normalization weights remain resident. Two complete
 BF16 matrix slots alternate while a background reader fills the next slot in
 checkpoint-offset order; the current Metal command buffer runs concurrently.
@@ -698,18 +810,19 @@ interpretation was the cause of the noisy diagnostic outputs.
 The public generation path decodes the joint audio latent with a streamed native
 BigVGAN/AudioVAE and writes synchronized H.264 plus 32 kHz stereo AAC. The native
 waveform agrees with the corrected MLX oracle to relative L2 `6.94e-5`.
-`--first-frame`, `--last-frame`, and their combination use the released visual
+`"first-frame"`, `"last-frame"`, and their combination use the released visual
 VAE encoder, Qwen3-VL vision tower and three-deepstack multimodal presentation,
 0.999 condition augmentation, and fixed condition rows in the native DiT. The
 first image is stretched to the target canvas; the last image is aspect-cover
-scaled and center cropped, matching the reference implementation. `--ref-image`
-selects the distinct Ref2VA transformer, preserves ordered `<Picture N>`
-presentation, and uses the released down-only aspect-preserving reference canvas.
-`--ref-silent-video` additionally performs bounded 24 fps decoding, the visual
-VAE's causal `ceil(T/4)` compression, two-frame Qwen sampling, and timestamped
-`<Video N>` presentation. `--ref-video` preserves an embedded soundtrack,
-`--ref-video-audio VIDEO AUDIO` supplies an explicit replacement, and
-`--ref-audio` appends an ordered standalone clip. Reference audio is decoded as
+scaled and center cropped, matching the reference implementation. An image
+entry in `"references"` selects the distinct Ref2VA transformer, preserves
+ordered `<Picture N>` presentation, and uses the released down-only
+aspect-preserving reference canvas. A silent-video reference additionally
+performs bounded 24 fps decoding, the visual VAE's causal `ceil(T/4)`
+compression, two-frame Qwen sampling, and timestamped
+`<Video N>` presentation. A video reference preserves an embedded soundtrack,
+a video-audio reference supplies an explicit replacement, and
+an audio entry appends an ordered standalone clip. Reference audio is decoded as
 32 kHz stereo F32, encoded by the native AudioVAE posterior-mean path, mixed as
 0.999 clean latent plus 0.001 seeded noise, pinned to the audio condition
 timestep 1.0, and packed as width-32 rows on the same rotary timeline as visual
@@ -727,7 +840,7 @@ peak physical footprint and zero swaps.
 
 ### Profiling and diagnostic paths
 
-`--profile` reports each Metal-backed phase separately: wall time, CPU-side
+`"profile": true` reports each Metal-backed phase separately: wall time, CPU-side
 command encoding, complete commit-to-fence wait, root-command GPU timestamps,
 peak live tensor storage, cumulative allocation, and dispatch counts. The wait
 measurement is the complete command turnaround; the root GPU timestamp alone
@@ -759,14 +872,14 @@ normalization and RoPE kernel. In a fixed 50-layer, 19-transition 512x512
 render this reduced denoising again, from 25.80 to 19.32 seconds. Sampled
 beginning, middle, and final frames remained a coherent detailed fox walking
 through snow; quantized attention can change framing and fine detail. Use
-`--use-slower-bf16-qkv` for the close-reference BF16 projection. Normal int8
+`"use-slower-bf16-qkv": true` for the close-reference BF16 projection. Normal int8
 loading releases the redundant BF16 QKV weights after quantization.
 
 The following attention-output projection is int8 as well on the default M5
 path. Crossed same-model tests improve a complete forward by another 4.5-5.5%
 at 512 and 864. A decoded fox render remained clean and closely matched the
 int8-QKV-only composition; its thermally hot denoise measured 19.18 seconds.
-Use `--use-slower-bf16-attention-output` to retain that projection in BF16.
+Use `"use-slower-bf16-attention-output": true` to retain that projection in BF16.
 
 On that int8 path, SDPA now leaves its result in native
 `[head,row,dimension]` order. A specialized 256-thread kernel gathers and
@@ -774,37 +887,37 @@ quantizes each H3 row directly into the projection's row-major int8 buffer,
 eliminating the intervening full-width BF16 transpose without changing any
 output byte. Thermally controlled crossed runs improve complete 512 and 864
 forwards by roughly 0.2-1.2%. Use
-`--use-slower-row-major-attention-output` to restore the explicit BF16
+`"use-slower-row-major-attention-output": true` to restore the explicit BF16
 row-major SDPA output and ordinary quantizer.
 
 The M5 path also folds QKV and MLP activation quantization into the preceding
 gated AdaLN kernel. This removes 99 standalone quantizer dispatches per
 50-layer forward while preserving the previous output bytes, improving crossed
 512/864 measurements by about 0.3-0.6%. Use
-`--use-slower-unfused-int8-inputs` to restore the standalone quantizers.
+`"use-slower-unfused-int8-inputs": true` to restore the standalone quantizers.
 
 The fused gated-AdaLN path loads its full 5,376-wide H3 rows as BF16x4 vectors
 and writes int8x4. It stages the rounded values locally before computing the
 original per-thread RMS sequence, so the reduction tree and every output byte
 remain unchanged. Crossed measurements save roughly another 0.1-0.5%. The
-existing `--use-slower-unfused-int8-inputs` option retains the portable scalar
+existing `"use-slower-unfused-int8-inputs": true` option retains the portable scalar
 and standalone-quantizer fallback.
 
 Q/K RMS normalization and RoPE are performed inside the int8 QKV projection
 tile as well. The fused epilogue is byte-identical and improves complete
 forwards by 2.1-3.2% at 512 and 1.0-1.8% at 864 in crossed M5 measurements.
-Use `--use-slower-unfused-qkv-rope` to restore the separate Q/K kernel.
+Use `"use-slower-unfused-qkv-rope": true` to restore the separate Q/K kernel.
 
 That epilogue processes four adjacent Q/K dimensions per work item with
 BF16x4 loads and stores. The per-element arithmetic and BF16 rounding order are
 unchanged, while crossed cool-state measurements improve complete forwards by
 about 0.4-1.0% at both 512 and 864. The same
-`--use-slower-unfused-qkv-rope` option restores the scalar standalone path.
+`"use-slower-unfused-qkv-rope": true` option restores the scalar standalone path.
 
 At up to 2,048 rows, the exact RMS loop uses BF16x4 loads followed by four
 explicit ordered FMAs. This preserves every output bit and improves 512-class
 forwards by another 0.5-0.6%; larger shapes retain scalar loads because the two
-forms tie there. Use `--use-slower-scalar-qkv-rms` to force scalar loads.
+forms tie there. Use `"use-slower-scalar-qkv-rms": true` to force scalar loads.
 
 The int8 attention-output projection caches its 128 row and column scales in
 1 KiB of threadgroup memory instead of rereading them for every cooperative
@@ -812,27 +925,33 @@ fragment element. Above 2,048 rows the fused QKV kernel uses the same idea and
 then recycles that storage for inverse RMS values; smaller QKV shapes retain
 direct loads because the two forms tie there. Both are byte-identical and
 improve complete forwards by about 0.2-0.7% where selected. Use
-`--use-slower-uncached-int8-scales` to restore direct device-scale loads.
+`"use-slower-uncached-int8-scales": true` to restore direct device-scale loads.
 
 For sequences of at most 2,048 rows, the H3 attention-output projection also
 compiles its 7,168-by-5,376 shape into the TensorOps kernel. The result remains
 byte-identical while saving about 0.2-0.8% in crossed complete 512-forward
 measurements. Larger sequences retain the dynamic-shape kernel because the
-specialization regresses there. `--use-slower-uncached-int8-scales` restores
+specialization regresses there. `"use-slower-uncached-int8-scales": true` restores
 the general dynamic, direct-scale-load implementation.
 
 FC1 also uses an H3-specialized, compile-time 5,376-wide TensorOps loop. It is
 byte-identical to the generic loop and saves about 0.1-0.4% in crossed complete
-forwards. Use `--use-slower-dynamic-fc1-k` to restore the runtime-bound loop.
+forwards. Use `"use-slower-dynamic-fc1-k": true` to restore the runtime-bound loop.
 
-```sh
-./h3 --profile -d ./MiniMax-H3 \
-  -p "A red fox walks through fresh snow." \
-  --width 512 --height 512 --frames 22 --steps 20 \
-  --layers 50 --reuse 1 -o outputs/fox-int8.mp4
+```json
+{
+  "prompt": "A red fox walks through fresh snow.",
+  "width": 512,
+  "height": 512,
+  "frames": 22,
+  "steps": 20,
+  "layers": 50,
+  "reuse": 1,
+  "profile": true
+}
 ```
 
-Use `--use-slower-bf16-mlp` to force the portable close-reference MPS/BF16 MLP
+Use `"use-slower-bf16-mlp": true` to force the portable close-reference MPS/BF16 MLP
 path for numerical comparison. Older Metal hardware selects that path
 automatically when the required native TensorOps kernels are unavailable.
 For FC2 activation quantization, sequences of at most 2,048 rows use an exact
@@ -840,7 +959,7 @@ For FC2 activation quantization, sequences of at most 2,048 rows use an exact
 computing the group maximum, avoiding a second device-memory read when it emits
 the int8 values; crossed M5 measurements improved complete 512 forwards by
 about 0.2-0.8% without changing any output byte. Larger sequences retain the
-measured 256-thread kernel. `--use-slower-grouped-quantizer` forces the latter
+measured 256-thread kernel. `"use-slower-grouped-quantizer": true` forces the latter
 at every size for A/B comparison.
 
 The native baseline targets the original `FL2VA/` and `Ref2VA/` checkpoint

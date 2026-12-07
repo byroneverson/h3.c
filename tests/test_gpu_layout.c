@@ -1,0 +1,302 @@
+/* GPU layout and host-transfer round-trip tests: video patchify/unpatchify,
+ * audio pack/unpack, and tensor read/write for every supported dtype. These
+ * re-home the CPU row-conversion coverage deleted from test_h3.c during the
+ * refactor. The kernels hard-code 24 video channels and 32-channel/2-stream
+ * audio, and the transfers only move bytes without arithmetic, so every
+ * comparison below is exact. */
+#include "h3_gpu.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+enum { MAX_TENSORS = 64 };
+
+typedef struct {
+    h3_gpu *gpu;
+    h3_gpu_tensor *owned[MAX_TENSORS];
+    size_t count;
+} test_context;
+
+static void die(const char *message) {
+    fprintf(stderr, "FAIL tests/test_gpu_layout.c: %s\n", message);
+    exit(1);
+}
+
+static h3_gpu_tensor *own(test_context *test, h3_gpu_tensor *tensor) {
+    if (!tensor || test->count == MAX_TENSORS) die("tensor allocation failed");
+    test->owned[test->count++] = tensor;
+    return tensor;
+}
+
+static void gpu_ok(test_context *test, int ok, const char *operation) {
+    if (!ok) {
+        fprintf(stderr, "FAIL tests/test_gpu_layout.c: %s: %s\n", operation,
+                h3_gpu_error(test->gpu));
+        exit(1);
+    }
+}
+
+static void require(int condition, const char *message) {
+    if (!condition) die(message);
+}
+
+static void expect_exact(h3_gpu_tensor *tensor, const float *expected,
+                         size_t count, const char *label) {
+    float *got = malloc(count * sizeof(*got));
+    if (!got || !h3_gpu_tensor_read(tensor, got, count))
+        die("cannot read result");
+    if (memcmp(got, expected, count * sizeof(*got)) != 0) die(label);
+    free(got);
+}
+
+/* Source [C, T, H, W] -> destination [T, tokens, C, 2, 2], tokens in
+ * row-major (H/2, W/2) order; mirrors the h3_patchify_f32 kernel. */
+static void patchify_reference(float *output, const float *input,
+                               uint32_t t, uint32_t h, uint32_t w) {
+    uint32_t p_w = w / 2, p_h = h / 2;
+    for (uint32_t c = 0; c < H3_VIDEO_CHANNELS; c++)
+        for (uint32_t tt = 0; tt < t; tt++)
+            for (uint32_t hh = 0; hh < h; hh++)
+                for (uint32_t ww = 0; ww < w; ww++) {
+                    uint32_t token = (hh / 2) * p_w + ww / 2;
+                    size_t source = (size_t)c * t * h * w +
+                        (size_t)tt * h * w + hh * w + ww;
+                    size_t destination =
+                        (size_t)tt * p_h * p_w * H3_VIDEO_TOKEN_SIZE +
+                        (size_t)token * H3_VIDEO_TOKEN_SIZE +
+                        c * 4 + (hh % 2) * 2 + ww % 2;
+                    output[destination] = input[source];
+                }
+}
+
+/* Source [C, S, T] -> destination [S, T, C]; mirrors h3_pack_audio_f32. */
+static void pack_audio_reference(float *output, const float *input,
+                                 uint32_t time) {
+    for (uint32_t c = 0; c < H3_AUDIO_CHANNELS; c++)
+        for (uint32_t s = 0; s < H3_AUDIO_STREAMS; s++)
+            for (uint32_t tt = 0; tt < time; tt++) {
+                size_t source = (size_t)c * H3_AUDIO_STREAMS * time +
+                    (size_t)s * time + tt;
+                size_t destination =
+                    (size_t)s * H3_AUDIO_CHANNELS * time +
+                    (size_t)tt * H3_AUDIO_CHANNELS + c;
+                output[destination] = input[source];
+            }
+}
+
+static void test_video_patchify(test_context *test) {
+    static const uint32_t shapes[][3] = {{1, 2, 2}, {2, 4, 6}};
+    for (size_t shape = 0; shape < sizeof(shapes) / sizeof(*shapes);
+         shape++) {
+        uint32_t t = shapes[shape][0], h = shapes[shape][1],
+                w = shapes[shape][2];
+        size_t count = (size_t)H3_VIDEO_CHANNELS * t * h * w;
+        float *input = malloc(count * sizeof(*input));
+        float *reference = malloc(count * sizeof(*reference));
+        if (!input || !reference) die("host allocation failed");
+        for (size_t index = 0; index < count; index++)
+            input[index] = (float)(int)index * 0.03125f;
+        patchify_reference(reference, input, t, h, w);
+
+        h3_gpu_tensor *gpu_input = own(test, h3_gpu_tensor_load(
+            test->gpu, input, count, H3_GPU_F32));
+        h3_gpu_tensor *output = own(test, h3_gpu_tensor_new(
+            test->gpu, count, H3_GPU_F32));
+        h3_gpu_tensor *restored = own(test, h3_gpu_tensor_new(
+            test->gpu, count, H3_GPU_F32));
+        gpu_ok(test, h3_gpu_begin(test->gpu), "begin video patchify");
+        gpu_ok(test, h3_gpu_patchify(test->gpu, output, 0, gpu_input,
+                                     t, h, w), "patchify");
+        gpu_ok(test, h3_gpu_unpatchify(test->gpu, restored, output, 0,
+                                       t, h, w), "unpatchify");
+        gpu_ok(test, h3_gpu_submit(test->gpu), "submit video patchify");
+        expect_exact(output, reference, count,
+                     "patchify layout differs from the host reference");
+        expect_exact(restored, input, count,
+                     "patchify round-trip lost the latent");
+
+        /* Offset writes land inside a larger tensor without touching its
+         * prefix; offset reads skip a prefix of a larger tensor. */
+        size_t offset = H3_VIDEO_TOKEN_SIZE;
+        float *padded = calloc(offset + count, sizeof(*padded));
+        if (!padded) die("host allocation failed");
+        memcpy(padded + offset, reference, count * sizeof(*reference));
+        h3_gpu_tensor *padded_output = own(test, h3_gpu_tensor_new(
+            test->gpu, offset + count, H3_GPU_F32));
+        h3_gpu_tensor *offset_restored = own(test, h3_gpu_tensor_new(
+            test->gpu, count, H3_GPU_F32));
+        gpu_ok(test, h3_gpu_begin(test->gpu), "begin offset video patchify");
+        gpu_ok(test, h3_gpu_patchify(test->gpu, padded_output, offset,
+                                     gpu_input, t, h, w),
+               "offset patchify");
+        gpu_ok(test, h3_gpu_unpatchify(test->gpu, offset_restored,
+                                       padded_output, offset, t, h, w),
+               "offset unpatchify");
+        gpu_ok(test, h3_gpu_submit(test->gpu), "submit offset video patchify");
+        expect_exact(padded_output, padded, offset + count,
+                     "offset patchify wrote the wrong region");
+        expect_exact(offset_restored, input, count,
+                     "offset patchify round-trip lost the latent");
+        free(input);
+        free(reference);
+        free(padded);
+    }
+}
+
+static void test_audio_pack(test_context *test) {
+    static const uint32_t times[] = {1, 3};
+    for (size_t index = 0; index < sizeof(times) / sizeof(*times);
+         index++) {
+        uint32_t time = times[index];
+        size_t count =
+            (size_t)H3_AUDIO_CHANNELS * H3_AUDIO_STREAMS * time;
+        float *input = malloc(count * sizeof(*input));
+        float *reference = malloc(count * sizeof(*reference));
+        if (!input || !reference) die("host allocation failed");
+        for (size_t element = 0; element < count; element++)
+            input[element] = (float)(int)element * 0.0625f;
+        pack_audio_reference(reference, input, time);
+
+        h3_gpu_tensor *gpu_input = own(test, h3_gpu_tensor_load(
+            test->gpu, input, count, H3_GPU_F32));
+        h3_gpu_tensor *packed = own(test, h3_gpu_tensor_new(
+            test->gpu, count, H3_GPU_F32));
+        h3_gpu_tensor *unpacked = own(test, h3_gpu_tensor_new(
+            test->gpu, count, H3_GPU_F32));
+        gpu_ok(test, h3_gpu_begin(test->gpu), "begin audio pack");
+        gpu_ok(test, h3_gpu_pack_audio(test->gpu, packed, 0, gpu_input,
+                                       time), "pack audio");
+        gpu_ok(test, h3_gpu_unpack_audio(test->gpu, unpacked, packed, 0,
+                                         time), "unpack audio");
+        gpu_ok(test, h3_gpu_submit(test->gpu), "submit audio pack");
+        expect_exact(packed, reference, count,
+                     "pack_audio layout differs from the host reference");
+        expect_exact(unpacked, input, count,
+                     "pack_audio round-trip lost the samples");
+
+        size_t offset = H3_AUDIO_CHANNELS; /* one full time slot */
+        float *padded = calloc(offset + count, sizeof(*padded));
+        if (!padded) die("host allocation failed");
+        memcpy(padded + offset, reference, count * sizeof(*reference));
+        h3_gpu_tensor *padded_output = own(test, h3_gpu_tensor_new(
+            test->gpu, offset + count, H3_GPU_F32));
+        h3_gpu_tensor *offset_unpacked = own(test, h3_gpu_tensor_new(
+            test->gpu, count, H3_GPU_F32));
+        gpu_ok(test, h3_gpu_begin(test->gpu), "begin offset audio pack");
+        gpu_ok(test, h3_gpu_pack_audio(test->gpu, padded_output, offset,
+                                       gpu_input, time),
+               "offset pack audio");
+        gpu_ok(test, h3_gpu_unpack_audio(test->gpu, offset_unpacked,
+                                         padded_output, offset, time),
+               "offset unpack audio");
+        gpu_ok(test, h3_gpu_submit(test->gpu), "submit offset audio pack");
+        expect_exact(padded_output, padded, offset + count,
+                     "offset pack_audio wrote the wrong region");
+        expect_exact(offset_unpacked, input, count,
+                     "offset pack_audio round-trip lost the samples");
+        free(input);
+        free(reference);
+        free(padded);
+    }
+}
+
+/* Element sizes must mirror gpu_dtypes[] in h3_gpu.m; the raw-buffer checks
+ * below pin the transfer sizing against this table. */
+enum { DTYPE_COUNT = 5 };
+static const size_t dtype_item_sizes[DTYPE_COUNT] = {
+    4, /* H3_GPU_F32 */
+    2, /* H3_GPU_BF16 */
+    1, /* H3_GPU_I8 */
+    4, /* H3_GPU_U32 */
+    2, /* H3_GPU_F16 */
+};
+
+static void test_tensor_read_write(test_context *test) {
+    enum { ELEMENTS = 16, PAD = 4, MAX_ITEM = 4 };
+    uint8_t pattern[ELEMENTS * MAX_ITEM], restored[ELEMENTS * MAX_ITEM];
+    uint8_t zeros[(ELEMENTS + PAD) * MAX_ITEM];
+    for (size_t dtype = 0; dtype < DTYPE_COUNT; dtype++) {
+        const size_t item = dtype_item_sizes[dtype];
+        const size_t bytes = ELEMENTS * item;
+        for (size_t index = 0; index < bytes; index++)
+            pattern[index] = (uint8_t)(index * 13 + dtype * 7);
+        h3_gpu_tensor *tensor = own(test, h3_gpu_tensor_new(
+            test->gpu, ELEMENTS, (h3_gpu_dtype)dtype));
+        gpu_ok(test, h3_gpu_tensor_write(tensor, pattern, ELEMENTS),
+               "tensor write");
+        /* The raw buffer pins the element sizing: a wrong item size in the
+         * transfer would leave a gap or spill against this comparison. */
+        require(memcmp(h3_gpu_tensor_buffer(tensor), pattern, bytes) == 0,
+                "tensor write used the wrong element size");
+        memset(restored, 0xAA, sizeof(restored));
+        gpu_ok(test, h3_gpu_tensor_read(tensor, restored, ELEMENTS),
+               "tensor read");
+        require(memcmp(restored, pattern, bytes) == 0,
+                "tensor read used the wrong element size");
+        require(!h3_gpu_tensor_read(tensor, restored, ELEMENTS + 1),
+                "read past the tensor end must fail");
+        require(!h3_gpu_tensor_write(tensor, pattern, ELEMENTS + 1),
+                "write past the tensor end must fail");
+
+        /* A range write lands after an untouched prefix; a range read skips
+         * it, and a partial range read returns the matching slice. */
+        h3_gpu_tensor *padded = own(test, h3_gpu_tensor_new(
+            test->gpu, ELEMENTS + PAD, (h3_gpu_dtype)dtype));
+        memset(zeros, 0, sizeof(zeros));
+        gpu_ok(test, h3_gpu_tensor_write(padded, zeros, ELEMENTS + PAD),
+               "zero padded tensor");
+        gpu_ok(test, h3_gpu_tensor_write_range(padded, PAD, pattern,
+                                               ELEMENTS),
+               "range tensor write");
+        const uint8_t *raw = h3_gpu_tensor_buffer(padded);
+        for (size_t index = 0; index < PAD * item; index++)
+            require(raw[index] == 0, "range write touched the prefix");
+        require(memcmp(raw + PAD * item, pattern, bytes) == 0,
+                "range write landed in the wrong region");
+        memset(restored, 0xAA, sizeof(restored));
+        gpu_ok(test, h3_gpu_tensor_read_range(padded, PAD, restored,
+                                              ELEMENTS),
+               "range tensor read");
+        require(memcmp(restored, pattern, bytes) == 0,
+                "range transfer differs");
+        gpu_ok(test, h3_gpu_tensor_read_range(padded, PAD + 2, restored,
+                                              ELEMENTS - 4),
+               "partial range tensor read");
+        require(memcmp(restored, pattern + 2 * item,
+                       (ELEMENTS - 4) * item) == 0,
+                "partial range read differs");
+        require(!h3_gpu_tensor_read_range(padded, ELEMENTS + PAD, restored,
+                                          1),
+                "range read past the tensor end must fail");
+        require(!h3_gpu_tensor_write_range(padded, ELEMENTS + PAD, pattern,
+                                           1),
+                "range write past the tensor end must fail");
+    }
+
+    /* Typed spot check: the void* API accepts the natural host type for a
+     * dtype without casts, the way production call sites use it. */
+    const float samples[] = {1.0f, -2.0f, 0.25f, 4.5f};
+    float readback[4];
+    h3_gpu_tensor *typed = own(test, h3_gpu_tensor_new(
+        test->gpu, 4, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_tensor_write(typed, samples, 4), "typed write");
+    gpu_ok(test, h3_gpu_tensor_read(typed, readback, 4), "typed read");
+    require(memcmp(samples, readback, sizeof(samples)) == 0,
+            "typed f32 round-trip differs");
+}
+
+int main(void) {
+    test_context test = {0};
+    char error[512];
+    test.gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
+    if (!test.gpu) die(error);
+    test_video_patchify(&test);
+    test_audio_pack(&test);
+    test_tensor_read_write(&test);
+    for (size_t index = 0; index < test.count; index++)
+        h3_gpu_tensor_free(test.owned[index]);
+    h3_gpu_free(test.gpu);
+    puts("ok: GPU layout round-trips and host transfers match references");
+    return 0;
+}

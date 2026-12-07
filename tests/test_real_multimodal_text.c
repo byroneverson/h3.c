@@ -2,6 +2,7 @@
 #include "h3_multimodal.h"
 #include "h3_text_encoder.h"
 #include "h3_tokenizer.h"
+#include "h3_config.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -132,12 +133,12 @@ int main(int argc, char **argv) {
         int ok = h3_multimodal_encode_fl2va_bf16(
             tokenizer, weights, "h3_shaders.metal",
             "A red fox walking through snow", &vision_output, 1,
-            progress, NULL, &got, error, sizeof(error));
+            progress, NULL, &got, H3_TEXT_ENC_32B, error, sizeof(error));
         h3_tokenizer_free(tokenizer);
         if (!ok) die(error);
     } else if (!h3_text_encode_multimodal_layers_bf16(
                    weights, "h3_shaders.metal", ids, tokens, &span, 1,
-                   positions, tags, layers, progress, NULL, &got,
+                   positions, tags, layers, progress, NULL, &got, H3_TEXT_ENC_32B,
                    error, sizeof(error))) {
         die(error);
     }

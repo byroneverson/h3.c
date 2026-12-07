@@ -35,7 +35,7 @@ static void gpu_ok(test_context *test, int ok, const char *operation) {
 static void compare(h3_gpu_tensor *tensor, const float *expected, size_t count,
                     float tolerance, const char *label) {
     float *got = malloc(count * sizeof(*got));
-    if (!got || !h3_gpu_tensor_read_f32(tensor, got, count))
+    if (!got || !h3_gpu_tensor_read(tensor, got, count))
         die("cannot read result");
     float maximum = 0.0f;
     for (size_t index = 0; index < count; index++) {
@@ -184,47 +184,53 @@ int main(void) {
         clip_expected[index] = fminf(0.4f, fmaxf(-0.4f, add_expected[index]));
     }
 
-    h3_gpu_tensor *input = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, input_values, 8));
-    h3_gpu_tensor *vector = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, vector_values, 12));
-    h3_gpu_tensor *magnitude = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, magnitudes, 2));
-    h3_gpu_tensor *weight = own(&test, h3_gpu_tensor_new_f32(test.gpu, 12));
-    h3_gpu_tensor *bias = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, bias_values, 2));
-    h3_gpu_tensor *conv = own(&test, h3_gpu_tensor_new_f32(test.gpu, 8));
-    h3_gpu_tensor *trans_weight = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, transpose_weight, 8));
-    h3_gpu_tensor *trans_bias = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, transpose_bias, 1));
-    h3_gpu_tensor *trans = own(&test, h3_gpu_tensor_new_f32(test.gpu, 6));
-    h3_gpu_tensor *alpha_gpu = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, alpha, 2));
-    h3_gpu_tensor *beta_gpu = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, beta, 2));
-    h3_gpu_tensor *filter_gpu = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, filter, 12));
-    h3_gpu_tensor *activated = own(&test, h3_gpu_tensor_new_f32(test.gpu, 8));
-    h3_gpu_tensor *right = own(&test, h3_gpu_tensor_from_f32(
-        test.gpu, right_values, 4));
-    h3_gpu_tensor *added = own(&test, h3_gpu_tensor_new_f32(test.gpu, 4));
-    h3_gpu_tensor *clipped = own(&test, h3_gpu_tensor_new_f32(test.gpu, 4));
+    h3_gpu_tensor *input = own(&test, h3_gpu_tensor_load(
+        test.gpu, input_values, 8, H3_GPU_F32));
+    h3_gpu_tensor *vector = own(&test, h3_gpu_tensor_load(
+        test.gpu, vector_values, 12, H3_GPU_F32));
+    h3_gpu_tensor *magnitude = own(&test, h3_gpu_tensor_load(
+        test.gpu, magnitudes, 2, H3_GPU_F32));
+    h3_gpu_tensor *weight = own(&test, h3_gpu_tensor_new(test.gpu, 12,
+                                                         H3_GPU_F32));
+    h3_gpu_tensor *bias = own(&test, h3_gpu_tensor_load(
+        test.gpu, bias_values, 2, H3_GPU_F32));
+    h3_gpu_tensor *conv = own(&test, h3_gpu_tensor_new(test.gpu, 8,
+                                                       H3_GPU_F32));
+    h3_gpu_tensor *trans_weight = own(&test, h3_gpu_tensor_load(
+        test.gpu, transpose_weight, 8, H3_GPU_F32));
+    h3_gpu_tensor *trans_bias = own(&test, h3_gpu_tensor_load(
+        test.gpu, transpose_bias, 1, H3_GPU_F32));
+    h3_gpu_tensor *trans = own(&test, h3_gpu_tensor_new(test.gpu, 6,
+                                                        H3_GPU_F32));
+    h3_gpu_tensor *alpha_gpu = own(&test, h3_gpu_tensor_load(
+        test.gpu, alpha, 2, H3_GPU_F32));
+    h3_gpu_tensor *beta_gpu = own(&test, h3_gpu_tensor_load(
+        test.gpu, beta, 2, H3_GPU_F32));
+    h3_gpu_tensor *filter_gpu = own(&test, h3_gpu_tensor_load(
+        test.gpu, filter, 12, H3_GPU_F32));
+    h3_gpu_tensor *activated = own(&test, h3_gpu_tensor_new(test.gpu, 8,
+                                                            H3_GPU_F32));
+    h3_gpu_tensor *right = own(&test, h3_gpu_tensor_load(
+        test.gpu, right_values, 4, H3_GPU_F32));
+    h3_gpu_tensor *added = own(&test, h3_gpu_tensor_new(test.gpu, 4,
+                                                        H3_GPU_F32));
+    h3_gpu_tensor *clipped = own(&test, h3_gpu_tensor_new(test.gpu, 4,
+                                                          H3_GPU_F32));
 
     gpu_ok(&test, h3_gpu_begin(test.gpu), "begin");
-    gpu_ok(&test, h3_gpu_weight_norm_f32(test.gpu, weight, vector, magnitude,
-                                         2, 6), "weight norm");
-    gpu_ok(&test, h3_gpu_conv1d_f32(test.gpu, conv, input, weight, bias,
-                                    1, 4, 2, 2, 3, 1, 1), "Conv1d");
-    gpu_ok(&test, h3_gpu_conv_transpose1d_f32(
+    gpu_ok(&test, h3_gpu_weight_norm(test.gpu, weight, vector, magnitude,
+                                     2, 6), "weight norm");
+    gpu_ok(&test, h3_gpu_conv1d(test.gpu, conv, input, weight, bias,
+                                1, 4, 2, 2, 3, 1, 1), "Conv1d");
+    gpu_ok(&test, h3_gpu_conv_transpose1d(
         test.gpu, trans, input, trans_weight, trans_bias,
         1, 3, 2, 1, 4, 2, 1), "ConvTranspose1d");
-    gpu_ok(&test, h3_gpu_alias_free_snake_f32(
+    gpu_ok(&test, h3_gpu_alias_free_snake(
         test.gpu, activated, input, alpha_gpu, beta_gpu, filter_gpu,
         filter_gpu, 1, 4, 2), "alias-free SnakeBeta");
-    gpu_ok(&test, h3_gpu_add_scaled_f32(test.gpu, added, input, right,
-                                        0.25f, 0.5f, 4), "scaled add");
-    gpu_ok(&test, h3_gpu_clip_f32(test.gpu, clipped, added, 4, -0.4f, 0.4f),
+    gpu_ok(&test, h3_gpu_add_scaled(test.gpu, added, input, right,
+                                    0.25f, 0.5f, 4), "scaled add");
+    gpu_ok(&test, h3_gpu_clip(test.gpu, clipped, added, 4, -0.4f, 0.4f),
            "clip");
     gpu_ok(&test, h3_gpu_submit(test.gpu), "submit");
 

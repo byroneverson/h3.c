@@ -69,14 +69,14 @@ static void *load(test_context *test, const char *name, h3_dtype dtype,
 static h3_gpu_tensor *upload(test_context *test, const char *name,
                              size_t elements) {
     uint16_t *values = load(test, name, H3_DTYPE_BF16, elements);
-    h3_gpu_tensor *tensor = own(test, h3_gpu_tensor_from_bf16(test->gpu,
-                                                              values, elements));
+    h3_gpu_tensor *tensor = own(test, h3_gpu_tensor_load(
+        test->gpu, values, elements, H3_GPU_BF16));
     free(values);
     return tensor;
 }
 
 static h3_gpu_tensor *fresh(test_context *test, size_t elements) {
-    return own(test, h3_gpu_tensor_new_bf16(test->gpu, elements));
+    return own(test, h3_gpu_tensor_new(test->gpu, elements, H3_GPU_BF16));
 }
 
 static float bf16_to_f32(uint16_t value) {
@@ -146,26 +146,26 @@ static void test_token_reduction_kernels(test_context *test) {
         processed_bf16[index] = f32_to_bf16(processed_values[index]);
         expected_pooled[index] = f32_to_bf16(pooled_values[index]);
     }
-    h3_gpu_tensor *input = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, input_bf16, PADDING + FULL_ROWS * WIDTH));
-    h3_gpu_tensor *gpu_pairs = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, pairs, REDUCED_ROWS * 2));
+    h3_gpu_tensor *input = own(test, h3_gpu_tensor_load(
+        test->gpu, input_bf16, PADDING + FULL_ROWS * WIDTH, H3_GPU_BF16));
+    h3_gpu_tensor *gpu_pairs = own(test, h3_gpu_tensor_load(
+        test->gpu, pairs, REDUCED_ROWS * 2, H3_GPU_U32));
     h3_gpu_tensor *gpu_baseline_indices = own(
-        test, h3_gpu_tensor_from_u32(test->gpu, baseline_indices,
-                                     REDUCED_ROWS));
+        test, h3_gpu_tensor_load(test->gpu, baseline_indices,
+                                 REDUCED_ROWS, H3_GPU_U32));
     h3_gpu_tensor *pooled = fresh(
         test, (REDUCED_ROWS + BASELINE_ROWS) * WIDTH);
     h3_gpu_tensor *original = fresh(
         test, PADDING + FULL_ROWS * WIDTH);
-    h3_gpu_tensor *processed = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, processed_bf16, REDUCED_ROWS * WIDTH));
-    h3_gpu_tensor *gpu_parents = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, parents, FULL_ROWS));
+    h3_gpu_tensor *processed = own(test, h3_gpu_tensor_load(
+        test->gpu, processed_bf16, REDUCED_ROWS * WIDTH, H3_GPU_BF16));
+    h3_gpu_tensor *gpu_parents = own(test, h3_gpu_tensor_load(
+        test->gpu, parents, FULL_ROWS, H3_GPU_U32));
     h3_gpu_tensor *expanded = fresh(test, FULL_ROWS * WIDTH);
 
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin token-pool command stream");
-    require_gpu(test, h3_gpu_token_pool_bf16(
+    require_gpu(test, h3_gpu_token_pool(
         test->gpu, pooled, input, PADDING, original, PADDING,
         pooled, REDUCED_ROWS * WIDTH,
         gpu_baseline_indices, gpu_pairs, FULL_ROWS, REDUCED_ROWS,
@@ -174,13 +174,13 @@ static void test_token_reduction_kernels(test_context *test) {
     require_gpu(test, h3_gpu_submit(test->gpu),
                 "submit token-pool command stream");
     uint16_t got_pooled[REDUCED_ROWS * WIDTH];
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 pooled, got_pooled, REDUCED_ROWS * WIDTH),
             "cannot read pooled tokens");
     require(memcmp(got_pooled, expected_pooled, sizeof(got_pooled)) == 0,
             "horizontal token pooling differs from exact BF16 reference");
     uint16_t got_baseline[(REDUCED_ROWS + BASELINE_ROWS) * WIDTH];
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 pooled, got_baseline,
                 (REDUCED_ROWS + BASELINE_ROWS) * WIDTH),
             "cannot read fused pair baselines");
@@ -189,7 +189,7 @@ static void test_token_reduction_kernels(test_context *test) {
                    BASELINE_ROWS * WIDTH * sizeof(*got_baseline)) == 0,
             "fused pooling wrote the wrong dense pair baselines");
     uint16_t got_original[PADDING + FULL_ROWS * WIDTH];
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 original, got_original, PADDING + FULL_ROWS * WIDTH),
             "cannot read fused full-token snapshot");
     require(memcmp(got_original + PADDING, input_bf16 + PADDING,
@@ -198,7 +198,7 @@ static void test_token_reduction_kernels(test_context *test) {
 
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin token-expand command stream");
-    require_gpu(test, h3_gpu_token_expand_delta_bf16(
+    require_gpu(test, h3_gpu_token_expand_delta(
         test->gpu, expanded, original, PADDING, processed, pooled,
         REDUCED_ROWS * WIDTH, gpu_baseline_indices, gpu_parents,
         FULL_ROWS, REDUCED_ROWS, BASELINE_ROWS, WIDTH, 1, 1.0f),
@@ -206,7 +206,7 @@ static void test_token_reduction_kernels(test_context *test) {
     require_gpu(test, h3_gpu_submit(test->gpu),
                 "submit token-expand command stream");
     uint16_t got_expanded[FULL_ROWS * WIDTH];
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 expanded, got_expanded, FULL_ROWS * WIDTH),
             "cannot read expanded tokens");
     require(memcmp(got_expanded, expected_expanded,
@@ -236,18 +236,18 @@ static void test_token_reduction_kernels(test_context *test) {
             (float)((int)(index % 7) - 3) * 0.125f);
     for (size_t index = 0; index < HEAD_OUTPUT; index++)
         head_bias_bf16[index] = f32_to_bf16((float)index * 0.0625f);
-    h3_gpu_tensor *norm = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, norm_bf16, WIDTH));
-    h3_gpu_tensor *modulation = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, modulation_bf16, 2 * 2 * WIDTH));
-    h3_gpu_tensor *head_weight = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, head_weight_bf16, HEAD_OUTPUT * WIDTH));
-    h3_gpu_tensor *head_bias = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, head_bias_bf16, HEAD_OUTPUT));
-    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, row_map, FULL_ROWS));
-    h3_gpu_tensor *gpu_reduced_row_map = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, reduced_row_map, REDUCED_ROWS));
+    h3_gpu_tensor *norm = own(test, h3_gpu_tensor_load(
+        test->gpu, norm_bf16, WIDTH, H3_GPU_BF16));
+    h3_gpu_tensor *modulation = own(test, h3_gpu_tensor_load(
+        test->gpu, modulation_bf16, 2 * 2 * WIDTH, H3_GPU_BF16));
+    h3_gpu_tensor *head_weight = own(test, h3_gpu_tensor_load(
+        test->gpu, head_weight_bf16, HEAD_OUTPUT * WIDTH, H3_GPU_BF16));
+    h3_gpu_tensor *head_bias = own(test, h3_gpu_tensor_load(
+        test->gpu, head_bias_bf16, HEAD_OUTPUT, H3_GPU_BF16));
+    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_load(
+        test->gpu, row_map, FULL_ROWS, H3_GPU_U32));
+    h3_gpu_tensor *gpu_reduced_row_map = own(test, h3_gpu_tensor_load(
+        test->gpu, reduced_row_map, REDUCED_ROWS, H3_GPU_U32));
     h3_gpu_tensor *pooled_adaln_reference = fresh(
         test, REDUCED_ROWS * WIDTH);
     h3_gpu_tensor *fused_pooled = fresh(
@@ -269,35 +269,35 @@ static void test_token_reduction_kernels(test_context *test) {
     h3_gpu_tensor *head_reference = fresh(test, FULL_ROWS * HEAD_OUTPUT);
     h3_gpu_tensor *head_fused = fresh(test, FULL_ROWS * HEAD_OUTPUT);
     h3_gpu_tensor *head_inverse = own(
-        test, h3_gpu_tensor_new_f32(test->gpu, FULL_ROWS));
+        test, h3_gpu_tensor_new(test->gpu, FULL_ROWS, H3_GPU_F32));
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin fused token AdaLN command stream");
-    require_gpu(test, h3_gpu_adaln_bf16(
+    require_gpu(test, h3_gpu_adaln(
         test->gpu, pooled_adaln_reference, pooled, norm, modulation,
         gpu_reduced_row_map, REDUCED_ROWS, WIDTH, 2, 0, 1, 1e-5f),
         "encode reference pooled AdaLN");
-    require_gpu(test, h3_gpu_token_pool_adaln_bf16(
+    require_gpu(test, h3_gpu_token_pool_adaln(
         test->gpu, fused_pooled, fused_pooled_adaln, input, PADDING,
         fused_pool_original, PADDING, fused_pooled, REDUCED_ROWS * WIDTH,
         gpu_baseline_indices, gpu_pairs, norm, modulation,
         gpu_reduced_row_map, FULL_ROWS, REDUCED_ROWS, BASELINE_ROWS, WIDTH,
         2, 0, 1, 1e-5f),
         "encode fused token pooling and AdaLN");
-    require_gpu(test, h3_gpu_adaln_bf16(
+    require_gpu(test, h3_gpu_adaln(
         test->gpu, adaln_reference, expanded, norm, modulation, gpu_row_map,
         FULL_ROWS, WIDTH, 2, 0, 1, 1e-5f),
         "encode reference token AdaLN");
-    require_gpu(test, h3_gpu_token_expand_adaln_bf16(
+    require_gpu(test, h3_gpu_token_expand_adaln(
         test->gpu, fused_expanded, fused_adaln, original, PADDING,
         processed, pooled, REDUCED_ROWS * WIDTH, gpu_baseline_indices,
         gpu_parents, norm, modulation, gpu_row_map, FULL_ROWS, REDUCED_ROWS,
         BASELINE_ROWS, WIDTH, 1, 1.0f, 2, 0, 1, 1e-5f),
         "encode fused token expansion and AdaLN");
-    require_gpu(test, h3_gpu_gate_bf16(
+    require_gpu(test, h3_gpu_gate(
         test->gpu, gate_reference, expanded, fused_expanded, modulation,
         gpu_row_map, FULL_ROWS, WIDTH, 2, 0),
         "encode gate reference for fused AdaLN");
-    require_gpu(test, h3_gpu_adaln_bf16(
+    require_gpu(test, h3_gpu_adaln(
         test->gpu, gate_adaln_reference, gate_reference, norm, modulation,
         gpu_row_map, FULL_ROWS, WIDTH, 2, 0, 1, 1e-5f),
         "encode gate AdaLN reference");
@@ -307,18 +307,18 @@ static void test_token_reduction_kernels(test_context *test) {
         FULL_ROWS, WIDTH,
         2, 0, 0, 1, 1e-5f),
         "encode fused gate AdaLN");
-    require_gpu(test, h3_gpu_copy_bf16(
+    require_gpu(test, h3_gpu_copy(
         test->gpu, offset_slice, 0, input, PADDING, FULL_ROWS * WIDTH),
         "encode reference final slice");
-    require_gpu(test, h3_gpu_adaln_bf16(
+    require_gpu(test, h3_gpu_adaln(
         test->gpu, offset_adaln_reference, offset_slice, norm, modulation,
         gpu_row_map, FULL_ROWS, WIDTH, 2, 0, 1, 1e-5f),
         "encode reference sliced AdaLN");
-    require_gpu(test, h3_gpu_adaln_bf16_offset(
+    require_gpu(test, h3_gpu_adaln_offset(
         test->gpu, offset_adaln, input, PADDING, norm, modulation,
         gpu_row_map, FULL_ROWS, WIDTH, 2, 0, 1, 1e-5f),
         "encode offset-bound AdaLN");
-    require_gpu(test, h3_gpu_linear_bf16(
+    require_gpu(test, h3_gpu_linear(
         test->gpu, head_reference, offset_adaln_reference, head_weight,
         head_bias, FULL_ROWS, WIDTH, HEAD_OUTPUT),
         "encode reference final head");
@@ -344,57 +344,57 @@ static void test_token_reduction_kernels(test_context *test) {
     uint16_t got_offset_adaln[FULL_ROWS * WIDTH];
     uint16_t got_head_reference[FULL_ROWS * HEAD_OUTPUT];
     uint16_t got_head_fused[FULL_ROWS * HEAD_OUTPUT];
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_pooled, got_fused_pooled,
                 (REDUCED_ROWS + BASELINE_ROWS) * WIDTH),
             "cannot read fused pooled residual and baselines");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_pool_original, got_fused_pool_original,
                 PADDING + FULL_ROWS * WIDTH),
             "cannot read fused pooled full-token snapshot");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 pooled_adaln_reference, got_pooled_adaln_reference,
                 REDUCED_ROWS * WIDTH),
             "cannot read reference pooled AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_pooled_adaln, got_fused_pooled_adaln,
                 REDUCED_ROWS * WIDTH),
             "cannot read fused pooled AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_expanded, got_fused_expanded, FULL_ROWS * WIDTH),
             "cannot read fused restored tokens");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 adaln_reference, got_adaln_reference, FULL_ROWS * WIDTH),
             "cannot read reference restored AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_adaln, got_fused_adaln, FULL_ROWS * WIDTH),
             "cannot read fused restored AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 gate_reference, got_gate_reference, FULL_ROWS * WIDTH),
             "cannot read gate reference");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 gate_adaln_reference, got_gate_adaln_reference,
                 FULL_ROWS * WIDTH),
             "cannot read gate AdaLN reference");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_gate_residual, got_fused_gate_residual,
                 FULL_ROWS * WIDTH),
             "cannot read fused gated residual");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 fused_gate_adaln, got_fused_gate_adaln, FULL_ROWS * WIDTH),
             "cannot read fused gate AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 offset_adaln_reference, got_offset_adaln_reference,
                 FULL_ROWS * WIDTH),
             "cannot read reference sliced AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 offset_adaln, got_offset_adaln, FULL_ROWS * WIDTH),
             "cannot read offset-bound AdaLN");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 head_reference, got_head_reference,
                 FULL_ROWS * HEAD_OUTPUT),
             "cannot read reference final head");
-    require(h3_gpu_tensor_read_bf16(
+    require(h3_gpu_tensor_read(
                 head_fused, got_head_fused, FULL_ROWS * HEAD_OUTPUT),
             "cannot read fused final head");
     require(memcmp(got_fused_pooled, got_baseline,
@@ -441,19 +441,19 @@ static void bench_patch_projection(test_context *test, uint32_t rows) {
     size_t output_count = (size_t)rows * OUTPUT_DIM;
     require(output_count <= UINT32_MAX, "patch benchmark shape is too large");
     h3_gpu_tensor *input = own(
-        test, h3_gpu_tensor_new_f32(test->gpu, input_count));
+        test, h3_gpu_tensor_new(test->gpu, input_count, H3_GPU_F32));
     h3_gpu_tensor *weight = own(
-        test, h3_gpu_tensor_new_f32(test->gpu, weight_count));
+        test, h3_gpu_tensor_new(test->gpu, weight_count, H3_GPU_F32));
     h3_gpu_tensor *bias = own(
-        test, h3_gpu_tensor_new_f32(test->gpu, OUTPUT_DIM));
+        test, h3_gpu_tensor_new(test->gpu, OUTPUT_DIM, H3_GPU_F32));
     h3_gpu_tensor *f32_output = own(
-        test, h3_gpu_tensor_new_f32(test->gpu, output_count));
+        test, h3_gpu_tensor_new(test->gpu, output_count, H3_GPU_F32));
     h3_gpu_tensor *bf16_output = own(
-        test, h3_gpu_tensor_new_bf16(test->gpu, output_count));
+        test, h3_gpu_tensor_new(test->gpu, output_count, H3_GPU_BF16));
     size_t destination_offset = (size_t)80 * OUTPUT_DIM;
     h3_gpu_tensor *packed_output = own(
-        test, h3_gpu_tensor_new_bf16(
-            test->gpu, destination_offset + output_count));
+        test, h3_gpu_tensor_new(
+            test->gpu, destination_offset + output_count, H3_GPU_BF16));
     static const int fused_pattern[] = {0, 1, 1, 0, 0, 1, 1, 0};
     double separate_seconds = 0.0, fused_seconds = 0.0;
     unsigned separate_count = 0, fused_count = 0;
@@ -468,10 +468,10 @@ static void bench_patch_projection(test_context *test, uint32_t rows) {
                     test->gpu, bf16_output, input, weight, bias, rows,
                     INPUT_DIM, OUTPUT_DIM), "benchmark fused patch projection");
             } else {
-                require_gpu(test, h3_gpu_linear_f32(
+                require_gpu(test, h3_gpu_linear(
                     test->gpu, f32_output, input, weight, bias, rows,
                     INPUT_DIM, OUTPUT_DIM), "benchmark patch projection");
-                require_gpu(test, h3_gpu_cast_f32_to_bf16(
+                require_gpu(test, h3_gpu_cast(
                     test->gpu, bf16_output, f32_output,
                     (uint32_t)output_count), "benchmark patch cast");
             }
@@ -506,7 +506,7 @@ static void bench_patch_projection(test_context *test, uint32_t rows) {
                     "begin patch packing benchmark");
         for (unsigned iteration = 0; iteration < ITERATIONS; iteration++) {
             if (fused_pattern[run]) {
-                require_gpu(test, h3_gpu_patch_linear_bf16_offset(
+                require_gpu(test, h3_gpu_patch_linear_offset_bf16(
                     test->gpu, packed_output, destination_offset, input, 0,
                     weight, bias, rows, INPUT_DIM, OUTPUT_DIM),
                             "benchmark directly packed projection");
@@ -515,7 +515,7 @@ static void bench_patch_projection(test_context *test, uint32_t rows) {
                     test->gpu, bf16_output, input, weight, bias, rows,
                     INPUT_DIM, OUTPUT_DIM),
                             "benchmark temporary patch projection");
-                require_gpu(test, h3_gpu_copy_bf16(
+                require_gpu(test, h3_gpu_copy(
                     test->gpu, packed_output, destination_offset, bf16_output,
                     0, output_count), "benchmark patch packing blit");
             }
@@ -549,8 +549,8 @@ static void bench_gate_adaln_shape(test_context *test, uint32_t rows,
     h3_gpu_tensor *branch = fresh(test, elements);
     h3_gpu_tensor *norm = fresh(test, WIDTH);
     h3_gpu_tensor *modulation = fresh(test, (size_t)SLOTS * WIDTH);
-    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, row_map, rows));
+    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_load(
+        test->gpu, row_map, rows, H3_GPU_U32));
     h3_gpu_tensor *separate_residual = fresh(test, elements);
     h3_gpu_tensor *separate_output = fresh(test, elements);
     h3_gpu_tensor *fused_residual = fresh(test, elements);
@@ -560,11 +560,11 @@ static void bench_gate_adaln_shape(test_context *test, uint32_t rows,
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin gate AdaLN microbenchmark warmup");
     for (int warm = 0; warm < 16; warm++) {
-        require_gpu(test, h3_gpu_gate_bf16(
+        require_gpu(test, h3_gpu_gate(
             test->gpu, separate_residual, residual, branch, modulation,
             gpu_row_map, rows, WIDTH, SLOTS, 2),
             "encode gate AdaLN gate warmup");
-        require_gpu(test, h3_gpu_adaln_bf16(
+        require_gpu(test, h3_gpu_adaln(
             test->gpu, separate_output, separate_residual, norm, modulation,
             gpu_row_map, rows, WIDTH, SLOTS, 3, 4, 1e-5f),
             "encode gate AdaLN norm warmup");
@@ -595,11 +595,11 @@ static void bench_gate_adaln_shape(test_context *test, uint32_t rows,
                     2, 3, 4, 1e-5f),
                     "encode fused gate AdaLN microbenchmark");
             } else {
-                require_gpu(test, h3_gpu_gate_bf16(
+                require_gpu(test, h3_gpu_gate(
                     test->gpu, separate_residual, residual, branch,
                     modulation, gpu_row_map, rows, WIDTH, SLOTS, 2),
                     "encode gate microbenchmark");
-                require_gpu(test, h3_gpu_adaln_bf16(
+                require_gpu(test, h3_gpu_adaln(
                     test->gpu, separate_output, separate_residual, norm,
                     modulation, gpu_row_map, rows, WIDTH, SLOTS, 3, 4,
                     1e-5f), "encode gate AdaLN microbenchmark");
@@ -637,8 +637,8 @@ static void bench_final_slice_adaln(test_context *test, uint32_t rows) {
     h3_gpu_tensor *slice = fresh(test, elements);
     h3_gpu_tensor *norm = fresh(test, WIDTH);
     h3_gpu_tensor *modulation = fresh(test, (size_t)SLOTS * WIDTH);
-    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, row_map, rows));
+    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_load(
+        test->gpu, row_map, rows, H3_GPU_U32));
     h3_gpu_tensor *separate_output = fresh(test, elements);
     h3_gpu_tensor *offset_output = fresh(test, elements);
     free(row_map);
@@ -646,14 +646,14 @@ static void bench_final_slice_adaln(test_context *test, uint32_t rows) {
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin final slice AdaLN warmup");
     for (int warm = 0; warm < 16; warm++) {
-        require_gpu(test, h3_gpu_copy_bf16(
+        require_gpu(test, h3_gpu_copy(
             test->gpu, slice, 0, source, prefix, elements),
             "encode final slice warmup");
-        require_gpu(test, h3_gpu_adaln_bf16(
+        require_gpu(test, h3_gpu_adaln(
             test->gpu, separate_output, slice, norm, modulation, gpu_row_map,
             rows, WIDTH, SLOTS, 0, 1, 1e-5f),
             "encode separate final AdaLN warmup");
-        require_gpu(test, h3_gpu_adaln_bf16_offset(
+        require_gpu(test, h3_gpu_adaln_offset(
             test->gpu, offset_output, source, prefix, norm, modulation,
             gpu_row_map, rows, WIDTH, SLOTS, 0, 1, 1e-5f),
             "encode offset-bound final AdaLN warmup");
@@ -673,16 +673,16 @@ static void bench_final_slice_adaln(test_context *test, uint32_t rows) {
                     "begin final slice AdaLN microbenchmark");
         for (int iteration = 0; iteration < ITERATIONS; iteration++) {
             if (offset_pattern[sample]) {
-                require_gpu(test, h3_gpu_adaln_bf16_offset(
+                require_gpu(test, h3_gpu_adaln_offset(
                     test->gpu, offset_output, source, prefix, norm,
                     modulation, gpu_row_map, rows, WIDTH, SLOTS,
                     0, 1, 1e-5f),
                     "encode offset-bound final AdaLN microbenchmark");
             } else {
-                require_gpu(test, h3_gpu_copy_bf16(
+                require_gpu(test, h3_gpu_copy(
                     test->gpu, slice, 0, source, prefix, elements),
                     "encode final slice microbenchmark");
-                require_gpu(test, h3_gpu_adaln_bf16(
+                require_gpu(test, h3_gpu_adaln(
                     test->gpu, separate_output, slice, norm, modulation,
                     gpu_row_map, rows, WIDTH, SLOTS, 0, 1, 1e-5f),
                     "encode separate final AdaLN microbenchmark");
@@ -717,25 +717,25 @@ static void bench_final_head(test_context *test, uint32_t rows) {
     h3_gpu_tensor *source = fresh(test, prefix + elements);
     h3_gpu_tensor *norm = fresh(test, WIDTH);
     h3_gpu_tensor *modulation = fresh(test, (size_t)SLOTS * WIDTH);
-    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, row_map, rows));
+    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_load(
+        test->gpu, row_map, rows, H3_GPU_U32));
     h3_gpu_tensor *weight = fresh(test, (size_t)OUTPUT_DIM * WIDTH);
     h3_gpu_tensor *bias = fresh(test, OUTPUT_DIM);
     h3_gpu_tensor *separate_norm = fresh(test, elements);
     h3_gpu_tensor *separate_output = fresh(test, (size_t)rows * OUTPUT_DIM);
     h3_gpu_tensor *fused_output = fresh(test, (size_t)rows * OUTPUT_DIM);
     h3_gpu_tensor *inverse = own(
-        test, h3_gpu_tensor_new_f32(test->gpu, rows));
+        test, h3_gpu_tensor_new(test->gpu, rows, H3_GPU_F32));
     free(row_map);
 
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin final head warmup");
     for (int warm = 0; warm < 16; warm++) {
-        require_gpu(test, h3_gpu_adaln_bf16_offset(
+        require_gpu(test, h3_gpu_adaln_offset(
             test->gpu, separate_norm, source, prefix, norm, modulation,
             gpu_row_map, rows, WIDTH, SLOTS, 0, 1, 1e-5f),
             "encode separate final head AdaLN warmup");
-        require_gpu(test, h3_gpu_linear_bf16(
+        require_gpu(test, h3_gpu_linear(
             test->gpu, separate_output, separate_norm, weight, bias,
             rows, WIDTH, OUTPUT_DIM),
             "encode separate final head linear warmup");
@@ -766,12 +766,12 @@ static void bench_final_head(test_context *test, uint32_t rows) {
                     OUTPUT_DIM, SLOTS, 0, 1, 1e-5f),
                     "encode fused final head microbenchmark");
             } else {
-                require_gpu(test, h3_gpu_adaln_bf16_offset(
+                require_gpu(test, h3_gpu_adaln_offset(
                     test->gpu, separate_norm, source, prefix, norm,
                     modulation, gpu_row_map, rows, WIDTH, SLOTS,
                     0, 1, 1e-5f),
                     "encode separate final head AdaLN microbenchmark");
-                require_gpu(test, h3_gpu_linear_bf16(
+                require_gpu(test, h3_gpu_linear(
                     test->gpu, separate_output, separate_norm, weight, bias,
                     rows, WIDTH, OUTPUT_DIM),
                     "encode separate final head linear microbenchmark");
@@ -835,12 +835,12 @@ static void bench_token_pool_adaln(test_context *test) {
         test, (size_t)INPUT_ROWS * WIDTH);
     h3_gpu_tensor *norm = fresh(test, WIDTH);
     h3_gpu_tensor *modulation = fresh(test, (size_t)SLOTS * WIDTH);
-    h3_gpu_tensor *gpu_pairs = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, pairs, (size_t)ROWS * 2));
+    h3_gpu_tensor *gpu_pairs = own(test, h3_gpu_tensor_load(
+        test->gpu, pairs, (size_t)ROWS * 2, H3_GPU_U32));
     h3_gpu_tensor *gpu_baseline_indices = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, baseline_indices, ROWS));
-    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_from_u32(
-        test->gpu, row_map, ROWS));
+        h3_gpu_tensor_load(test->gpu, baseline_indices, ROWS, H3_GPU_U32));
+    h3_gpu_tensor *gpu_row_map = own(test, h3_gpu_tensor_load(
+        test->gpu, row_map, ROWS, H3_GPU_U32));
     free(pairs);
     free(baseline_indices);
     free(row_map);
@@ -848,16 +848,16 @@ static void bench_token_pool_adaln(test_context *test) {
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin token pool AdaLN microbenchmark warmup");
     for (int warm = 0; warm < 16; warm++) {
-        require_gpu(test, h3_gpu_token_pool_bf16(
+        require_gpu(test, h3_gpu_token_pool(
             test->gpu, separate_residual, input, 0, separate_original, 0,
             separate_residual, (size_t)ROWS * WIDTH, gpu_baseline_indices,
             gpu_pairs, INPUT_ROWS, ROWS, BASELINE_ROWS, WIDTH),
             "encode token pool warmup");
-        require_gpu(test, h3_gpu_adaln_bf16(
+        require_gpu(test, h3_gpu_adaln(
             test->gpu, separate_output, separate_residual, norm, modulation,
             gpu_row_map, ROWS, WIDTH, SLOTS, 0, 1, 1e-5f),
             "encode pooled AdaLN warmup");
-        require_gpu(test, h3_gpu_token_pool_adaln_bf16(
+        require_gpu(test, h3_gpu_token_pool_adaln(
             test->gpu, fused_residual, fused_output, input, 0,
             fused_original, 0, fused_residual, (size_t)ROWS * WIDTH,
             gpu_baseline_indices, gpu_pairs, norm, modulation, gpu_row_map,
@@ -879,7 +879,7 @@ static void bench_token_pool_adaln(test_context *test) {
                     "begin token pool AdaLN microbenchmark");
         for (int iteration = 0; iteration < ITERATIONS; iteration++) {
             if (fused_pattern[sample]) {
-                require_gpu(test, h3_gpu_token_pool_adaln_bf16(
+                require_gpu(test, h3_gpu_token_pool_adaln(
                     test->gpu, fused_residual, fused_output, input, 0,
                     fused_original, 0, fused_residual, (size_t)ROWS * WIDTH,
                     gpu_baseline_indices, gpu_pairs, norm, modulation,
@@ -887,13 +887,13 @@ static void bench_token_pool_adaln(test_context *test) {
                     SLOTS, 0, 1, 1e-5f),
                     "encode fused token pool AdaLN microbenchmark");
             } else {
-                require_gpu(test, h3_gpu_token_pool_bf16(
+                require_gpu(test, h3_gpu_token_pool(
                     test->gpu, separate_residual, input, 0,
                     separate_original, 0, separate_residual,
                     (size_t)ROWS * WIDTH, gpu_baseline_indices, gpu_pairs,
                     INPUT_ROWS, ROWS, BASELINE_ROWS, WIDTH),
                     "encode token pool microbenchmark");
-                require_gpu(test, h3_gpu_adaln_bf16(
+                require_gpu(test, h3_gpu_adaln(
                     test->gpu, separate_output, separate_residual, norm,
                     modulation, gpu_row_map, ROWS, WIDTH, SLOTS, 0, 1,
                     1e-5f), "encode pooled AdaLN microbenchmark");
@@ -959,11 +959,11 @@ static void bench_token_expand_adaln(test_context *test) {
     h3_gpu_tensor *norm = fresh(test, WIDTH);
     h3_gpu_tensor *modulation = fresh(test, (size_t)SLOTS * WIDTH);
     h3_gpu_tensor *gpu_baseline_indices = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, baseline_indices, REDUCED_ROWS));
+        h3_gpu_tensor_load(test->gpu, baseline_indices, REDUCED_ROWS, H3_GPU_U32));
     h3_gpu_tensor *gpu_parents = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, parents, ROWS));
+        h3_gpu_tensor_load(test->gpu, parents, ROWS, H3_GPU_U32));
     h3_gpu_tensor *gpu_row_map = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, row_map, ROWS));
+        h3_gpu_tensor_load(test->gpu, row_map, ROWS, H3_GPU_U32));
     free(baseline_indices);
     free(parents);
     free(row_map);
@@ -971,16 +971,16 @@ static void bench_token_expand_adaln(test_context *test) {
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin token AdaLN microbenchmark warmup");
     for (int warm = 0; warm < 16; warm++) {
-        require_gpu(test, h3_gpu_token_expand_delta_bf16(
+        require_gpu(test, h3_gpu_token_expand_delta(
             test->gpu, residual, original, 0, reduced, reduced,
             (size_t)REDUCED_ROWS * WIDTH, gpu_baseline_indices, gpu_parents,
             ROWS, REDUCED_ROWS, BASELINE_ROWS, WIDTH, PREFIX_ROWS, 1.0f),
             "encode token expansion warmup");
-        require_gpu(test, h3_gpu_adaln_bf16(
+        require_gpu(test, h3_gpu_adaln(
             test->gpu, output, residual, norm, modulation, gpu_row_map,
             ROWS, WIDTH, SLOTS, 0, 1, 1e-5f),
             "encode token AdaLN warmup");
-        require_gpu(test, h3_gpu_token_expand_adaln_bf16(
+        require_gpu(test, h3_gpu_token_expand_adaln(
             test->gpu, residual, output, original, 0, reduced, reduced,
             (size_t)REDUCED_ROWS * WIDTH, gpu_baseline_indices, gpu_parents,
             norm, modulation, gpu_row_map, ROWS, REDUCED_ROWS, BASELINE_ROWS,
@@ -1002,7 +1002,7 @@ static void bench_token_expand_adaln(test_context *test) {
                     "begin token AdaLN microbenchmark");
         for (int iteration = 0; iteration < ITERATIONS; iteration++) {
             if (fused_pattern[sample]) {
-                require_gpu(test, h3_gpu_token_expand_adaln_bf16(
+                require_gpu(test, h3_gpu_token_expand_adaln(
                     test->gpu, residual, output, original, 0, reduced,
                     reduced, (size_t)REDUCED_ROWS * WIDTH,
                     gpu_baseline_indices, gpu_parents, norm, modulation,
@@ -1010,13 +1010,13 @@ static void bench_token_expand_adaln(test_context *test) {
                     PREFIX_ROWS, 1.0f, SLOTS, 0, 1, 1e-5f),
                     "encode fused token AdaLN microbenchmark");
             } else {
-                require_gpu(test, h3_gpu_token_expand_delta_bf16(
+                require_gpu(test, h3_gpu_token_expand_delta(
                     test->gpu, residual, original, 0, reduced, reduced,
                     (size_t)REDUCED_ROWS * WIDTH, gpu_baseline_indices,
                     gpu_parents, ROWS, REDUCED_ROWS, BASELINE_ROWS, WIDTH,
                     PREFIX_ROWS, 1.0f),
                     "encode token expansion microbenchmark");
-                require_gpu(test, h3_gpu_adaln_bf16(
+                require_gpu(test, h3_gpu_adaln(
                     test->gpu, output, residual, norm, modulation,
                     gpu_row_map, ROWS, WIDTH, SLOTS, 0, 1, 1e-5f),
                     "encode token AdaLN microbenchmark");
@@ -1057,7 +1057,7 @@ static void bench_h3_sdpa(test_context *test) {
     for (int warm = 0; warm < 8; warm++) {
         for (size_t index = 0; index < sizeof(shapes) / sizeof(*shapes);
              index++)
-            require_gpu(test, h3_gpu_sdpa_bf16(
+            require_gpu(test, h3_gpu_sdpa(
                 test->gpu, output, query, key, value, shapes[index], H3_HEADS,
                 DIMENSION, scale), "encode H3 SDPA warmup");
     }
@@ -1075,7 +1075,7 @@ static void bench_h3_sdpa(test_context *test) {
         double start = monotonic_seconds();
         require_gpu(test, h3_gpu_begin(test->gpu), "begin H3 SDPA benchmark");
         double encode_start = monotonic_seconds();
-        require_gpu(test, h3_gpu_sdpa_bf16(
+        require_gpu(test, h3_gpu_sdpa(
             test->gpu, output, query, key, value, pattern[sample], H3_HEADS,
             DIMENSION, scale), "encode H3 SDPA benchmark");
         double encode = monotonic_seconds() - encode_start;
@@ -1109,27 +1109,28 @@ static void test_euler_update(test_context *test) {
         last_bf16[index] = f32_to_bf16(last_values[index]);
         previous_bf16[index] = f32_to_bf16(previous_values[index]);
     }
-    h3_gpu_tensor *sample = own(test, h3_gpu_tensor_from_f32(
-        test->gpu, sample_values, sizeof(sample_values) / sizeof(*sample_values)));
-    h3_gpu_tensor *last = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, last_bf16, sizeof(last_bf16) / sizeof(*last_bf16)));
-    h3_gpu_tensor *previous = own(test, h3_gpu_tensor_from_bf16(
+    h3_gpu_tensor *sample = own(test, h3_gpu_tensor_load(
+        test->gpu, sample_values,
+        sizeof(sample_values) / sizeof(*sample_values), H3_GPU_F32));
+    h3_gpu_tensor *last = own(test, h3_gpu_tensor_load(
+        test->gpu, last_bf16, sizeof(last_bf16) / sizeof(*last_bf16), H3_GPU_BF16));
+    h3_gpu_tensor *previous = own(test, h3_gpu_tensor_load(
         test->gpu, previous_bf16,
-        sizeof(previous_bf16) / sizeof(*previous_bf16)));
+        sizeof(previous_bf16) / sizeof(*previous_bf16), H3_GPU_BF16));
     require_gpu(test, h3_gpu_begin(test->gpu), "begin Euler update");
-    require_gpu(test, h3_gpu_euler_bf16(test->gpu, sample, 2, last, previous,
-                                        4, 0.25f, 0.5f),
+    require_gpu(test, h3_gpu_euler(test->gpu, sample, 2, last, previous,
+                                   4, 0.25f, 0.5f),
                 "encode Euler update");
     require_gpu(test, h3_gpu_submit(test->gpu), "submit Euler update");
     float got[7];
-    require(h3_gpu_tensor_read_f32(sample, got, 7),
+    require(h3_gpu_tensor_read(sample, got, 7),
             "cannot read Euler-updated sample");
     const float expected[] = {-7.0f, -8.0f, 10.3125f, 19.375f,
                               30.15625f, 40.875f, -9.0f};
     require(memcmp(got, expected, sizeof(expected)) == 0,
             "fused Euler update differs from exact reference");
     float range[4];
-    require(h3_gpu_tensor_read_f32_range(sample, 2, range, 4),
+    require(h3_gpu_tensor_read_range(sample, 2, range, 4),
             "cannot read Euler sample range");
     require(memcmp(range, expected + 2, sizeof(range)) == 0,
             "F32 range read returned the wrong offset");
@@ -1141,7 +1142,7 @@ static double compare(test_context *test, const char *name,
     uint16_t *got = malloc(elements * sizeof(*got));
     uint16_t *want = load(test, name, H3_DTYPE_BF16, elements);
     require(got != NULL, "comparison allocation failed");
-    require(h3_gpu_tensor_read_bf16(got_tensor, got, elements),
+    require(h3_gpu_tensor_read(got_tensor, got, elements),
             "cannot read completed BF16 tensor");
     double error = 0.0;
     double scale = 0.0;
@@ -1164,9 +1165,9 @@ static void require_same_bf16(h3_gpu_tensor *left, h3_gpu_tensor *right,
     uint16_t *a = malloc(elements * sizeof(*a));
     uint16_t *b = malloc(elements * sizeof(*b));
     require(a != NULL && b != NULL, "comparison allocation failed");
-    require(h3_gpu_tensor_read_bf16(left, a, elements),
+    require(h3_gpu_tensor_read(left, a, elements),
             "cannot read first BF16 tensor");
-    require(h3_gpu_tensor_read_bf16(right, b, elements),
+    require(h3_gpu_tensor_read(right, b, elements),
             "cannot read second BF16 tensor");
     require(memcmp(a, b, elements * sizeof(*a)) == 0, message);
     free(a);
@@ -1205,20 +1206,20 @@ static void test_wide_token_adaln(test_context *test) {
     const uint32_t baseline_indices[REDUCED_ROWS] = {UINT32_MAX, 0};
     const uint32_t parents[ROWS] = {0, 1, 1};
     const uint32_t row_map[ROWS] = {0, 0, 0};
-    h3_gpu_tensor *original = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, original_values, full_elements));
-    h3_gpu_tensor *reduced = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, reduced_values, reduced_elements));
-    h3_gpu_tensor *norm = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, norm_values, WIDTH));
-    h3_gpu_tensor *modulation = own(test, h3_gpu_tensor_from_bf16(
-        test->gpu, modulation_values, (size_t)SLOTS * WIDTH));
+    h3_gpu_tensor *original = own(test, h3_gpu_tensor_load(
+        test->gpu, original_values, full_elements, H3_GPU_BF16));
+    h3_gpu_tensor *reduced = own(test, h3_gpu_tensor_load(
+        test->gpu, reduced_values, reduced_elements, H3_GPU_BF16));
+    h3_gpu_tensor *norm = own(test, h3_gpu_tensor_load(
+        test->gpu, norm_values, WIDTH, H3_GPU_BF16));
+    h3_gpu_tensor *modulation = own(test, h3_gpu_tensor_load(
+        test->gpu, modulation_values, (size_t)SLOTS * WIDTH, H3_GPU_BF16));
     h3_gpu_tensor *gpu_baseline_indices = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, baseline_indices, REDUCED_ROWS));
+        h3_gpu_tensor_load(test->gpu, baseline_indices, REDUCED_ROWS, H3_GPU_U32));
     h3_gpu_tensor *gpu_parents = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, parents, ROWS));
+        h3_gpu_tensor_load(test->gpu, parents, ROWS, H3_GPU_U32));
     h3_gpu_tensor *gpu_row_map = own(test,
-        h3_gpu_tensor_from_u32(test->gpu, row_map, ROWS));
+        h3_gpu_tensor_load(test->gpu, row_map, ROWS, H3_GPU_U32));
     h3_gpu_tensor *reference_residual = fresh(test, full_elements);
     h3_gpu_tensor *reference_output = fresh(test, full_elements);
     h3_gpu_tensor *fused_residual = fresh(test, full_elements);
@@ -1230,16 +1231,16 @@ static void test_wide_token_adaln(test_context *test) {
 
     require_gpu(test, h3_gpu_begin(test->gpu),
                 "begin wide token AdaLN parity");
-    require_gpu(test, h3_gpu_token_expand_delta_bf16(
+    require_gpu(test, h3_gpu_token_expand_delta(
         test->gpu, reference_residual, original, 0, reduced, reduced,
         (size_t)REDUCED_ROWS * WIDTH, gpu_baseline_indices, gpu_parents,
         ROWS, REDUCED_ROWS, BASELINE_ROWS, WIDTH, 1, 1.0f),
         "encode wide token expansion reference");
-    require_gpu(test, h3_gpu_adaln_bf16(
+    require_gpu(test, h3_gpu_adaln(
         test->gpu, reference_output, reference_residual, norm, modulation,
         gpu_row_map, ROWS, WIDTH, SLOTS, 0, 1, 1e-5f),
         "encode wide token AdaLN reference");
-    require_gpu(test, h3_gpu_token_expand_adaln_bf16(
+    require_gpu(test, h3_gpu_token_expand_adaln(
         test->gpu, fused_residual, fused_output, original, 0, reduced,
         reduced, (size_t)REDUCED_ROWS * WIDTH, gpu_baseline_indices,
         gpu_parents, norm, modulation, gpu_row_map, ROWS, REDUCED_ROWS,
@@ -1267,14 +1268,9 @@ int main(int argc, char **argv) {
     test_context test;
     memset(&test, 0, sizeof(test));
     char error[512];
-    if (!h3_st_read_header(path, &test.fixture, error, sizeof(error))) {
-        fprintf(stderr, "FAIL tests/test_bf16.c: %s\n", error);
-        return 1;
-    }
     test.gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
     if (!test.gpu) {
         fprintf(stderr, "FAIL tests/test_bf16.c: %s\n", error);
-        h3_st_free_header(&test.fixture);
         return 1;
     }
     if (getenv("H3_BENCH_TOKEN_ADALN")) {
@@ -1354,35 +1350,36 @@ int main(int argc, char **argv) {
         for (size_t index = 0; index < PATCH_OUT; index++)
             bias[index] = (float)((int)(index % 7) - 3) * 0.015625f;
         h3_gpu_tensor *gpu_input = own(
-            &test, h3_gpu_tensor_from_f32(test.gpu, input, input_count));
+            &test, h3_gpu_tensor_load(test.gpu, input, input_count, H3_GPU_F32));
         h3_gpu_tensor *gpu_weight = own(
-            &test, h3_gpu_tensor_from_f32(test.gpu, weight, weight_count));
+            &test, h3_gpu_tensor_load(test.gpu, weight, weight_count, H3_GPU_F32));
         h3_gpu_tensor *gpu_bias = own(
-            &test, h3_gpu_tensor_from_f32(test.gpu, bias, PATCH_OUT));
+            &test, h3_gpu_tensor_load(test.gpu, bias, PATCH_OUT, H3_GPU_F32));
         h3_gpu_tensor *scalar_output = own(
-            &test, h3_gpu_tensor_new_f32(test.gpu, output_count));
+            &test, h3_gpu_tensor_new(test.gpu, output_count, H3_GPU_F32));
         h3_gpu_tensor *tiled_output = own(
-            &test, h3_gpu_tensor_new_f32(test.gpu, output_count));
+            &test, h3_gpu_tensor_new(test.gpu, output_count, H3_GPU_F32));
         h3_gpu_tensor *legacy_bf16_output = own(
-            &test, h3_gpu_tensor_new_bf16(test.gpu, output_count));
+            &test, h3_gpu_tensor_new(test.gpu, output_count, H3_GPU_BF16));
         h3_gpu_tensor *fused_bf16_output = own(
-            &test, h3_gpu_tensor_new_bf16(test.gpu, output_count));
+            &test, h3_gpu_tensor_new(test.gpu, output_count, H3_GPU_BF16));
         h3_gpu_tensor *packed_bf16_output = own(
-            &test, h3_gpu_tensor_new_bf16(
-                test.gpu, (size_t)PACKED_ROWS * PATCH_OUT));
+            &test, h3_gpu_tensor_new(
+                test.gpu, (size_t)PACKED_ROWS * PATCH_OUT, H3_GPU_BF16));
         h3_gpu_tensor *mapped_bf16_output = own(
-            &test, h3_gpu_tensor_new_bf16(
-                test.gpu, (size_t)PACKED_ROWS * PATCH_OUT));
+            &test, h3_gpu_tensor_new(
+                test.gpu, (size_t)PACKED_ROWS * PATCH_OUT, H3_GPU_BF16));
         uint32_t packed_rows[PATCH_ROWS];
         for (uint32_t row = 0; row < PATCH_ROWS; row++)
             packed_rows[row] = row < FIRST_ROWS ? 3 + row :
                 SECOND_DESTINATION + row - FIRST_ROWS;
         h3_gpu_tensor *gpu_packed_rows = own(
-            &test, h3_gpu_tensor_from_u32(test.gpu, packed_rows, PATCH_ROWS));
+            &test, h3_gpu_tensor_load(test.gpu, packed_rows,
+                                      PATCH_ROWS, H3_GPU_U32));
         setenv("H3_SCALAR_PATCH", "1", 1);
         require_gpu(&test, h3_gpu_begin(test.gpu),
                     "begin scalar patch stream");
-        require_gpu(&test, h3_gpu_linear_f32(
+        require_gpu(&test, h3_gpu_linear(
             test.gpu, scalar_output, gpu_input, gpu_weight, gpu_bias,
             PATCH_ROWS, PATCH_IN, PATCH_OUT), "scalar patch linear");
         require_gpu(&test, h3_gpu_submit(test.gpu),
@@ -1390,53 +1387,53 @@ int main(int argc, char **argv) {
         unsetenv("H3_SCALAR_PATCH");
         require_gpu(&test, h3_gpu_begin(test.gpu),
                     "begin tiled patch stream");
-        require_gpu(&test, h3_gpu_linear_f32(
+        require_gpu(&test, h3_gpu_linear(
             test.gpu, tiled_output, gpu_input, gpu_weight, gpu_bias,
             PATCH_ROWS, PATCH_IN, PATCH_OUT), "tiled patch linear");
         require_gpu(&test, h3_gpu_submit(test.gpu),
                     "submit tiled patch stream");
-        require(h3_gpu_tensor_read_f32(scalar_output, scalar, output_count),
+        require(h3_gpu_tensor_read(scalar_output, scalar, output_count),
                 "cannot read scalar patch output");
-        require(h3_gpu_tensor_read_f32(tiled_output, tiled, output_count),
+        require(h3_gpu_tensor_read(tiled_output, tiled, output_count),
                 "cannot read tiled patch output");
         require(memcmp(scalar, tiled, output_count * sizeof(*scalar)) == 0,
                 "tiled patch output differs from scalar F32");
         require_gpu(&test, h3_gpu_begin(test.gpu),
                     "begin fused patch/cast stream");
-        require_gpu(&test, h3_gpu_cast_f32_to_bf16(
+        require_gpu(&test, h3_gpu_cast(
             test.gpu, legacy_bf16_output, tiled_output,
             (uint32_t)output_count),
                     "standalone patch BF16 cast");
         require_gpu(&test, h3_gpu_patch_linear_bf16(
             test.gpu, fused_bf16_output, gpu_input, gpu_weight, gpu_bias,
             PATCH_ROWS, PATCH_IN, PATCH_OUT), "fused patch BF16 linear");
-        require_gpu(&test, h3_gpu_patch_linear_bf16_offset(
+        require_gpu(&test, h3_gpu_patch_linear_offset_bf16(
             test.gpu, packed_bf16_output, (size_t)3 * PATCH_OUT,
             gpu_input, 0, gpu_weight, gpu_bias, FIRST_ROWS, PATCH_IN,
             PATCH_OUT), "first packed patch segment");
-        require_gpu(&test, h3_gpu_patch_linear_bf16_offset(
+        require_gpu(&test, h3_gpu_patch_linear_offset_bf16(
             test.gpu, packed_bf16_output,
             (size_t)SECOND_DESTINATION * PATCH_OUT, gpu_input,
             (size_t)FIRST_ROWS * PATCH_IN, gpu_weight, gpu_bias,
             PATCH_ROWS - FIRST_ROWS, PATCH_IN, PATCH_OUT),
                     "second packed patch segment");
-        require_gpu(&test, h3_gpu_patch_linear_bf16_map(
+        require_gpu(&test, h3_gpu_patch_linear_map_bf16(
             test.gpu, mapped_bf16_output, gpu_input, gpu_weight, gpu_bias,
             gpu_packed_rows, PACKED_ROWS, PATCH_ROWS, PATCH_IN, PATCH_OUT),
                     "mapped patch segments");
         require_gpu(&test, h3_gpu_submit(test.gpu),
                     "submit fused patch/cast stream");
-        require(h3_gpu_tensor_read_bf16(
+        require(h3_gpu_tensor_read(
                     legacy_bf16_output, legacy_bf16, output_count),
                 "cannot read standalone patch BF16 output");
-        require(h3_gpu_tensor_read_bf16(
+        require(h3_gpu_tensor_read(
                     fused_bf16_output, fused_bf16, output_count),
                 "cannot read fused patch BF16 output");
-        require(h3_gpu_tensor_read_bf16(
+        require(h3_gpu_tensor_read(
                     packed_bf16_output, packed_bf16,
                     (size_t)PACKED_ROWS * PATCH_OUT),
                 "cannot read packed patch BF16 output");
-        require(h3_gpu_tensor_read_bf16(
+        require(h3_gpu_tensor_read(
                     mapped_bf16_output, mapped_bf16,
                     (size_t)PACKED_ROWS * PATCH_OUT),
                 "cannot read mapped patch BF16 output");
@@ -1470,6 +1467,11 @@ int main(int argc, char **argv) {
     h3_gpu_stats setup_stats;
     require(h3_gpu_get_stats(test.gpu, &setup_stats),
             "cannot read patch-tile counters");
+    if (!h3_st_read_header(path, &test.fixture, error, sizeof(error))) {
+        printf("skip: BF16 parity fixture is not installed\n");
+        cleanup(&test);
+        return 0;
+    }
 
     h3_gpu_tensor *h_in = upload(&test, "x.h_in", SEQUENCE * HIDDEN);
     h3_gpu_tensor *attn_in = upload(&test, "x.attn_in", SEQUENCE * HIDDEN);
@@ -1510,9 +1512,9 @@ int main(int argc, char **argv) {
     for (size_t index = 0; index < SEQUENCE; index++) {
         require(row_map[index] != UINT32_MAX, "runs do not cover sequence");
     }
-    h3_gpu_tensor *gpu_rows = own(&test, h3_gpu_tensor_from_u32(test.gpu,
-                                                                row_map,
-                                                                SEQUENCE));
+    h3_gpu_tensor *gpu_rows = own(&test, h3_gpu_tensor_load(test.gpu,
+                                                            row_map,
+                                                            SEQUENCE, H3_GPU_U32));
 
     h3_gpu_tensor *plain_qkv = fresh(&test, SEQUENCE * INNER * 3);
     h3_gpu_tensor *plain_q = fresh(&test, SEQUENCE * INNER);
@@ -1545,76 +1547,76 @@ int main(int argc, char **argv) {
     h3_gpu_tensor *h_out = fresh(&test, SEQUENCE * HIDDEN);
 
     require_gpu(&test, h3_gpu_begin(test.gpu), "begin command stream");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, plain_qkv, attn_in, qkv_w,
-                                           NULL, SEQUENCE, HIDDEN, INNER * 3),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_qkv, attn_in, qkv_w,
+                                     NULL, SEQUENCE, HIDDEN, INNER * 3),
                 "plain QKV");
-    require_gpu(&test, h3_gpu_qkv_rope_bf16(test.gpu, plain_q, plain_k, plain_v,
-                                             plain_qkv, q_norm, k_norm, rope_cos,
-                                             rope_sin, SEQUENCE, HEADS, HEAD_DIM,
-                                             ROPE_HALF, 1e-5f), "plain RoPE");
-    require_gpu(&test, h3_gpu_sdpa_bf16(test.gpu, plain_sdpa, plain_q, plain_k,
-                                        plain_v, SEQUENCE, HEADS, HEAD_DIM,
-                                        1.0f / sqrtf((float)HEAD_DIM)),
+    require_gpu(&test, h3_gpu_qkv_rope(test.gpu, plain_q, plain_k, plain_v,
+                                       plain_qkv, q_norm, k_norm, rope_cos,
+                                       rope_sin, SEQUENCE, HEADS, HEAD_DIM,
+                                       ROPE_HALF, 1e-5f), "plain RoPE");
+    require_gpu(&test, h3_gpu_sdpa(test.gpu, plain_sdpa, plain_q, plain_k,
+                                   plain_v, SEQUENCE, HEADS, HEAD_DIM,
+                                   1.0f / sqrtf((float)HEAD_DIM)),
                 "plain attention");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, plain_attn, plain_sdpa,
-                                           out_w, NULL, SEQUENCE, INNER, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_attn, plain_sdpa,
+                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
                 "plain attention output");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, plain_fc1, attn_in, fc1_w,
-                                           NULL, SEQUENCE, HIDDEN, FFN * 2),
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_fc1, attn_in, fc1_w,
+                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
                 "plain MLP input");
-    require_gpu(&test, h3_gpu_swiglu_bf16(test.gpu, plain_swiglu, plain_fc1,
-                                           SEQUENCE, FFN), "plain SwiGLU");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, plain_mlp, plain_swiglu,
-                                           fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
+    require_gpu(&test, h3_gpu_swiglu(test.gpu, plain_swiglu, plain_fc1,
+                                     SEQUENCE, FFN), "plain SwiGLU");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_mlp, plain_swiglu,
+                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
                 "plain MLP output");
-    require_gpu(&test, h3_gpu_mlp_bf16(test.gpu, fused_mlp, attn_in, fc1_w,
-                                        fc2_w, SEQUENCE, HIDDEN, FFN, HIDDEN),
+    require_gpu(&test, h3_gpu_mlp(test.gpu, fused_mlp, attn_in, fc1_w,
+                                  fc2_w, SEQUENCE, HIDDEN, FFN, HIDDEN),
                 "fused MLP");
 
-    require_gpu(&test, h3_gpu_silu_bf16(test.gpu, t_silu, t_emb, T_ROWS * T_DIM),
+    require_gpu(&test, h3_gpu_silu(test.gpu, t_silu, t_emb, T_ROWS * T_DIM),
                 "AdaLN SiLU");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, modulation, t_silu, adaln_w,
-                                           adaln_b, T_ROWS, T_DIM,
-                                           MODALITIES * MODULATION_SLOTS * HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, modulation, t_silu, adaln_w,
+                                     adaln_b, T_ROWS, T_DIM,
+                                     MODALITIES * MODULATION_SLOTS * HIDDEN),
                 "AdaLN projection");
-    require_gpu(&test, h3_gpu_adaln_bf16(test.gpu, mod_attn, h_in, norm1,
-                                          modulation, gpu_rows, SEQUENCE, HIDDEN,
-                                          MODULATION_SLOTS, 0, 1, 1e-5f),
+    require_gpu(&test, h3_gpu_adaln(test.gpu, mod_attn, h_in, norm1,
+                                    modulation, gpu_rows, SEQUENCE, HIDDEN,
+                                    MODULATION_SLOTS, 0, 1, 1e-5f),
                 "attention AdaLN");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, full_qkv, mod_attn, qkv_w,
-                                           NULL, SEQUENCE, HIDDEN, INNER * 3),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_qkv, mod_attn, qkv_w,
+                                     NULL, SEQUENCE, HIDDEN, INNER * 3),
                 "full QKV");
-    require_gpu(&test, h3_gpu_qkv_rope_bf16(test.gpu, full_q, full_k, full_v,
-                                             full_qkv, q_norm, k_norm, rope_cos,
-                                             rope_sin, SEQUENCE, HEADS, HEAD_DIM,
-                                             ROPE_HALF, 1e-5f), "full RoPE");
-    require_gpu(&test, h3_gpu_sdpa_bf16(test.gpu, full_sdpa, full_q, full_k,
-                                        full_v, SEQUENCE, HEADS, HEAD_DIM,
-                                        1.0f / sqrtf((float)HEAD_DIM)),
+    require_gpu(&test, h3_gpu_qkv_rope(test.gpu, full_q, full_k, full_v,
+                                       full_qkv, q_norm, k_norm, rope_cos,
+                                       rope_sin, SEQUENCE, HEADS, HEAD_DIM,
+                                       ROPE_HALF, 1e-5f), "full RoPE");
+    require_gpu(&test, h3_gpu_sdpa(test.gpu, full_sdpa, full_q, full_k,
+                                   full_v, SEQUENCE, HEADS, HEAD_DIM,
+                                   1.0f / sqrtf((float)HEAD_DIM)),
                 "full attention");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, full_attn, full_sdpa,
-                                           out_w, NULL, SEQUENCE, INNER, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_attn, full_sdpa,
+                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
                 "full attention output");
     require_gpu(&test, h3_gpu_continue(test.gpu),
                 "continue split command stream");
-    require_gpu(&test, h3_gpu_gate_bf16(test.gpu, after_attn, h_in, full_attn,
-                                         modulation, gpu_rows, SEQUENCE, HIDDEN,
-                                         MODULATION_SLOTS, 2), "attention gate");
-    require_gpu(&test, h3_gpu_adaln_bf16(test.gpu, mod_mlp, after_attn, norm2,
-                                          modulation, gpu_rows, SEQUENCE, HIDDEN,
-                                          MODULATION_SLOTS, 3, 4, 1e-5f),
+    require_gpu(&test, h3_gpu_gate(test.gpu, after_attn, h_in, full_attn,
+                                   modulation, gpu_rows, SEQUENCE, HIDDEN,
+                                   MODULATION_SLOTS, 2), "attention gate");
+    require_gpu(&test, h3_gpu_adaln(test.gpu, mod_mlp, after_attn, norm2,
+                                    modulation, gpu_rows, SEQUENCE, HIDDEN,
+                                    MODULATION_SLOTS, 3, 4, 1e-5f),
                 "MLP AdaLN");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, full_fc1, mod_mlp, fc1_w,
-                                           NULL, SEQUENCE, HIDDEN, FFN * 2),
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_fc1, mod_mlp, fc1_w,
+                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
                 "full MLP input");
-    require_gpu(&test, h3_gpu_swiglu_bf16(test.gpu, full_swiglu, full_fc1,
-                                           SEQUENCE, FFN), "full SwiGLU");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, full_mlp, full_swiglu,
-                                           fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
+    require_gpu(&test, h3_gpu_swiglu(test.gpu, full_swiglu, full_fc1,
+                                     SEQUENCE, FFN), "full SwiGLU");
+    require_gpu(&test, h3_gpu_linear(test.gpu, full_mlp, full_swiglu,
+                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
                 "full MLP output");
-    require_gpu(&test, h3_gpu_gate_bf16(test.gpu, h_out, after_attn, full_mlp,
-                                         modulation, gpu_rows, SEQUENCE, HIDDEN,
-                                         MODULATION_SLOTS, 5), "MLP gate");
+    require_gpu(&test, h3_gpu_gate(test.gpu, h_out, after_attn, full_mlp,
+                                   modulation, gpu_rows, SEQUENCE, HIDDEN,
+                                   MODULATION_SLOTS, 5), "MLP gate");
     require_gpu(&test, h3_gpu_submit(test.gpu), "submit command stream");
 
     h3_gpu_stats stats;
@@ -1624,7 +1626,7 @@ int main(int argc, char **argv) {
      * BF16 boundary exactly, not merely stay within the MLX error tolerance. */
     setenv("H3_DISABLE_COOP_QKV", "1", 1);
     require_gpu(&test, h3_gpu_begin(test.gpu), "begin scalar QKV oracle");
-    require_gpu(&test, h3_gpu_qkv_rope_bf16(
+    require_gpu(&test, h3_gpu_qkv_rope(
         test.gpu, oracle_q, oracle_k, oracle_v, plain_qkv, q_norm, k_norm,
         rope_cos, rope_sin, SEQUENCE, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
         "scalar QKV oracle");
@@ -1644,7 +1646,7 @@ int main(int argc, char **argv) {
     uint16_t *grouped_qkv_host = malloc(qkv_elements * sizeof(*grouped_qkv_host));
     require(plain_qkv_host != NULL && grouped_qkv_host != NULL,
             "grouped QKV allocation failed");
-    require(h3_gpu_tensor_read_bf16(plain_qkv, plain_qkv_host, qkv_elements),
+    require(h3_gpu_tensor_read(plain_qkv, plain_qkv_host, qkv_elements),
             "cannot read conventional QKV");
     for (size_t row = 0; row < SEQUENCE; row++) {
         size_t row_base = row * INNER * 3;
@@ -1659,14 +1661,15 @@ int main(int argc, char **argv) {
         }
     }
     h3_gpu_tensor *grouped_qkv = own(
-        &test, h3_gpu_tensor_from_bf16(test.gpu, grouped_qkv_host, qkv_elements));
+        &test, h3_gpu_tensor_load(test.gpu, grouped_qkv_host,
+                                  qkv_elements, H3_GPU_BF16));
     h3_gpu_tensor *grouped_q = fresh(&test, SEQUENCE * INNER);
     h3_gpu_tensor *grouped_k = fresh(&test, SEQUENCE * INNER);
     h3_gpu_tensor *grouped_v = fresh(&test, SEQUENCE * INNER);
     free(plain_qkv_host);
     free(grouped_qkv_host);
     require_gpu(&test, h3_gpu_begin(test.gpu), "begin grouped QKV stream");
-    require_gpu(&test, h3_gpu_grouped_qkv_rope_bf16(
+    require_gpu(&test, h3_gpu_grouped_qkv_rope(
         test.gpu, grouped_q, grouped_k, grouped_v, grouped_qkv, q_norm, k_norm,
         rope_cos, rope_sin, SEQUENCE, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
         "grouped QKV RoPE");

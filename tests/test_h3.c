@@ -3,6 +3,7 @@
 #include "h3_metal.h"
 #include "h3_safetensors.h"
 #include "h3_terminal.h"
+#include "h3_config.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -69,7 +70,7 @@ static void test_temporal_and_canvas(void) {
 }
 
 static void test_schedule(void) {
-    h3_params defaults = H3_PARAMS_DEFAULT;
+    h3_config defaults = (h3_config)H3_CONFIG_DEFAULT;
     CHECK(defaults.steps == 20);
     CHECK(defaults.use_reference_rope == 0);
 
@@ -298,16 +299,15 @@ static void test_rng_and_solver(void) {
     h3_rng a, b;
     h3_rng_seed(&a, 42);
     h3_rng_seed(&b, 42);
-    for (int index = 0; index < 64; index++) CHECK(h3_rng_u32(&a) == h3_rng_u32(&b));
+    /* The RNG is a seed + counter stream allocator; noise itself is
+     * generated on the GPU (h3_gpu_randn). Same seed -> same offsets. */
+    CHECK(h3_rng_next(&a, 16) == 0);
+    CHECK(h3_rng_next(&b, 16) == 0);
+    CHECK(h3_rng_next(&a, 32) == 16);
+    CHECK(h3_rng_next(&b, 32) == 16);
+    CHECK(h3_rng_next(&a, 8) == 48);
     h3_rng_seed(&a, 7);
-    float values[1024];
-    h3_rng_fill_normal(&a, values, 1024);
-    double sum = 0.0;
-    for (size_t index = 0; index < 1024; index++) {
-        CHECK(isfinite(values[index]));
-        sum += values[index];
-    }
-    CHECK(fabs(sum / 1024.0) < 0.15);
+    CHECK(h3_rng_next(&a, 1024) == 0);   /* reseed resets the counter */
 
     const float sigmas[] = {1.0f, 0.75f, 0.25f, 0.0f};
     float sample[] = {0.0f};
@@ -348,31 +348,6 @@ static void test_rgb_resize(void) {
     CHECK(!h3_resize_rgb24_high_quality(NULL, 1, 2, 2, 8, 8, &upscaled));
 }
 
-static void test_dit_row_conversions(void) {
-    enum { C = 3, T = 2, H = 4, W = 6, VIDEO = C * T * H * W };
-    float latent[VIDEO], rows[VIDEO], roundtrip[VIDEO];
-    for (size_t index = 0; index < VIDEO; index++) latent[index] = (float)index;
-    CHECK(h3_dit_patchify_video(latent, C, T, H, W, rows, VIDEO));
-    /* First row is pixel patch (h=0..1,w=0..1), channel-major inside it. */
-    const float first[] = {0, 1, 6, 7, 48, 49, 54, 55, 96, 97, 102, 103};
-    for (size_t index = 0; index < sizeof(first) / sizeof(*first); index++)
-        CHECK(rows[index] == first[index]);
-    CHECK(h3_dit_unpatchify_video(rows, C, T, H, W, roundtrip, VIDEO));
-    CHECK(memcmp(latent, roundtrip, sizeof(latent)) == 0);
-    CHECK(!h3_dit_patchify_video(latent, C, T, H, W, rows, VIDEO - 1));
-
-    enum { AC = 4, AT = 3, AUDIO = AC * 2 * AT };
-    float audio[AUDIO], packed[AUDIO], unpacked[AUDIO];
-    for (size_t index = 0; index < AUDIO; index++) audio[index] = (float)index;
-    CHECK(h3_dit_pack_audio(audio, AC, AT, packed, AUDIO));
-    const float expected[] = {0, 6, 12, 18, 1, 7, 13, 19,
-                              2, 8, 14, 20, 3, 9, 15, 21,
-                              4, 10, 16, 22, 5, 11, 17, 23};
-    CHECK(memcmp(packed, expected, sizeof(expected)) == 0);
-    CHECK(h3_dit_unpack_audio(packed, AC, AT, unpacked, AUDIO));
-    CHECK(memcmp(audio, unpacked, sizeof(audio)) == 0);
-}
-
 static void test_metal_probe(void) {
     h3_device_info info;
     char error[256];
@@ -384,7 +359,7 @@ static void test_metal_probe(void) {
 }
 
 static void test_terminal_zoom(void) {
-    int width = 0, height = 0;
+    uint32_t width = 0, height = 0;
     CHECK(h3_terminal_set_zoom(2));
     CHECK(h3_terminal_display_dimensions(512, 288, &width, &height));
     CHECK(width == 1024 && height == 576);
@@ -393,7 +368,10 @@ static void test_terminal_zoom(void) {
     CHECK(width == 512 && height == 288);
     CHECK(!h3_terminal_set_zoom(0));
     CHECK(h3_terminal_set_zoom(2));
-    CHECK(!h3_terminal_display_dimensions(INT32_MAX, 1, &width, &height));
+    /* INT32_MAX*2 still fits in uint32_t; only genuine overflow is rejected. */
+    CHECK(h3_terminal_display_dimensions(INT32_MAX, 1, &width, &height));
+    CHECK(width == UINT32_C(4294967294));
+    CHECK(!h3_terminal_display_dimensions(UINT32_MAX, 1, &width, &height));
 }
 
 int main(void) {
@@ -406,7 +384,6 @@ int main(void) {
     test_safetensors();
     test_rng_and_solver();
     test_rgb_resize();
-    test_dit_row_conversions();
     test_metal_probe();
     test_terminal_zoom();
     printf("ok: %d checks\n", tests_run);

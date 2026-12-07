@@ -72,21 +72,23 @@ static h3_gpu_tensor *upload_bf16(test_context *test, const char *name,
     require(source != NULL && source->dtype == H3_DTYPE_BF16 &&
             h3_st_tensor_elements(source) == (uint64_t)elements,
             "invalid direct-load BF16 tensor");
-    return own(test, h3_gpu_tensor_load_bf16(test->gpu, test->fixture.path,
-                                              source->file_offset, elements));
+    return own(test, h3_gpu_tensor_load_file(test->gpu, test->fixture.path,
+                                              source->file_offset,
+                                              H3_GPU_BF16, elements));
 }
 
 static h3_gpu_tensor *upload_f32(test_context *test, const char *name,
                                   size_t elements) {
     float *values = load(test, name, H3_DTYPE_F32, elements);
-    h3_gpu_tensor *tensor = own(test, h3_gpu_tensor_from_f32(
-                                         test->gpu, values, elements));
+    h3_gpu_tensor *tensor = own(test, h3_gpu_tensor_load(
+                                         test->gpu, values, elements,
+                                         H3_GPU_F32));
     free(values);
     return tensor;
 }
 
 static h3_gpu_tensor *fresh(test_context *test, size_t elements) {
-    return own(test, h3_gpu_tensor_new_bf16(test->gpu, elements));
+    return own(test, h3_gpu_tensor_new(test->gpu, elements, H3_GPU_BF16));
 }
 
 static float bf16_to_f32(uint16_t value) {
@@ -102,7 +104,7 @@ static double compare(test_context *test, const char *name,
     uint16_t *got = malloc(elements * sizeof(*got));
     uint16_t *want = load(test, name, H3_DTYPE_BF16, elements);
     require(got != NULL, "comparison allocation failed");
-    require(h3_gpu_tensor_read_bf16(got_tensor, got, elements),
+    require(h3_gpu_tensor_read(got_tensor, got, elements),
             "cannot read completed BF16 tensor");
     double error = 0.0;
     double scale = 0.0;
@@ -151,8 +153,8 @@ int main(int argc, char **argv) {
         ids[index] = (uint32_t)signed_ids[index];
     }
     free(signed_ids);
-    h3_gpu_tensor *token_ids = own(&test, h3_gpu_tensor_from_u32(
-                                             test.gpu, ids, SEQUENCE));
+    h3_gpu_tensor *token_ids = own(&test, h3_gpu_tensor_load(
+                                         test.gpu, ids, SEQUENCE, H3_GPU_U32));
 
 #define WEIGHT(suffix, elements) \
     upload_bf16(&test, "model.layers.0." suffix, (elements))
@@ -194,61 +196,61 @@ int main(int argc, char **argv) {
     h3_gpu_tensor *output = fresh(&test, SEQUENCE * HIDDEN);
 
     require_gpu(&test, h3_gpu_begin(test.gpu), "begin command stream");
-    require_gpu(&test, h3_gpu_embedding_bf16(test.gpu, embedding,
+    require_gpu(&test, h3_gpu_embedding(test.gpu, embedding,
                                               embedding_weight, token_ids,
                                               SEQUENCE, VOCAB, HIDDEN),
                 "token embedding");
-    require_gpu(&test, h3_gpu_rms_norm_bf16(test.gpu, input_norm, embedding,
-                                             input_norm_weight, SEQUENCE,
-                                             HIDDEN, 1e-6f), "input RMSNorm");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, query, input_norm,
-                                           q_weight, NULL, SEQUENCE, HIDDEN,
-                                           QUERY_DIM), "query projection");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, key, input_norm,
-                                           k_weight, NULL, SEQUENCE, HIDDEN,
-                                           KV_DIM), "key projection");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, value, input_norm,
-                                           v_weight, NULL, SEQUENCE, HIDDEN,
-                                           KV_DIM), "value projection");
-    require_gpu(&test, h3_gpu_head_rms_norm_bf16(test.gpu, query,
+    require_gpu(&test, h3_gpu_rms_norm(test.gpu, input_norm, embedding,
+                                       input_norm_weight, SEQUENCE,
+                                       HIDDEN, 1e-6f), "input RMSNorm");
+    require_gpu(&test, h3_gpu_linear(test.gpu, query, input_norm,
+                                     q_weight, NULL, SEQUENCE, HIDDEN,
+                                     QUERY_DIM), "query projection");
+    require_gpu(&test, h3_gpu_linear(test.gpu, key, input_norm,
+                                     k_weight, NULL, SEQUENCE, HIDDEN,
+                                     KV_DIM), "key projection");
+    require_gpu(&test, h3_gpu_linear(test.gpu, value, input_norm,
+                                     v_weight, NULL, SEQUENCE, HIDDEN,
+                                     KV_DIM), "value projection");
+    require_gpu(&test, h3_gpu_head_rms_norm(test.gpu, query,
                                                   q_norm_weight, SEQUENCE,
                                                   QUERY_HEADS, HEAD_DIM, 1e-6f),
                 "query head RMSNorm");
-    require_gpu(&test, h3_gpu_head_rms_norm_bf16(test.gpu, key,
+    require_gpu(&test, h3_gpu_head_rms_norm(test.gpu, key,
                                                   k_norm_weight, SEQUENCE,
                                                   KV_HEADS, HEAD_DIM, 1e-6f),
                 "key head RMSNorm");
-    require_gpu(&test, h3_gpu_rope_text_bf16(test.gpu, query, key, rope_cos,
+    require_gpu(&test, h3_gpu_rope_text(test.gpu, query, key, rope_cos,
                                               rope_sin, SEQUENCE, QUERY_HEADS,
                                               KV_HEADS, HEAD_DIM), "text RoPE");
-    require_gpu(&test, h3_gpu_gqa_causal_bf16(
+    require_gpu(&test, h3_gpu_gqa_causal(
                            test.gpu, attention_heads, query, key, value,
                            SEQUENCE, QUERY_HEADS, KV_HEADS, HEAD_DIM,
                            1.0f / sqrtf((float)HEAD_DIM)), "causal GQA");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, attention_output,
-                                           attention_heads, o_weight, NULL,
-                                           SEQUENCE, QUERY_DIM, HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, attention_output,
+                                     attention_heads, o_weight, NULL,
+                                     SEQUENCE, QUERY_DIM, HIDDEN),
                 "attention output projection");
-    require_gpu(&test, h3_gpu_add_bf16(test.gpu, after_attention, embedding,
-                                        attention_output, SEQUENCE * HIDDEN),
+    require_gpu(&test, h3_gpu_add(test.gpu, after_attention, embedding,
+                                  attention_output, SEQUENCE * HIDDEN),
                 "attention residual");
-    require_gpu(&test, h3_gpu_rms_norm_bf16(test.gpu, post_norm,
-                                             after_attention, post_norm_weight,
-                                             SEQUENCE, HIDDEN, 1e-6f),
+    require_gpu(&test, h3_gpu_rms_norm(test.gpu, post_norm,
+                                       after_attention, post_norm_weight,
+                                       SEQUENCE, HIDDEN, 1e-6f),
                 "post-attention RMSNorm");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, gate, post_norm,
-                                           gate_weight, NULL, SEQUENCE, HIDDEN,
-                                           FFN), "MLP gate projection");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, up, post_norm,
-                                           up_weight, NULL, SEQUENCE, HIDDEN,
-                                           FFN), "MLP up projection");
-    require_gpu(&test, h3_gpu_silu_mul_bf16(test.gpu, activated, gate, up,
+    require_gpu(&test, h3_gpu_linear(test.gpu, gate, post_norm,
+                                     gate_weight, NULL, SEQUENCE, HIDDEN,
+                                     FFN), "MLP gate projection");
+    require_gpu(&test, h3_gpu_linear(test.gpu, up, post_norm,
+                                     up_weight, NULL, SEQUENCE, HIDDEN,
+                                     FFN), "MLP up projection");
+    require_gpu(&test, h3_gpu_silu_mul(test.gpu, activated, gate, up,
                                              SEQUENCE * FFN), "fused SwiGLU");
-    require_gpu(&test, h3_gpu_linear_bf16(test.gpu, mlp_output, activated,
-                                           down_weight, NULL, SEQUENCE, FFN,
-                                           HIDDEN), "MLP down projection");
-    require_gpu(&test, h3_gpu_add_bf16(test.gpu, output, after_attention,
-                                        mlp_output, SEQUENCE * HIDDEN),
+    require_gpu(&test, h3_gpu_linear(test.gpu, mlp_output, activated,
+                                     down_weight, NULL, SEQUENCE, FFN,
+                                     HIDDEN), "MLP down projection");
+    require_gpu(&test, h3_gpu_add(test.gpu, output, after_attention,
+                                  mlp_output, SEQUENCE * HIDDEN),
                 "MLP residual");
     require_gpu(&test, h3_gpu_submit(test.gpu), "submit command stream");
 

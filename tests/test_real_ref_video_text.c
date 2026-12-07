@@ -1,6 +1,7 @@
 #include "h3_multimodal.h"
 #include "h3_safetensors.h"
 #include "h3_tokenizer.h"
+#include "h3_config.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -103,7 +104,7 @@ int main(int argc, char **argv) {
     int ok = h3_multimodal_encode_ref2va_bf16(
         tokenizer, weights, "h3_shaders.metal",
         "A red fox walking through snow", &reference, 1,
-        NULL, NULL, &got, error, sizeof(error));
+        NULL, NULL, &got, H3_TEXT_ENC_32B, error, sizeof(error));
     h3_tokenizer_free(tokenizer);
     if (!ok) die(error);
     if (got.tokens != tokens || got.width != 5120 || !got.tags)
