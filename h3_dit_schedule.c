@@ -19,7 +19,7 @@ struct h3_dit_schedule {
     uint32_t time_rows;
     uint32_t *video_rows;
     uint32_t *audio_rows;
-    uint32_t *visual_condition_rows;
+    uint32_t *video_condition_rows;
     uint32_t *audio_condition_rows;
     h3_gpu_tensor *blocks[H3_DIT_BLOCKS];
     h3_gpu_tensor *final;
@@ -40,42 +40,17 @@ static int gpu_op(h3_gpu *gpu, int ok, char *error, size_t error_size,
     return 0;
 }
 
-static h3_gpu_tensor *weight_f32_1d(const h3_weight_store *store, h3_gpu *gpu,
-                                    const char *name, uint64_t width,
-                                    char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return h3_weight_load_f32(store, gpu, name, 1, shape, error, error_size);
+static h3_gpu_tensor *load(const h3_weight_store *store, h3_gpu *gpu,
+                           const char *name,
+                           char *error, size_t error_size) {
+    return h3_weight_load(store, gpu, name, error, error_size);
 }
 
-static h3_gpu_tensor *weight_f32_2d(const h3_weight_store *store, h3_gpu *gpu,
-                                    const char *name, uint64_t rows,
-                                    uint64_t columns, char *error,
-                                    size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_f32(store, gpu, name, 2, shape, error, error_size);
-}
-
-static h3_gpu_tensor *weight_bf16_1d(const h3_weight_store *store, h3_gpu *gpu,
-                                     const char *name, uint64_t width,
-                                     char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return h3_weight_load_bf16(store, gpu, name, 1, shape, error, error_size);
-}
-
-/*static h3_gpu_tensor *weight_bf16_2d(const h3_weight_store *store, h3_gpu *gpu,
-                                     const char *name, uint64_t rows,
-                                     uint64_t columns, char *error,
-                                     size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_bf16(store, gpu, name, 2, shape, error, error_size);
-    }*/
-
-static h3_gpu_tensor *weight_bf16_2d_lora(const h3_weight_store *store, h3_gpu *gpu,
-                                     const char *name, uint64_t rows, uint64_t columns,
-                                     const char *lora_a, const char *lora_b,
-                                     char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_bf16_lora(store, gpu, name, 2, shape, lora_a, lora_b, 16, error, error_size);
+static h3_gpu_tensor *load_lora(const h3_weight_store *store, h3_weight_store **loras,
+                                h3_gpu *gpu,
+                                const char *name,
+                                char *error, size_t error_size) {
+    return h3_weight_load_lora(store, loras, gpu, name, error, error_size);
 }
 
 static void free_tensor(h3_gpu_tensor **tensor) {
@@ -85,7 +60,7 @@ static void free_tensor(h3_gpu_tensor **tensor) {
 
 static int prepare_rows(h3_dit_schedule *schedule,
                         const h3_sigma_schedule *sigmas,
-                        int visual_condition, int audio_condition,
+                        int video_condition, int audio_condition,
                         float **features_out, char *error,
                         size_t error_size) {
     schedule->steps = sigmas->steps;
@@ -93,14 +68,14 @@ static int prepare_rows(h3_dit_schedule *schedule,
                                   sizeof(*schedule->video_rows));
     schedule->audio_rows = calloc((size_t)sigmas->steps,
                                   sizeof(*schedule->audio_rows));
-    if (visual_condition)
-        schedule->visual_condition_rows = calloc(
-            (size_t)sigmas->steps, sizeof(*schedule->visual_condition_rows));
+    if (video_condition)
+        schedule->video_condition_rows = calloc(
+            (size_t)sigmas->steps, sizeof(*schedule->video_condition_rows));
     if (audio_condition)
         schedule->audio_condition_rows = calloc(
-            (size_t)sigmas->steps, sizeof(*schedule->audio_condition_rows));
+            (size_t)sigmas->steps, sizeof(*schedule->video_condition_rows));
     if (!schedule->video_rows || !schedule->audio_rows ||
-        (visual_condition && !schedule->visual_condition_rows) ||
+        (video_condition && !schedule->video_condition_rows) ||
         (audio_condition && !schedule->audio_condition_rows)) {
         fail(error, error_size, "out of memory allocating timestep row maps");
         return 0;
@@ -120,16 +95,16 @@ static int prepare_rows(h3_dit_schedule *schedule,
             schedule->video_rows[step] = count++;
         }
     }
-    uint32_t visual_condition_row = UINT32_MAX;
+    uint32_t video_condition_row = UINT32_MAX;
     uint32_t audio_condition_row = UINT32_MAX;
-    if (visual_condition) visual_condition_row = count++;
+    if (video_condition) video_condition_row = count++;
     if (audio_condition) audio_condition_row = count++;
     for (int step = 0; step < sigmas->steps; step++) {
         float video = 1.0f - sigmas->video[step];
         float audio = 1.0f - sigmas->audio[step];
-        if (visual_condition)
-            schedule->visual_condition_rows[step] = video >= 0.999f ?
-                schedule->video_rows[step] : visual_condition_row;
+        if (video_condition)
+            schedule->video_condition_rows[step] = video >= 0.999f ?
+                schedule->video_rows[step] : video_condition_row;
         if (audio_condition)
             schedule->audio_condition_rows[step] = audio >= 1.0f ?
                 schedule->audio_rows[step] : audio_condition_row;
@@ -151,7 +126,7 @@ static int prepare_rows(h3_dit_schedule *schedule,
         times[schedule->video_rows[step]] = 1.0f - sigmas->video[step];
         times[schedule->audio_rows[step]] = 1.0f - sigmas->audio[step];
     }
-    if (visual_condition) times[visual_condition_row] = 0.999f;
+    if (video_condition) times[video_condition_row] = 0.999f;
     if (audio_condition) times[audio_condition_row] = 1.0f;
     for (uint32_t row = 0; row < count; row++) {
         for (uint32_t index = 0; index < TIME_INPUT / 2; index++) {
@@ -174,29 +149,18 @@ static h3_gpu_tensor *time_embeddings(const h3_weight_store *weights,
                                       size_t error_size) {
     h3_gpu_tensor *input = h3_gpu_tensor_load(
         gpu, features, (size_t)rows * TIME_INPUT, H3_GPU_F32);
-    h3_gpu_tensor *in_w = weight_f32_2d(weights, gpu,
-        "time_embedder.proj_in.weight", TIME_HIDDEN, TIME_INPUT,
-        error, error_size);
-    h3_gpu_tensor *in_b = weight_f32_1d(weights, gpu,
-        "time_embedder.proj_in.bias", TIME_HIDDEN, error, error_size);
-    h3_gpu_tensor *out_w = weight_f32_2d(weights, gpu,
-        "time_embedder.proj_out.weight", H3_DIT_TIME_DIM, TIME_HIDDEN,
-        error, error_size);
-    h3_gpu_tensor *out_b = weight_f32_1d(weights, gpu,
-        "time_embedder.proj_out.bias", H3_DIT_TIME_DIM, error, error_size);
+    h3_gpu_tensor *in_w = load(weights, gpu, "time_embedder.proj_in.weight", error, error_size);
+    h3_gpu_tensor *in_b = load(weights, gpu, "time_embedder.proj_in.bias", error, error_size);
+    h3_gpu_tensor *out_w = load(weights, gpu, "time_embedder.proj_out.weight", error, error_size);
+    h3_gpu_tensor *out_b = load(weights, gpu, "time_embedder.proj_out.bias", error, error_size);
     h3_gpu_tensor *hidden = h3_gpu_tensor_new(
-        gpu, (size_t)rows * TIME_HIDDEN, H3_GPU_F32);
-    h3_gpu_tensor *activated = h3_gpu_tensor_new(
         gpu, (size_t)rows * TIME_HIDDEN, H3_GPU_F32);
     h3_gpu_tensor *output = h3_gpu_tensor_new(
         gpu, (size_t)rows * H3_DIT_TIME_DIM, H3_GPU_F32);
-    h3_gpu_tensor *bf16 = h3_gpu_tensor_new(
-        gpu, (size_t)rows * H3_DIT_TIME_DIM, H3_GPU_BF16);
-    h3_gpu_tensor *silu = h3_gpu_tensor_new(
+    h3_gpu_tensor *output_bf16 = h3_gpu_tensor_new(
         gpu, (size_t)rows * H3_DIT_TIME_DIM, H3_GPU_BF16);
     h3_gpu_tensor *result = NULL;
-    h3_gpu_tensor *all[] = {input, in_w, in_b, out_w, out_b, hidden,
-                            activated, output, bf16, silu};
+    h3_gpu_tensor *all[] = {input, in_w, in_b, out_w, out_b, hidden, output, output_bf16};
     for (size_t index = 0; index < sizeof(all) / sizeof(*all); index++) {
         if (!all[index]) {
             if (!error || !*error)
@@ -207,27 +171,27 @@ static h3_gpu_tensor *time_embeddings(const h3_weight_store *weights,
     }
     if (!gpu_op(gpu, h3_gpu_begin(gpu), error, error_size,
                 "begin timestep embedding") ||
-        !gpu_op(gpu, h3_gpu_linear_f32(gpu, hidden, input, in_w, in_b, rows,
+        !gpu_op(gpu, h3_gpu_linear(gpu, hidden, input, in_w, in_b, rows,
                                        TIME_INPUT, TIME_HIDDEN),
                 error, error_size, "timestep input projection") ||
-        !gpu_op(gpu, h3_gpu_silu_f32(gpu, activated, hidden,
-                                     rows * TIME_HIDDEN),
+        !gpu_op(gpu, h3_gpu_silu(gpu, hidden, hidden,
+                                 rows * TIME_HIDDEN),
                 error, error_size, "timestep SiLU") ||
-        !gpu_op(gpu, h3_gpu_linear_f32(gpu, output, activated, out_w, out_b,
+        !gpu_op(gpu, h3_gpu_linear(gpu, output, hidden, out_w, out_b,
                                        rows, TIME_HIDDEN, H3_DIT_TIME_DIM),
                 error, error_size, "timestep output projection") ||
         !gpu_op(gpu, h3_gpu_cast(
-                        gpu, bf16, output, rows * H3_DIT_TIME_DIM),
+                        gpu, output_bf16, output, rows * H3_DIT_TIME_DIM),
                 error, error_size, "timestep BF16 cast") ||
-        !gpu_op(gpu, h3_gpu_silu_bf16(gpu, silu, bf16,
-                                      rows * H3_DIT_TIME_DIM),
+        !gpu_op(gpu, h3_gpu_silu(gpu, output_bf16, output_bf16,
+                                 rows * H3_DIT_TIME_DIM),
                 error, error_size, "timestep AdaLN SiLU") ||
         !gpu_op(gpu, h3_gpu_submit(gpu), error, error_size,
                 "submit timestep embedding")) {
         goto cleanup;
     }
-    result = silu;
-    silu = NULL;
+    result = output_bf16;
+    output_bf16 = NULL;
 cleanup:
     free_tensor(&input);
     free_tensor(&in_w);
@@ -235,16 +199,14 @@ cleanup:
     free_tensor(&out_w);
     free_tensor(&out_b);
     free_tensor(&hidden);
-    free_tensor(&activated);
     free_tensor(&output);
-    free_tensor(&bf16);
-    free_tensor(&silu);
+    free_tensor(&output_bf16);
     return result;
 }
 
-h3_dit_schedule *h3_dit_schedule_precompute(
-    const h3_weight_store *weights, h3_gpu *gpu,
-    const h3_sigma_schedule *sigmas, int visual_condition,
+h3_dit_schedule *h3_dit_schedule_precompute(h3_gpu *gpu,
+    const h3_weight_store *weights, h3_weight_store **loras,
+    const h3_sigma_schedule *sigmas, int video_condition,
     int audio_condition,
     h3_dit_schedule_progress progress, void *progress_opaque,
     char *error, size_t error_size) {
@@ -261,7 +223,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(
     }
     schedule->gpu = gpu;
     float *features = NULL;
-    if (!prepare_rows(schedule, sigmas, visual_condition, audio_condition,
+    if (!prepare_rows(schedule, sigmas, video_condition, audio_condition,
                       &features, error, error_size)) goto failed;
     h3_gpu_tensor *time = time_embeddings(weights, gpu, schedule->time_rows,
                                            features, error, error_size);
@@ -275,16 +237,8 @@ h3_dit_schedule *h3_dit_schedule_precompute(
                  "blocks.%u.adaln_proj.linear.weight", block);
         snprintf(bias_name, sizeof(bias_name),
                  "blocks.%u.adaln_proj.linear.bias", block);
-        char lora_a[128], lora_b[128];
-        snprintf(lora_a, sizeof(lora_a),
-                 "blocks.%u.adaln_proj.linear.lora_A.weight", block);
-        snprintf(lora_b, sizeof(lora_b),
-                 "blocks.%u.adaln_proj.linear.lora_B.weight", block);
-        h3_gpu_tensor *weight = weight_bf16_2d_lora(
-            weights, gpu, weight_name, BLOCK_OUTPUT, H3_DIT_TIME_DIM, lora_a, lora_b,
-            error, error_size);
-        h3_gpu_tensor *bias = weight_bf16_1d(
-            weights, gpu, bias_name, BLOCK_OUTPUT, error, error_size);
+        h3_gpu_tensor *weight = load_lora(weights, loras, gpu, weight_name, error, error_size);
+        h3_gpu_tensor *bias = load(weights, gpu, bias_name, error, error_size);
         schedule->blocks[block] = h3_gpu_tensor_new(
             gpu, (size_t)schedule->time_rows * BLOCK_OUTPUT, H3_GPU_BF16);
         if (!weight || !bias || !schedule->blocks[block]) {
@@ -298,7 +252,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(
         }
         snprintf(operation, sizeof(operation), "AdaLN block %u", block);
         int ok = gpu_op(gpu, h3_gpu_begin(gpu), error, error_size, operation) &&
-            gpu_op(gpu, h3_gpu_linear_bf16(
+            gpu_op(gpu, h3_gpu_linear(
                 gpu, schedule->blocks[block], time, weight, bias,
                 schedule->time_rows, H3_DIT_TIME_DIM, BLOCK_OUTPUT),
                 error, error_size, operation) &&
@@ -313,20 +267,14 @@ h3_dit_schedule *h3_dit_schedule_precompute(
                                progress_opaque);
     }
 
-    h3_gpu_tensor *final_w = weight_bf16_2d_lora(
-        weights, gpu, "final_layer.adaln_proj.linear.weight",
-        FINAL_OUTPUT, H3_DIT_TIME_DIM,
-        "final_layer.adaln_proj.linear.lora_A.weight", "final_layer.adaln_proj.linear.lora_B.weight",
-        error, error_size);
-    h3_gpu_tensor *final_b = weight_bf16_1d(
-        weights, gpu, "final_layer.adaln_proj.linear.bias",
-        FINAL_OUTPUT, error, error_size);
+    h3_gpu_tensor *final_w = load_lora(weights, loras, gpu, "final_layer.adaln_proj.linear.weight", error, error_size);
+    h3_gpu_tensor *final_b = load(weights, gpu, "final_layer.adaln_proj.linear.bias", error, error_size);
     schedule->final = h3_gpu_tensor_new(
         gpu, (size_t)schedule->time_rows * FINAL_OUTPUT, H3_GPU_BF16);
     if (!final_w || !final_b || !schedule->final ||
         !gpu_op(gpu, h3_gpu_begin(gpu), error, error_size,
                 "begin final AdaLN") ||
-        !gpu_op(gpu, h3_gpu_linear_bf16(
+        !gpu_op(gpu, h3_gpu_linear(
             gpu, schedule->final, time, final_w, final_b, schedule->time_rows,
             H3_DIT_TIME_DIM, FINAL_OUTPUT), error, error_size,
             "final AdaLN projection") ||
@@ -347,20 +295,21 @@ h3_dit_schedule *h3_dit_schedule_precompute(
 
 failed:
     free(features);
-    h3_dit_schedule_free(schedule);
+    h3_dit_schedule_free(&schedule);
     return NULL;
 }
 
-void h3_dit_schedule_free(h3_dit_schedule *schedule) {
-    if (!schedule) return;
+void h3_dit_schedule_free(h3_dit_schedule **schedule) {
+    if (!*schedule) return;
     for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
-        h3_gpu_tensor_free(schedule->blocks[block]);
-    h3_gpu_tensor_free(schedule->final);
-    free(schedule->video_rows);
-    free(schedule->audio_rows);
-    free(schedule->visual_condition_rows);
-    free(schedule->audio_condition_rows);
-    free(schedule);
+        h3_gpu_tensor_free((*schedule)->blocks[block]);
+    h3_gpu_tensor_free((*schedule)->final);
+    free((*schedule)->video_rows);
+    free((*schedule)->audio_rows);
+    free((*schedule)->video_condition_rows);
+    free((*schedule)->audio_condition_rows);
+    free(*schedule);
+    *schedule = NULL;
 }
 
 int h3_dit_schedule_steps(const h3_dit_schedule *schedule) {
@@ -381,10 +330,10 @@ uint32_t h3_dit_schedule_audio_row(const h3_dit_schedule *schedule, int step) {
         schedule->audio_rows[step] : UINT32_MAX;
 }
 
-uint32_t h3_dit_schedule_visual_condition_row(
+uint32_t h3_dit_schedule_video_condition_row(
     const h3_dit_schedule *schedule, int step) {
-    return schedule && schedule->visual_condition_rows && step >= 0 &&
-        step < schedule->steps ? schedule->visual_condition_rows[step] :
+    return schedule && schedule->video_condition_rows && step >= 0 &&
+        step < schedule->steps ? schedule->video_condition_rows[step] :
         UINT32_MAX;
 }
 
@@ -406,8 +355,8 @@ double h3_dit_schedule_gate_score(const h3_dit_schedule *schedule,
         return -1.0;
     size_t count = (size_t)schedule->time_rows * BLOCK_OUTPUT;
     uint16_t *values = malloc(count * sizeof(*values));
-    if (!values || !h3_gpu_tensor_read_bf16(schedule->blocks[block], values,
-                                             count)) {
+    if (!values || !h3_gpu_tensor_read(schedule->blocks[block], values,
+                                       count)) {
         free(values);
         return -1.0;
     }
@@ -472,8 +421,8 @@ int h3_dit_schedule_row_map(const h3_dit_schedule *schedule, int step,
             continue;
         case H3_SEG_COND:
         case H3_SEG_REF_IMAGE:
-            if (!schedule->visual_condition_rows) return 0;
-            time_row = schedule->visual_condition_rows[step];
+            if (!schedule->video_condition_rows) return 0;
+            time_row = schedule->video_condition_rows[step];
             tag = 0;
             break;
         case H3_SEG_REF_AUDIO:

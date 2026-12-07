@@ -9,7 +9,7 @@ typedef struct {
     int channels;
     int samples;
     int sample_rate;
-    /* Channel-major F32: [channels,samples], clipped to [-1,1]. */
+    /* Channel-major F32: [channels, samples], clipped to [-1,1]. */
     float *pcm;
     h3_gpu_stats gpu_stats;
 } h3_audio_waveform;
@@ -18,7 +18,7 @@ typedef struct {
     int channels;
     int stereo;
     int length;
-    /* Channel-major F32: [32,2,length], normalized posterior means. */
+    /* Channel-major F32: [32, 2, length], normalized posterior means. */
     float *values;
     h3_gpu_stats gpu_stats;
 } h3_audio_latent;
@@ -30,7 +30,7 @@ typedef void (*h3_audio_vae_progress)(int completed_stages, int total_stages,
  * The released mono BigVGAN decoder folds stereo into the batch dimension. */
 int h3_audio_vae_decode(const char *weight_directory,
                         const char *shader_source_path,
-                        const float *normalized_latent, int latent_length,
+                        h3_gpu_tensor *audio_latent, int latent_length,
                         h3_audio_vae_progress progress, void *progress_opaque,
                         h3_audio_waveform *output,
                         char *error, size_t error_size);

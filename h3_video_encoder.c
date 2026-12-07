@@ -133,26 +133,9 @@ static void cleanup(encoder_context *encoder) {
     memset(encoder, 0, sizeof(*encoder));
 }
 
-static h3_gpu_tensor *load_f32(encoder_context *encoder, const char *name,
-                               int ndim, const uint64_t *shape, char *error,
-                               size_t error_size) {
-    return h3_weight_load_f32(encoder->store, encoder->gpu, name, ndim, shape,
-                              error, error_size);
-}
-
-static h3_gpu_tensor *f1(encoder_context *encoder, const char *name,
-                         uint64_t width, char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return load_f32(encoder, name, 1, shape, error, error_size);
-}
-
-static h3_gpu_tensor *f5(encoder_context *encoder, const char *name,
-                         uint64_t output_channels, uint64_t input_channels,
-                         uint64_t kernel, char *error, size_t error_size) {
-    uint64_t shape[] = {
-        output_channels, input_channels, kernel, kernel, kernel
-    };
-    return load_f32(encoder, name, 5, shape, error, error_size);
+static h3_gpu_tensor *load(encoder_context *encoder, const char *name,
+                               char *error, size_t error_size) {
+    return h3_weight_load(encoder->store, encoder->gpu, name, error, error_size);
 }
 
 static int load_conv(encoder_context *encoder, encoder_conv *conv,
@@ -176,23 +159,22 @@ static int load_conv(encoder_context *encoder, encoder_conv *conv,
     conv->width_before = width_before;
     conv->width_after = width_after;
     snprintf(name, sizeof(name), "%s.weight", prefix);
-    conv->weight = f5(encoder, name, output_channels, input_channels, kernel,
-                      error, error_size);
+    conv->weight = load(encoder, name, error, error_size);
     if (!conv->weight) return 0;
     snprintf(name, sizeof(name), "%s.bias", prefix);
-    conv->bias = f1(encoder, name, output_channels, error, error_size);
+    conv->bias = load(encoder, name, error, error_size);
     return conv->bias != NULL;
 }
 
 static int load_norm(encoder_context *encoder, encoder_norm *norm,
-                     const char *prefix, uint32_t channels,
+                     const char *prefix,
                      char *error, size_t error_size) {
     char name[192];
     snprintf(name, sizeof(name), "%s.weight", prefix);
-    norm->weight = f1(encoder, name, channels, error, error_size);
+    norm->weight = load(encoder, name, error, error_size);
     if (!norm->weight) return 0;
     snprintf(name, sizeof(name), "%s.bias", prefix);
-    norm->bias = f1(encoder, name, channels, error, error_size);
+    norm->bias = load(encoder, name, error, error_size);
     return norm->bias != NULL;
 }
 
@@ -298,15 +280,13 @@ static int load_weights(encoder_context *encoder, char *error,
                      block);
             char name[224];
             snprintf(name, sizeof(name), "%s.norm1", prefix);
-            if (!load_norm(encoder, &item->norm1, name, input_channels,
-                           error, error_size)) return 0;
+            if (!load_norm(encoder, &item->norm1, name, error, error_size)) return 0;
             snprintf(name, sizeof(name), "%s.conv1", prefix);
             if (!load_conv(encoder, &item->conv1, name, input_channels,
                            channels, 3, 1, 1, 1, 2, 1, 1, 1, 1,
                            error, error_size)) return 0;
             snprintf(name, sizeof(name), "%s.norm2", prefix);
-            if (!load_norm(encoder, &item->norm2, name, channels,
-                           error, error_size)) return 0;
+            if (!load_norm(encoder, &item->norm2, name, error, error_size)) return 0;
             snprintf(name, sizeof(name), "%s.conv2", prefix);
             if (!load_conv(encoder, &item->conv2, name, channels, channels, 3,
                            1, 1, 1, 2, 1, 1, 1, 1,
@@ -332,8 +312,7 @@ static int load_weights(encoder_context *encoder, char *error,
         }
         previous = channels;
     }
-    if (!load_norm(encoder, &encoder->norm_out, "encoder.norm_out", 1024,
-                   error, error_size) ||
+    if (!load_norm(encoder, &encoder->norm_out, "encoder.norm_out", error, error_size) ||
         !load_conv(encoder, &encoder->conv_out, "encoder.conv_out", 1024,
                    MOMENT_CHANNELS, 3, 1, 1, 1, 2, 1, 1, 1, 1,
                    error, error_size) ||
@@ -355,7 +334,7 @@ static int conv_op(encoder_context *encoder, h3_gpu_tensor *output,
     const h3_gpu_tensor *source = input;
     uint32_t source_depth = depth, source_height = height, source_width = width;
     if (padded) {
-        if (!gpu_op(encoder, h3_gpu_vae_encoder_pad_f32(
+        if (!gpu_op(encoder, h3_gpu_vae_encoder_pad(
                 encoder->gpu, padded, input, 1, depth, height, width,
                 conv->input_channels, conv->depth_front, conv->height_before,
                 conv->height_after, conv->width_before, conv->width_after),
@@ -445,13 +424,13 @@ static h3_gpu_tensor *run_block(encoder_context *encoder,
     }
     ok = gpu_op(encoder, h3_gpu_begin(encoder->gpu), error, error_size,
                 "begin visual encoder residual block") &&
-         gpu_op(encoder, h3_gpu_vae_encoder_group_norm_silu_f32(
+         gpu_op(encoder, h3_gpu_vae_encoder_group_norm_silu(
              encoder->gpu, norm1, input, block->norm1.weight, block->norm1.bias,
              1, depth, height, width, input_channels, GROUPS, 1e-6f),
              error, error_size, "visual encoder group norm 1") &&
          conv_op(encoder, hidden, norm1, &block->conv1, depth, height, width,
                  pad1, error, error_size) &&
-         gpu_op(encoder, h3_gpu_vae_encoder_group_norm_silu_f32(
+         gpu_op(encoder, h3_gpu_vae_encoder_group_norm_silu(
              encoder->gpu, norm2, hidden, block->norm2.weight, block->norm2.bias,
              1, depth, height, width, output_channels, GROUPS, 1e-6f),
              error, error_size, "visual encoder group norm 2") &&
@@ -463,7 +442,7 @@ static h3_gpu_tensor *run_block(encoder_context *encoder,
                      width, NULL, error, error_size);
         residual = shortcut;
     }
-    if (ok) ok = gpu_op(encoder, h3_gpu_add_scaled_f32(
+    if (ok) ok = gpu_op(encoder, h3_gpu_add_scaled(
         encoder->gpu, output, residual, output, 1.0f, 1.0f,
         (uint32_t)output_count), error, error_size,
         "visual encoder residual add");
@@ -557,7 +536,7 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
     } else {
         ok = gpu_op(encoder, h3_gpu_begin(encoder->gpu), error, error_size,
                     "begin visual encoder output") &&
-             gpu_op(encoder, h3_gpu_vae_encoder_group_norm_silu_f32(
+             gpu_op(encoder, h3_gpu_vae_encoder_group_norm_silu(
                  encoder->gpu, norm, hidden, encoder->norm_out.weight,
                  encoder->norm_out.bias, 1, depth, h, w, 1024, GROUPS, 1e-6f),
                  error, error_size, "visual encoder output norm") &&
@@ -572,7 +551,7 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
     size_t latent_count = (size_t)LATENT_CHANNELS * depth * h * w;
     float *latent = ok ? malloc(latent_count * sizeof(*latent)) : NULL;
     if (ok && (!raw || !latent ||
-               !h3_gpu_tensor_read_f32(quant, raw, moment_count))) {
+               !h3_gpu_tensor_read(quant, raw, moment_count))) {
         fail(error, error_size, "cannot read visual encoder latent");
         ok = 0;
     }

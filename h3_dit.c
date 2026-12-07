@@ -1,12 +1,15 @@
 #include "h3_dit.h"
 
+#include "h3_config.h"
 #include "h3_dit_schedule.h"
+#include "h3_gpu.h"
 #include "h3_host.h"
 #include "h3_lup.h"
 #include "h3_safetensors.h"
 #include "h3_text_encoder.h"
 #include "h3_weights.h"
 
+#include <arm_neon.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdarg.h>
@@ -34,6 +37,17 @@ enum {
 };
 
 typedef struct {
+    h3_gpu_tensor *qkv_a;
+    h3_gpu_tensor *qkv_b;
+    h3_gpu_tensor *out_a;
+    h3_gpu_tensor *out_b;
+    h3_gpu_tensor *fc1_a;
+    h3_gpu_tensor *fc1_b;
+    h3_gpu_tensor *fc2_a;
+    h3_gpu_tensor *fc2_b;
+} h3_dit_block_lora;
+
+typedef struct {
     h3_gpu_tensor *norm1;
     h3_gpu_tensor *norm2;
     h3_gpu_tensor *qkv;
@@ -50,10 +64,11 @@ typedef struct {
     h3_gpu_tensor *fc1_scales;
     h3_gpu_tensor *fc2_int8;
     h3_gpu_tensor *fc2_scales;
+    h3_dit_block_lora lora;
 } h3_dit_block;
 
 enum {
-    STREAM_QKV,
+    STREAM_QKV = 0,
     STREAM_OUT,
     STREAM_FC1,
     STREAM_FC2,
@@ -63,19 +78,25 @@ enum {
 typedef struct {
     const char *path;
     uint64_t file_offset;
-    size_t elements;
+    uint64_t rows;
+    uint64_t cols;
+} h3_dit_stream_weight;
+
+typedef struct {
     unsigned field;
+    h3_dit_stream_weight weight;
+    h3_dit_stream_weight lora_a[8];
+    h3_dit_stream_weight lora_b[8];
 } h3_dit_stream_source;
 
 typedef struct {
     h3_dit_stream_source sources[STREAM_MATRICES];
-    h3_dit_stream_source lora_a[STREAM_MATRICES];
-    h3_dit_stream_source lora_b[STREAM_MATRICES];
 } h3_dit_stream_layer;
 
 struct h3_dit {
     h3_gpu *gpu;
     h3_weight_store *weights;
+    h3_weight_store *loras[H3_MAX_LORAS];
     h3_dit_schedule *schedule;
     h3_lup *lup;
     int fused_mlp;
@@ -108,12 +129,12 @@ struct h3_dit {
     float token_reduction_scale;
     float spatial_rope_scale;
     int bf16_final;
-    unsigned core_reuse_interval;
+    unsigned core_reuse;
     unsigned core_forward_count;
     int core_residual_ready;
     unsigned active_block_count;
     uint8_t block_active[H3_DIT_BLOCKS];
-    h3_layout layout;
+    h3_layout *layout;
     h3_sigma_schedule sigmas;
     int latent_t;
     int latent_h;
@@ -233,107 +254,38 @@ static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
     return 0;
 }
 
-static void report(h3_dit_progress progress, void *opaque, const char *phase,
+static inline void report(h3_dit_progress progress, void *opaque, const char *phase,
                    int completed, int total) {
     if (progress) progress(phase, completed, total, opaque);
 }
 
-static void free_tensor(h3_gpu_tensor **tensor) {
+static inline void free_tensor(h3_gpu_tensor **tensor) {
     h3_gpu_tensor_free(*tensor);
     *tensor = NULL;
 }
 
-static h3_gpu_tensor *bf16_1(h3_dit *dit, const char *name, uint64_t width,
+static inline h3_gpu_tensor *load_native(h3_dit *dit, const char *name,
                           char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return h3_weight_load_bf16(dit->weights, dit->gpu, name, 1, shape,
-                               error, error_size);
+    return h3_weight_load(dit->weights, dit->gpu, name, error, error_size);
 }
 
-static h3_gpu_tensor *bf16_2(h3_dit *dit, const char *name, uint64_t rows, uint64_t columns,
+static inline h3_gpu_tensor *load(h3_dit *dit, const char *name,
                           char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_bf16(dit->weights, dit->gpu, name, 2, shape,
-                               error, error_size);
+    if (dit->use_f16_dit)
+        return h3_weight_load_bf16_to_f16(dit->weights, dit->gpu, name, error, error_size);
+    return h3_weight_load(dit->weights, dit->gpu, name, error, error_size);
 }
 
-static h3_gpu_tensor *bf16_2_lora(h3_dit *dit, const char *name, uint64_t rows,
-                          uint64_t columns,
-                          const char *lora_a, const char *lora_b,
+static inline h3_gpu_tensor *load_lora(h3_dit *dit, const char *name,
                           char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_bf16_lora(dit->weights, dit->gpu, name, 2, shape,
-                                lora_a, lora_b, 64,
-                                error, error_size);
-}
-
-static h3_gpu_tensor *f16_1(h3_dit *dit, const char *name, uint64_t width,
-                         char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return h3_weight_load_f16_from_bf16(dit->weights, dit->gpu, name, 1, shape,
-                              error, error_size);
-}
-
-static h3_gpu_tensor *f16_2(h3_dit *dit, const char *name, uint64_t rows,
-                         uint64_t columns, char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_f16_from_bf16(dit->weights, dit->gpu, name, 2, shape,
-                              error, error_size);
-}
-
-static h3_gpu_tensor *f16_2_lora(h3_dit *dit, const char *name, uint64_t rows,
-                          uint64_t columns,
-                          const char *lora_a, const char *lora_b,
-                          char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_f16_from_bf16_lora(dit->weights, dit->gpu, name, 2, shape,
-                                lora_a, lora_b, 64,
-                                error, error_size);
-}
-
-static h3_gpu_tensor *f32_1(h3_dit *dit, const char *name, uint64_t width,
-                         char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return h3_weight_load_f32(dit->weights, dit->gpu, name, 1, shape,
-                              error, error_size);
-}
-
-static h3_gpu_tensor *f32_2(h3_dit *dit, const char *name, uint64_t rows,
-                         uint64_t columns, char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_f32(dit->weights, dit->gpu, name, 2, shape,
-                              error, error_size);
-}
-
-static int copy_layout(h3_dit *dit, const h3_layout *layout,
-                       char *error, size_t error_size) {
-    dit->layout = *layout;
-    dit->layout.segments = NULL;
-    dit->layout.positions = NULL;
-    if (layout->segment_count) {
-        dit->layout.segments = malloc(layout->segment_count *
-                                      sizeof(*layout->segments));
-        if (!dit->layout.segments) goto oom;
-        memcpy(dit->layout.segments, layout->segments,
-               layout->segment_count * sizeof(*layout->segments));
-    }
-    if (layout->seq_len) {
-        dit->layout.positions = malloc(layout->seq_len *
-                                       sizeof(*layout->positions));
-        if (!dit->layout.positions) goto oom;
-        memcpy(dit->layout.positions, layout->positions,
-               layout->seq_len * sizeof(*layout->positions));
-    }
-    return 1;
-oom:
-    fail(error, error_size, "out of memory copying packed H3 layout");
-    h3_layout_free(&dit->layout);
-    return 0;
+    if (dit->use_f16_dit)
+        return h3_weight_load_lora_bf16_to_f16(dit->weights, dit->loras, dit->gpu, name, error, error_size);
+    return h3_weight_load_lora(dit->weights, dit->loras, dit->gpu, name, error, error_size);
 }
 
 static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
                            char *error, size_t error_size) {
-    const h3_layout *layout = &dit->layout;
+    const h3_layout *layout = dit->layout;
     if (!text || !text->values || text->width != TEXT_DIM || !text->tokens ||
         layout->signature[0] != (int)text->tokens ||
         !layout->segments || layout->segment_count < 3 ||
@@ -347,8 +299,7 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
         layout->audio_cond_rows > UINT32_MAX ||
         layout->audio_target_rows > UINT32_MAX ||
         layout->img_target_rows > UINT32_MAX) {
-        fail(error, error_size,
-             "DiT requires a valid contiguous H3 packed layout");
+        fail(error, error_size, "DiT requires a valid contiguous H3 packed layout");
         return 0;
     }
     size_t cursor = 0, text_rows = 0, video_condition = 0;
@@ -544,120 +495,64 @@ static uint32_t token_reduced_parent(const h3_dit *dit, uint32_t full_row) {
 static int load_refiner_block(h3_dit *dit, h3_dit_block *block, const char *prefix,
                       char *error, size_t error_size) {
     char name[160];
-    char lora_a[160];
-    char lora_b[160];
-#define LOAD1_BF16(field, suffix, width) do {                                       \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    block->field = bf16_1(dit, name, width, error, error_size);                    \
-    if (!block->field) return 0;                                                \
+#define LOAD_NATIVE(field, suffix) do {                                             \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                           \
+    block->field = load_native(dit, name, error, error_size);                       \
+    if (!block->field) return 0;                                                    \
 } while (0)
-#define LOAD2_BF16(field, suffix, rows, columns, suffix_a, suffix_b) do {                           \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    if (suffix_a && suffix_a) {                                                                     \
-        snprintf(lora_a, sizeof(lora_a), "%s%s", prefix, suffix_a);                                 \
-        snprintf(lora_b, sizeof(lora_b), "%s%s", prefix, suffix_b);                                 \
-        block->field = bf16_2_lora(dit, name, rows, columns, lora_a, lora_b, error, error_size);    \
-    } else {                                                                                        \
-        block->field = bf16_2(dit, name, rows, columns, error, error_size);                         \
-    }                                                                                               \
-    if (!block->field) return 0;                                                                    \
+#define LOAD(field, suffix) do {                                                    \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                           \
+    block->field = load(dit, name, error, error_size);                              \
+    if (!block->field) return 0;                                                    \
 } while (0)
-#define LOAD1_F16(field, suffix, width) do {                                                        \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    block->field = f16_1(dit, name, width, error, error_size);                                      \
-    if (!block->field) return 0;                                                                    \
+#define LORA(field, suffix) do {                                                    \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                           \
+    block->field = load_lora(dit, name, error, error_size);                         \
+    if (!block->field) return 0;                                                    \
 } while (0)
-#define LOAD2_F16(field, suffix, rows, columns, suffix_a, suffix_b) do {                            \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    if (suffix_a && suffix_a) {                                                                     \
-        snprintf(lora_a, sizeof(lora_a), "%s%s", prefix, suffix_a);                                 \
-        snprintf(lora_b, sizeof(lora_b), "%s%s", prefix, suffix_b);                                 \
-        block->field = f16_2_lora(dit, name, rows, columns, lora_a, lora_b, error, error_size);     \
-    } else {                                                                                        \
-        block->field = f16_2(dit, name, rows, columns, error, error_size);                          \
-    }                                                                                               \
-    if (!block->field) return 0;                                                                    \
-} while (0)
-    LOAD1_BF16(norm1, "norm1.weight", HIDDEN);
-    LOAD1_BF16(norm2, "norm2.weight", HIDDEN);
-    if (dit->use_f16_dit) {
-        LOAD2_F16(qkv, "attn.qkv_proj.weight", INNER * 3, HIDDEN, "attn.qkv_proj.lora_A.weight", "attn.qkv_proj.lora_B.weight");
-        LOAD1_F16(q_norm, "attn.q_norm.weight", HEAD_DIM);
-        LOAD1_F16(k_norm, "attn.k_norm.weight", HEAD_DIM);
-        LOAD2_F16(out, "attn.out_proj.weight", HIDDEN, INNER, "attn.out_proj.lora_A.weight", "attn.out_proj.lora_B.weight");
-        LOAD2_F16(fc1, "mlp.fc1.weight", FFN * 2, HIDDEN, "mlp.fc1.lora_A.weight", "mlp.fc1.lora_B.weight");
-        LOAD2_F16(fc2, "mlp.fc2.weight", HIDDEN, FFN, "mlp.fc2.lora_A.weight", "mlp.fc2.lora_B.weight");
-    } else {
-        LOAD2_BF16(qkv, "attn.qkv_proj.weight", INNER * 3, HIDDEN, "attn.qkv_proj.lora_A.weight", "attn.qkv_proj.lora_B.weight");
-        LOAD1_BF16(q_norm, "attn.q_norm.weight", HEAD_DIM);
-        LOAD1_BF16(k_norm, "attn.k_norm.weight", HEAD_DIM);
-        LOAD2_BF16(out, "attn.out_proj.weight", HIDDEN, INNER, "attn.out_proj.lora_A.weight", "attn.out_proj.lora_B.weight");
-        LOAD2_BF16(fc1, "mlp.fc1.weight", FFN * 2, HIDDEN, "mlp.fc1.lora_A.weight", "mlp.fc1.lora_B.weight");
-        LOAD2_BF16(fc2, "mlp.fc2.weight", HIDDEN, FFN, "mlp.fc2.lora_A.weight", "mlp.fc2.lora_B.weight");
-    }
-#undef LOAD1_BF16
-#undef LOAD2_BF16
+    LOAD_NATIVE(norm1, "norm1.weight");
+    LOAD_NATIVE(norm2, "norm2.weight");
+    LORA(qkv, "attn.qkv_proj.weight");
+    LOAD(q_norm, "attn.q_norm.weight");
+    LOAD(k_norm, "attn.k_norm.weight");
+    LORA(out, "attn.out_proj.weight");
+    LORA(fc1, "mlp.fc1.weight");
+    LORA(fc2, "mlp.fc2.weight");
+#undef LOAD_NATIVE
+#undef LOAD
+#undef LORA
     return 1;
 }
 
 static int load_block(h3_dit *dit, h3_dit_block *block, const char *prefix,
                       char *error, size_t error_size) {
     char name[160];
-    char lora_a[160];
-    char lora_b[160];
-#define LOAD1_BF16(field, suffix, width) do {                                                       \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    block->field = bf16_1(dit, name, width, error, error_size);                                     \
-    if (!block->field) return 0;                                                                    \
+#define LOAD_NATIVE(field, suffix) do {                                             \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                           \
+    block->field = load_native(dit, name, error, error_size);                       \
+    if (!block->field) return 0;                                                    \
 } while (0)
-#define LOAD2_BF16(field, suffix, rows, columns, suffix_a, suffix_b) do {                           \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    if (suffix_a && suffix_a) {                                                                     \
-        snprintf(lora_a, sizeof(lora_a), "%s%s", prefix, suffix_a);                                 \
-        snprintf(lora_b, sizeof(lora_b), "%s%s", prefix, suffix_b);                                 \
-        block->field = bf16_2_lora(dit, name, rows, columns, lora_a, lora_b, error, error_size);    \
-    } else {                                                                                        \
-        block->field = bf16_2(dit, name, rows, columns, error, error_size);                         \
-    }                                                                                               \
-    if (!block->field) return 0;                                                                    \
+#define LOAD(field, suffix) do {                                                    \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                           \
+    block->field = load(dit, name, error, error_size);                              \
+    if (!block->field) return 0;                                                    \
 } while (0)
-#define LOAD1_F16(field, suffix, width) do {                                                        \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    block->field = f16_1(dit, name, width, error, error_size);                                      \
-    if (!block->field) return 0;                                                                    \
+#define LORA(field, suffix) do {                                                    \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                           \
+    block->field = load_lora(dit, name, error, error_size);                         \
+    if (!block->field) return 0;                                                    \
 } while (0)
-#define LOAD2_F16(field, suffix, rows, columns, suffix_a, suffix_b) do {                            \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                                           \
-    if (suffix_a && suffix_a) {                                                                     \
-        snprintf(lora_a, sizeof(lora_a), "%s%s", prefix, suffix_a);                                 \
-        snprintf(lora_b, sizeof(lora_b), "%s%s", prefix, suffix_b);                                 \
-        block->field = f16_2_lora(dit, name, rows, columns, lora_a, lora_b, error, error_size);     \
-    } else {                                                                                        \
-        block->field = f16_2(dit, name, rows, columns, error, error_size);                          \
-    }                                                                                               \
-    if (!block->field) return 0;                                                                    \
-} while (0)
-    LOAD1_BF16(norm1, "norm1.weight", HIDDEN);
-    LOAD1_BF16(norm2, "norm2.weight", HIDDEN);
-    if (dit->use_f16_dit) {
-        LOAD2_F16(qkv, "attn.qkv_proj.weight", INNER * 3, HIDDEN, "attn.qkv_proj.lora_A.weight", "attn.qkv_proj.lora_B.weight");
-        LOAD1_F16(q_norm, "attn.q_norm.weight", HEAD_DIM);
-        LOAD1_F16(k_norm, "attn.k_norm.weight", HEAD_DIM);
-        LOAD2_F16(out, "attn.out_proj.weight", HIDDEN, INNER, "attn.out_proj.lora_A.weight", "attn.out_proj.lora_B.weight");
-        LOAD2_F16(fc1, "mlp.fc1.weight", FFN * 2, HIDDEN, "mlp.fc1.lora_A.weight", "mlp.fc1.lora_B.weight");
-        LOAD2_F16(fc2, "mlp.fc2.weight", HIDDEN, FFN, "mlp.fc2.lora_A.weight", "mlp.fc2.lora_B.weight");
-    } else {
-        LOAD2_BF16(qkv, "attn.qkv_proj.weight", INNER * 3, HIDDEN, "attn.qkv_proj.lora_A.weight", "attn.qkv_proj.lora_B.weight");
-        LOAD1_BF16(q_norm, "attn.q_norm.weight", HEAD_DIM);
-        LOAD1_BF16(k_norm, "attn.k_norm.weight", HEAD_DIM);
-        LOAD2_BF16(out, "attn.out_proj.weight", HIDDEN, INNER, "attn.out_proj.lora_A.weight", "attn.out_proj.lora_B.weight");
-        LOAD2_BF16(fc1, "mlp.fc1.weight", FFN * 2, HIDDEN, "mlp.fc1.lora_A.weight", "mlp.fc1.lora_B.weight");
-        LOAD2_BF16(fc2, "mlp.fc2.weight", HIDDEN, FFN, "mlp.fc2.lora_A.weight", "mlp.fc2.lora_B.weight");
-    }
-#undef LOAD1_BF16
-#undef LOAD2_BF16
-#undef LOAD1_F16
-#undef LOAD2_F16
+    LOAD_NATIVE(norm1, "norm1.weight");
+    LOAD_NATIVE(norm2, "norm2.weight");
+    LORA(qkv, "attn.qkv_proj.weight");
+    LOAD(q_norm, "attn.q_norm.weight");
+    LOAD(k_norm, "attn.k_norm.weight");
+    LORA(out, "attn.out_proj.weight");
+    LORA(fc1, "mlp.fc1.weight");
+    LORA(fc2, "mlp.fc2.weight");
+#undef LOAD_NATIVE
+#undef LOAD
+#undef LORA
     return 1;
 }
 
@@ -665,27 +560,22 @@ static int load_block_norms(h3_dit *dit, h3_dit_block *block,
                             const char *prefix,
                             char *error, size_t error_size) {
     char name[160];
-#define LOAD1_BF16(field, suffix, width) do {                                       \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    block->field = bf16_1(dit, name, width, error, error_size);                    \
-    if (!block->field) return 0;                                                \
+#define LOAD_NATIVE(field, suffix) do {                         \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);       \
+    block->field = load_native(dit, name, error, error_size);   \
+    if (!block->field) return 0;                                \
 } while (0)
-#define LOAD1_F16(field, suffix, width) do {                                       \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    block->field = f16_1(dit, name, width, error, error_size);                    \
-    if (!block->field) return 0;                                                \
+#define LOAD(field, suffix) do {                                \
+    snprintf(name, sizeof(name), "%s%s", prefix, suffix);       \
+    block->field = load(dit, name, error, error_size);          \
+    if (!block->field) return 0;                                \
 } while (0)
-    LOAD1_BF16(norm1, "norm1.weight", HIDDEN);
-    LOAD1_BF16(norm2, "norm2.weight", HIDDEN);
-    if (dit->use_f16_dit) {
-        LOAD1_F16(q_norm, "attn.q_norm.weight", HEAD_DIM);
-        LOAD1_F16(k_norm, "attn.k_norm.weight", HEAD_DIM);
-    } else {
-        LOAD1_BF16(q_norm, "attn.q_norm.weight", HEAD_DIM);
-        LOAD1_BF16(k_norm, "attn.k_norm.weight", HEAD_DIM);
-    }
-#undef LOAD1_BF16
-#undef LOAD1_F16
+    LOAD_NATIVE(norm1, "norm1.weight");
+    LOAD_NATIVE(norm2, "norm2.weight");
+    LOAD(q_norm, "attn.q_norm.weight");
+    LOAD(k_norm, "attn.k_norm.weight");
+#undef LOAD_NATIVE
+#undef LOAD
     return 1;
 }
 
@@ -717,18 +607,17 @@ static double stream_now(void) {
 static int compare_stream_sources(const void *left, const void *right) {
     const h3_dit_stream_source *a = left;
     const h3_dit_stream_source *b = right;
-    int path = strcmp(a->path, b->path);
+    int path = strcmp(a->weight.path, b->weight.path);
     if (path) return path;
-    if (a->file_offset < b->file_offset) return -1;
-    return a->file_offset > b->file_offset;
+    if (a->weight.file_offset < b->weight.file_offset) return -1;
+    return a->weight.file_offset > b->weight.file_offset;
 }
 
 static int prepare_stream_source(h3_dit *dit,
                                  h3_dit_stream_source *source,
-                                 const char *name, h3_dtype dtype,
-                                 uint64_t rows, uint64_t columns, unsigned field,
+                                 const char *name, unsigned field,
                                  char *error, size_t error_size) {
-    source->path = NULL;
+    //source->path = NULL;
     const h3_st_header *header = NULL;
     const h3_st_tensor *tensor = h3_weight_find(dit->weights, name, &header);
     if (!tensor) {
@@ -736,17 +625,45 @@ static int prepare_stream_source(h3_dit *dit,
              name);
         return 0;
     }
-    if (!header || tensor->dtype != dtype || tensor->ndim != 2 ||
-        tensor->shape[0] != rows || tensor->shape[1] != columns ||
-        rows > SIZE_MAX / columns) {
+    uint64_t rows = tensor->shape[0];
+    uint64_t cols = tensor->shape[1];
+    if (!header || tensor->ndim != 2 || rows > SIZE_MAX / cols) {
         fail(error, error_size, "streaming weight has the wrong schema: %s",
              name);
         return 0;
     }
-    source->path = header->path;
-    source->file_offset = tensor->file_offset;
-    source->elements = (size_t)(rows * columns);
     source->field = field;
+    source->weight.path = header->path;
+    source->weight.file_offset = tensor->file_offset;
+    source->weight.rows = rows;
+    source->weight.cols = cols;
+
+    if (!dit->loras[0]) return 1;
+    const char *lora_a = h3_extension_replace(name, ".weight", ".lora_A.weight");
+    const char *lora_b = h3_extension_replace(name, ".weight", ".lora_B.weight");
+    if (!lora_a || !lora_b) goto end;
+    const int LORA_MAX = 8;
+    for (int i=0; i<LORA_MAX; i++) {
+        source->lora_a[i].path = NULL;
+        source->lora_b[i].path = NULL;
+        const h3_weight_store *lora_store = dit->loras[i];
+        if (!lora_store) goto end;
+        tensor = h3_weight_find(lora_store, lora_a, &header);
+        if (!tensor) goto end;
+        source->lora_a[i].path = header->path;
+        source->lora_a[i].file_offset = tensor->file_offset;
+        source->lora_a[i].rows = tensor->shape[0];
+        source->lora_a[i].cols = tensor->shape[1];
+        tensor = h3_weight_find(lora_store, lora_a, &header);
+        if (!tensor) goto end;
+        source->lora_b[i].path = header->path;
+        source->lora_b[i].file_offset = tensor->file_offset;
+        source->lora_b[i].rows = tensor->shape[0];
+        source->lora_b[i].cols = tensor->shape[1];
+    }
+end:
+    free((void *)lora_a);
+    free((void *)lora_b);
     return 1;
 }
 
@@ -755,43 +672,16 @@ static int prepare_stream_layer(h3_dit *dit, unsigned layer,
                                 char *error, size_t error_size) {
     char name[160];
     h3_dit_stream_layer *stream = &dit->stream_layers[layer];
-#define SOURCE_F16(index, suffix, rows, columns, field, suffix_a, suffix_b) do {    \
-    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix);                    \
-    if (!prepare_stream_source(dit, &stream->sources[index], name, H3_DTYPE_F16,    \
-                               rows, columns, field, error, error_size))            \
-        return 0;                                                                   \
-    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix_a);                  \
-    prepare_stream_source(dit, &stream->lora_a[index], name, H3_DTYPE_F16,          \
-                               rows, columns, field, error, error_size);            \
-    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix_b);                  \
-    prepare_stream_source(dit, &stream->lora_b[index], name, H3_DTYPE_F16,          \
-                               rows, columns, field, error, error_size);            \
+#define SOURCE(index, field, suffix) do {                \
+    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix);                                \
+    if (!prepare_stream_source(dit, &stream->sources[index], name, field, error, error_size))   \
+        return 0;                                                                               \
 } while (0)
-#define SOURCE_BF16(index, suffix, rows, columns, field, suffix_a, suffix_b) do {   \
-    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix);                    \
-    if (!prepare_stream_source(dit, &stream->sources[index], name, H3_DTYPE_BF16,   \
-                               rows, columns, field, error, error_size))            \
-        return 0;                                                                   \
-    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix_a);                  \
-    prepare_stream_source(dit, &stream->lora_a[index], name, H3_DTYPE_BF16,         \
-                               rows, columns, field, error, error_size);            \
-    snprintf(name, sizeof(name), "blocks.%u.%s", layer, suffix_b);                  \
-    prepare_stream_source(dit, &stream->lora_b[index], name, H3_DTYPE_BF16,         \
-                               rows, columns, field, error, error_size);            \
-} while (0)
-    if (dit->use_f16_dit) {
-        SOURCE_F16(0, "attn.qkv_proj.weight", INNER * 3, HIDDEN, STREAM_QKV, "attn.qkv_proj.lora_A.weight", "attn.qkv_proj.lora_B.weight");
-        SOURCE_F16(1, "attn.out_proj.weight", HIDDEN, INNER, STREAM_OUT, "attn.out_proj.lora_A.weight", "attn.out_proj.lora_B.weight");
-        SOURCE_F16(2, "mlp.fc1.weight", FFN * 2, HIDDEN, STREAM_FC1, "mlp.fc1.lora_A.weight", "mlp.fc1.lora_B.weight");
-        SOURCE_F16(3, "mlp.fc2.weight", HIDDEN, FFN, STREAM_FC2, "mlp.fc2.lora_A.weight", "mlp.fc2.lora_B.weight");
-    } else {
-        SOURCE_BF16(0, "attn.qkv_proj.weight", INNER * 3, HIDDEN, STREAM_QKV, "attn.qkv_proj.lora_A.weight", "attn.qkv_proj.lora_B.weight");
-        SOURCE_BF16(1, "attn.out_proj.weight", HIDDEN, INNER, STREAM_OUT, "attn.out_proj.lora_A.weight", "attn.out_proj.lora_B.weight");
-        SOURCE_BF16(2, "mlp.fc1.weight", FFN * 2, HIDDEN, STREAM_FC1, "mlp.fc1.lora_A.weight", "mlp.fc1.lora_B.weight");
-        SOURCE_BF16(3, "mlp.fc2.weight", HIDDEN, FFN, STREAM_FC2, "mlp.fc2.lora_A.weight", "mlp.fc2.lora_B.weight");
-    }
-#undef SOURCE_F16
-#undef SOURCE_BF16
+    SOURCE(0, STREAM_QKV, "attn.qkv_proj.weight");
+    SOURCE(1, STREAM_OUT, "attn.out_proj.weight");
+    SOURCE(2, STREAM_FC1, "mlp.fc1.weight");
+    SOURCE(3, STREAM_FC2, "mlp.fc2.weight");
+#undef SOURCE
     qsort(stream->sources, STREAM_MATRICES, sizeof(stream->sources[0]),
           compare_stream_sources);
     return 1;
@@ -799,31 +689,69 @@ static int prepare_stream_layer(h3_dit *dit, unsigned layer,
 
 static int allocate_stream_slot(h3_dit *dit, h3_dit_block *slot,
                                 char *error, size_t error_size) {
-    if (dit->use_f16_dit) {
-        slot->qkv = h3_gpu_tensor_new(dit->gpu, (size_t)INNER * 3 * HIDDEN, H3_GPU_F16);
-        slot->out = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * INNER, H3_GPU_F16);
-        slot->fc1 = h3_gpu_tensor_new(dit->gpu, (size_t)FFN * 2 * HIDDEN, H3_GPU_F16);
-        slot->fc2 = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * FFN, H3_GPU_F16);
-    } else {
-        slot->qkv = h3_gpu_tensor_new(dit->gpu, (size_t)INNER * 3 * HIDDEN, H3_GPU_BF16);
-        slot->out = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * INNER, H3_GPU_BF16);
-        slot->fc1 = h3_gpu_tensor_new(dit->gpu, (size_t)FFN * 2 * HIDDEN, H3_GPU_BF16);
-        slot->fc2 = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * FFN, H3_GPU_BF16);
-    }
+    h3_gpu_dtype dtype = dit->use_f16_dit ? H3_GPU_F16 : H3_GPU_BF16;
+    slot->qkv = h3_gpu_tensor_new(dit->gpu, (size_t)INNER * 3 * HIDDEN, dtype);
+    slot->out = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * INNER, dtype);
+    slot->fc1 = h3_gpu_tensor_new(dit->gpu, (size_t)FFN * 2 * HIDDEN, dtype);
+    slot->fc2 = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * FFN, dtype);
     if (!slot->qkv || !slot->out || !slot->fc1 || !slot->fc2) {
-        fail(error, error_size, "cannot allocate BF16 SSD layer slot: %s",
+        fail(error, error_size, "cannot allocate stream layer slot: %s",
+             h3_gpu_error(dit->gpu));
+        return 0;
+    }
+    // Allocate enough space to hold the lora with the highest rank
+    if (!dit->loras[0]) return 1;
+    size_t rank[] = { 1, 1, 1, 1 };
+    for (int i = 0; i < H3_MAX_LORAS; i++) {
+        h3_weight_store *lora_store = dit->loras[i];
+        if (!lora_store) break;
+        for (int j = 0; j < STREAM_MATRICES; j++) {
+            uint32_t rank_i_j = (uint32_t)dit->stream_layers[0].sources[j].lora_a[i].rows;
+            rank[j] = rank[j] > rank_i_j ? rank[j] : rank_i_j;
+        }
+    }
+    slot->lora.qkv_a = h3_gpu_tensor_new(dit->gpu, (size_t)rank[STREAM_QKV] * HIDDEN, dtype);
+    slot->lora.qkv_b = h3_gpu_tensor_new(dit->gpu, (size_t)INNER * 3 * rank[STREAM_QKV], dtype);
+    slot->lora.out_a = h3_gpu_tensor_new(dit->gpu, (size_t)rank[STREAM_OUT] * INNER, dtype);
+    slot->lora.out_b = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * rank[STREAM_OUT], dtype);
+    slot->lora.fc1_a = h3_gpu_tensor_new(dit->gpu, (size_t)rank[STREAM_FC1] * HIDDEN, dtype);
+    slot->lora.fc1_b = h3_gpu_tensor_new(dit->gpu, (size_t)FFN * 2 * rank[STREAM_FC1], dtype);
+    slot->lora.fc2_a = h3_gpu_tensor_new(dit->gpu, (size_t)rank[STREAM_FC2] * FFN, dtype);
+    slot->lora.fc2_b = h3_gpu_tensor_new(dit->gpu, (size_t)HIDDEN * rank[STREAM_FC2], dtype);
+    if (!slot->lora.qkv_a || !slot->lora.qkv_b || !slot->lora.out_a || !slot->lora.out_b ||
+        !slot->lora.fc1_a || !slot->lora.fc1_b || !slot->lora.fc2_a || !slot->lora.fc2_b) {
+        fail(error, error_size, "cannot allocate stream layer slot: %s",
              h3_gpu_error(dit->gpu));
         return 0;
     }
     return 1;
 }
 
-static h3_gpu_tensor *stream_slot_target(h3_dit_block *slot,
-                                         unsigned field) {
-    if (field == STREAM_QKV) return slot->qkv;
-    if (field == STREAM_OUT) return slot->out;
-    if (field == STREAM_FC1) return slot->fc1;
-    if (field == STREAM_FC2) return slot->fc2;
+typedef enum {
+    STREAM_TYPE_WEIGHT = 0,
+    STREAM_TYPE_LORA_A,
+    STREAM_TYPE_LORA_B,
+} stream_slot_type;
+
+static h3_gpu_tensor *stream_slot_target(h3_dit_block *slot, unsigned field, stream_slot_type type) {
+    if (type == STREAM_TYPE_WEIGHT) {
+        if (field == STREAM_QKV) return slot->qkv;
+        if (field == STREAM_OUT) return slot->out;
+        if (field == STREAM_FC1) return slot->fc1;
+        if (field == STREAM_FC2) return slot->fc2;
+    }
+    if (type == STREAM_TYPE_LORA_A) {
+        if (field == STREAM_QKV) return slot->lora.qkv_a;
+        if (field == STREAM_OUT) return slot->lora.out_a;
+        if (field == STREAM_FC1) return slot->lora.fc1_a;
+        if (field == STREAM_FC2) return slot->lora.fc2_a;
+    }
+    if (type == STREAM_TYPE_LORA_B) {
+        if (field == STREAM_QKV) return slot->lora.qkv_b;
+        if (field == STREAM_OUT) return slot->lora.out_b;
+        if (field == STREAM_FC1) return slot->lora.fc1_b;
+        if (field == STREAM_FC2) return slot->lora.fc2_b;
+    }
     return NULL;
 }
 
@@ -846,17 +774,54 @@ static int read_stream_layer(h3_dit_stream_job *job) {
     job->error[0] = '\0';
     for (unsigned index = 0; index < STREAM_MATRICES; index++) {
         const h3_dit_stream_source *source = &layer->sources[index];
-        h3_gpu_tensor *target = stream_slot_target(slot, source->field);
-        if (!target || !h3_gpu_tensor_stream_file_bf16(
-                target, source->path, source->file_offset, source->elements,
-                job->error, sizeof(job->error))) {
-            if (!job->error[0])
-                snprintf(job->error, sizeof(job->error),
-                         "invalid BF16 streaming destination");
+        h3_gpu_tensor *tensor = stream_slot_target(slot, source->field, STREAM_TYPE_WEIGHT);
+        size_t elements = (size_t)(source->weight.rows * source->weight.cols);
+        if (!tensor ||
+            !h3_gpu_tensor_stream_file(tensor, source->weight.path,
+                                       source->weight.file_offset, elements,
+                                       job->error, sizeof(job->error))) {
+            if (!job->error[0]) snprintf(job->error, sizeof(job->error), "invalid stream dest");
             job->ok = 0;
             break;
         }
-        job->bytes += (uint64_t)source->elements * sizeof(uint16_t);
+        h3_dit *dit = job->dit;
+        h3_gpu *gpu = dit->gpu;
+        int use_f16_dit = dit->use_f16_dit;
+        if (dit->loras[0]) {
+            const int LORA_MAX = 8;
+            for (int i=0; i<LORA_MAX; i++) {
+                if (!source->lora_a[i].path || !source->lora_b[i].path) break;
+                size_t rank = source->lora_a[i].rows;
+                size_t elements_lora_a = (size_t)rank * source->weight.cols;
+                size_t elements_lora_b = (size_t)source->weight.rows * rank;
+                h3_gpu_tensor *lora_a = stream_slot_target(slot, source->field, STREAM_TYPE_LORA_A);
+                h3_gpu_tensor *lora_b = stream_slot_target(slot, source->field, STREAM_TYPE_LORA_B);
+                if (!h3_gpu_tensor_stream_file(lora_a, source->lora_a[i].path,
+                                               source->lora_a[i].file_offset, elements_lora_a,
+                                               job->error, sizeof(job->error)) ||
+                    !h3_gpu_tensor_stream_file(lora_b, source->lora_b[i].path,
+                                               source->lora_b[i].file_offset, elements_lora_b,
+                                               job->error, sizeof(job->error))) {
+                    if (!job->error[0]) snprintf(job->error, sizeof(job->error), "invalid stream dest (lora)");
+                    job->ok = 0;
+                    break;
+                }
+                h3_gpu_begin(gpu);
+                if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, tensor, (uint32_t)elements);
+                if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, lora_a, (uint32_t)elements_lora_a);
+                if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, lora_b, (uint32_t)elements_lora_b);
+                h3_gpu_lora(gpu, tensor, lora_b, lora_a, (uint32_t)source->weight.rows, (uint32_t)rank, (uint32_t)source->weight.cols);
+                h3_gpu_submit(gpu);
+                size_t lora_elements = elements_lora_a + elements_lora_b;
+                job->bytes += (uint64_t)lora_elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
+            }
+            job->bytes += (uint64_t)elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
+        } else {
+            h3_gpu_begin(gpu);
+            if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, tensor, (uint32_t)elements);
+            h3_gpu_submit(gpu);
+            job->bytes += (uint64_t)elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
+        }
     }
     job->seconds = stream_now() - started;
     return job->ok;
@@ -940,71 +905,53 @@ static int run_refiner_block(h3_dit *dit, const h3_dit_block *weight,
                              h3_gpu_tensor *hidden, h3_gpu_tensor *norm,
                              h3_gpu_tensor *qkv, h3_gpu_tensor *query,
                              h3_gpu_tensor *key, h3_gpu_tensor *value,
-                             h3_gpu_tensor *heads, h3_gpu_tensor *branch,
-                             h3_gpu_tensor *fc1, h3_gpu_tensor *activated,
+                             h3_gpu_tensor *branch,
                              char *error, size_t error_size) {
     uint32_t rows = dit->text_rows;
 #define OP(call, label) do {                                                    \
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
+    OP(h3_gpu_rms_norm(dit->gpu, norm, hidden, weight->norm1, rows, HIDDEN, 1e-5f),
+        "refiner attention norm");
     if (dit->use_f16_dit) {
-        OP(h3_gpu_rms_norm_bf16(dit->gpu, norm, hidden, weight->norm1, rows, HIDDEN, 1e-5f),
-            "refiner f16 attention norm");
-        OP(h3_gpu_grouped_qkv_linear_rope_f16(dit->gpu, query, key, value, qkv,
-                                            norm, weight->qkv, weight->q_norm, weight->k_norm,
-                                            weight->q_norm, weight->k_norm,
-                                            rows, HIDDEN, HEADS, HEAD_DIM, 0, 1e-5f),
-            "refiner f16 QKV/norm/RoPE");
-        OP(h3_gpu_sdpa_f16(dit->gpu, qkv, query, key, value, rows, HEADS,
-                            HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-            "refiner f16 attention");
-        OP(h3_gpu_linear_f16_scale_64(dit->gpu, branch, qkv, weight->out, NULL, rows,
-                                    INNER, HIDDEN),
-            "refiner f16 attention output scale 64");
-        OP(h3_gpu_add_bf16(dit->gpu, hidden, hidden, branch, rows * HIDDEN),
-           "refiner f16 attention residual");
-        OP(h3_gpu_rms_norm_bf16(dit->gpu, norm, hidden, weight->norm2, rows,
-                                 HIDDEN, 1e-5f),
-            "refiner f16 MLP norm");
-        OP(h3_gpu_mlp_f16_scale_256(dit->gpu, branch, norm,
-            weight->fc1, weight->fc2, rows, HIDDEN, FFN, HIDDEN),
-            "refiner f16 fused MLP scale 256");
-        OP(h3_gpu_add_bf16(dit->gpu, hidden, hidden, branch, rows * HIDDEN),
-           "refiner f16 MLP residual");
-    } else {
-        OP(h3_gpu_rms_norm_bf16(dit->gpu, norm, hidden, weight->norm1, rows,
-                                 HIDDEN, 1e-5f),
-            "refiner attention norm");
-        OP(h3_gpu_linear_bf16(dit->gpu, qkv, norm, weight->qkv, NULL, rows,
-                               HIDDEN, INNER * 3),
-            "refiner QKV");
-        OP(h3_gpu_grouped_qkv_rope_bf16(
-                                 dit->gpu, query, key, value, qkv, weight->q_norm, weight->k_norm,
-                                 weight->q_norm, weight->q_norm,
-                                 rows, HEADS, HEAD_DIM, 0, 1e-5f),
-           "refiner QK norm");
-        OP(h3_gpu_sdpa_bf16(dit->gpu, heads, query, key, value, rows, HEADS,
-                             HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-           "refiner attention");
-        OP(h3_gpu_linear_bf16(dit->gpu, branch, heads, weight->out, NULL, rows,
-                               INNER, HIDDEN),
-            "refiner attention output");
-        OP(h3_gpu_add_bf16(dit->gpu, hidden, hidden, branch, rows * HIDDEN),
-           "refiner attention residual");
-        OP(h3_gpu_rms_norm_bf16(dit->gpu, norm, hidden, weight->norm2, rows,
-                                 HIDDEN, 1e-5f),
-            "refiner MLP norm");
-        OP(h3_gpu_linear_bf16(dit->gpu, fc1, norm, weight->fc1, NULL, rows,
-                               HIDDEN, FFN * 2),
-            "refiner MLP input");
-        OP(h3_gpu_swiglu_bf16(dit->gpu, activated, fc1, rows, FFN),
-           "refiner SwiGLU");
-        OP(h3_gpu_linear_bf16(dit->gpu, branch, activated, weight->fc2, NULL,
-                               rows, FFN, HIDDEN),
-            "refiner MLP output");
-        OP(h3_gpu_add_bf16(dit->gpu, hidden, hidden, branch, rows * HIDDEN),
-           "refiner MLP residual");
+        OP(h3_gpu_cast_bf16_to_f16_inplace(dit->gpu, norm, rows * HIDDEN),
+        "refiner cast norm f16");
     }
+    OP(h3_gpu_grouped_qkv_linear_rope(dit->gpu, query, key, value, qkv,
+                                        norm, weight->qkv, weight->q_norm, weight->k_norm,
+                                        weight->q_norm, weight->k_norm,
+                                        rows, HIDDEN, HEADS, HEAD_DIM, 0, 1e-5f),
+        "refiner QKV/norm/RoPE");
+    OP(h3_gpu_sdpa(dit->gpu, qkv, query, key, value,
+                   rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+        "refiner attention");
+    if (dit->use_f16_dit) {
+        OP(h3_gpu_tensor_set_dtype(norm, H3_GPU_BF16),
+        "refiner set norm bf16");
+        OP(h3_gpu_linear_f16_scale_64(dit->gpu, branch, qkv, weight->out, NULL,
+                                      rows, INNER, HIDDEN),
+        "refiner attention output (scale 64)");
+    } else {
+        OP(h3_gpu_linear(dit->gpu, branch, qkv, weight->out, NULL,
+                         rows, INNER, HIDDEN),
+        "refiner attention output");
+    }
+    OP(h3_gpu_add(dit->gpu, hidden, hidden, branch, rows * HIDDEN),
+        "refiner attention residual");
+    OP(h3_gpu_rms_norm(dit->gpu, norm, hidden, weight->norm2, rows,
+                                HIDDEN, 1e-5f),
+        "refiner MLP norm");
+    if (dit->use_f16_dit) {
+        OP(h3_gpu_mlp_f16_scale_256(dit->gpu, branch, norm, weight->fc1, weight->fc2,
+                                    rows, HIDDEN, FFN, HIDDEN),
+        "refiner fused MLP (scale 256)");
+    } else {
+        OP(h3_gpu_mlp(dit->gpu, branch, norm, weight->fc1, weight->fc2,
+                      rows, HIDDEN, FFN, HIDDEN),
+        "refiner fused MLP");
+    }
+    OP(h3_gpu_add(dit->gpu, hidden, hidden, branch, rows * HIDDEN),
+        "refiner MLP residual");
 #undef OP
     return 1;
 }
@@ -1013,46 +960,29 @@ static int refine_text(h3_dit *dit, const h3_text_embedding *text,
                        char *error, size_t error_size) {
     h3_gpu_tensor *source = h3_gpu_tensor_load(
         dit->gpu, text->values, text->tokens * TEXT_DIM, H3_GPU_BF16);
-    h3_gpu_tensor *condition_w = bf16_2(dit, "condition_proj.weight", HIDDEN,
-                                     TEXT_DIM, error, error_size);
-    h3_gpu_tensor *condition_b = bf16_1(dit, "condition_proj.bias", HIDDEN,
-                                     error, error_size);
+    h3_gpu_tensor *condition_w = load_native(dit, "condition_proj.weight", error, error_size);
+    h3_gpu_tensor *condition_b = load_native(dit, "condition_proj.bias", error, error_size);
     h3_dit_block refiner[2];
     memset(refiner, 0, sizeof(refiner));
     h3_gpu_tensor *final_norm = NULL;
-    h3_gpu_tensor *norm = NULL, *qkv = NULL, *query = NULL, *key = NULL;
-    h3_gpu_tensor *value = NULL, *heads = NULL, *branch = NULL, *fc1 = NULL;
-    h3_gpu_tensor *activated = NULL;
+    h3_gpu_tensor *norm = NULL, *branch = NULL, *qkv = NULL;
+    h3_gpu_tensor *query = NULL, *key = NULL, *value = NULL;
     int ok = source && condition_w && condition_b &&
-        load_refiner_block(dit, &refiner[0], "token_refiner.blocks.0.",
-                   error, error_size) &&
-        load_refiner_block(dit, &refiner[1], "token_refiner.blocks.1.",
-                   error, error_size);
-    if (ok) final_norm = bf16_1(dit, "token_refiner.final_norm.weight", HIDDEN,
-                             error, error_size);
+        load_refiner_block(dit, &refiner[0], "token_refiner.blocks.0.", error, error_size) &&
+        load_refiner_block(dit, &refiner[1], "token_refiner.blocks.1.", error, error_size);
+    if (ok) final_norm = load_native(dit, "token_refiner.final_norm.weight", error, error_size);
     size_t rows = dit->text_rows;
     if (ok && final_norm) {
+        h3_gpu_dtype dtype = dit->use_f16_dit ? H3_GPU_F16 : H3_GPU_BF16;
         dit->refined_text = h3_gpu_tensor_new(dit->gpu, rows * HIDDEN, H3_GPU_BF16);
         norm = h3_gpu_tensor_new(dit->gpu, rows * HIDDEN, H3_GPU_BF16);
         branch = h3_gpu_tensor_new(dit->gpu, rows * HIDDEN, H3_GPU_BF16);
-        if (dit->use_f16_dit) {
-            qkv = h3_gpu_tensor_new(dit->gpu, rows * INNER * 3, H3_GPU_F16);
-            query = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_F16);
-            key = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_F16);
-            value = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_F16);
-            // heads is aliased to qkv
-            ok = dit->refined_text && norm && qkv && query && key && value && branch;
-        } else {
-            qkv = h3_gpu_tensor_new(dit->gpu, rows * INNER * 3, H3_GPU_BF16);
-            query = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_BF16);
-            key = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_BF16);
-            value = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_BF16);
-            heads = h3_gpu_tensor_new(dit->gpu, rows * INNER, H3_GPU_BF16);
-            fc1 = h3_gpu_tensor_new(dit->gpu, rows * FFN * 2, H3_GPU_BF16);
-            activated = h3_gpu_tensor_new(dit->gpu, rows * FFN, H3_GPU_BF16);
-            ok = dit->refined_text && norm && qkv && query && key && value &&
-                 heads && branch && fc1 && activated;
-        }
+        qkv = h3_gpu_tensor_new(dit->gpu, rows * INNER * 3, dtype);
+        query = h3_gpu_tensor_new(dit->gpu, rows * INNER, dtype);
+        key = h3_gpu_tensor_new(dit->gpu, rows * INNER, dtype);
+        value = h3_gpu_tensor_new(dit->gpu, rows * INNER, dtype);
+        // heads is aliased to qkv
+        ok = dit->refined_text && norm && qkv && query && key && value && branch;
     }
     if (!ok) {
         if (!error || !*error)
@@ -1062,17 +992,17 @@ static int refine_text(h3_dit *dit, const h3_text_embedding *text,
     }
     ok = gpu_op(dit, h3_gpu_begin(dit->gpu), error, error_size,
                 "begin token refinement") &&
-         gpu_op(dit, h3_gpu_linear_bf16(
+         gpu_op(dit, h3_gpu_linear(
              dit->gpu, dit->refined_text, source, condition_w, condition_b,
              dit->text_rows, TEXT_DIM, HIDDEN), error, error_size,
              "condition projection") &&
          run_refiner_block(dit, &refiner[0], dit->refined_text, norm, qkv,
-             query, key, value, heads, branch, fc1, activated,
+             query, key, value, branch,
              error, error_size) &&
          run_refiner_block(dit, &refiner[1], dit->refined_text, norm, qkv,
-             query, key, value, heads, branch, fc1, activated,
+             query, key, value, branch,
              error, error_size) &&
-         gpu_op(dit, h3_gpu_rms_norm_bf16(
+         gpu_op(dit, h3_gpu_rms_norm(
              dit->gpu, dit->refined_text, dit->refined_text, final_norm,
              dit->text_rows, HIDDEN, 1e-5f), error, error_size,
              "refiner final norm") &&
@@ -1090,19 +1020,15 @@ cleanup:
     free_tensor(&query);
     free_tensor(&key);
     free_tensor(&value);
-    free_tensor(&heads);
     free_tensor(&branch);
-    free_tensor(&fc1);
-    free_tensor(&activated);
     return ok;
 }
 
 static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
-    h3_gpu_tensor *inverse_tensor = f32_1(dit, "rope.inv_freq", ROPE_FREQS,
-                                       error, error_size);
+    h3_gpu_tensor *inverse_tensor = load(dit, "rope.inv_freq", error, error_size);
     float inverse[ROPE_FREQS];
     if (!inverse_tensor ||
-        !h3_gpu_tensor_read_f32(inverse_tensor, inverse, ROPE_FREQS)) {
+        !h3_gpu_tensor_read(inverse_tensor, inverse, ROPE_FREQS)) {
         free_tensor(&inverse_tensor);
         if (!error || !*error) fail(error, error_size, "cannot read RoPE frequencies");
         return 0;
@@ -1128,9 +1054,9 @@ static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
         return 0;
     }
     for (uint32_t row = 0; row < dit->sequence; row++) {
-        float axes[] = {(float)dit->layout.positions[row].t,
-                        (float)dit->layout.positions[row].h * spatial_scale,
-                        (float)dit->layout.positions[row].w * spatial_scale};
+        float axes[] = {(float)dit->layout->positions[row].t,
+                        (float)dit->layout->positions[row].h * spatial_scale,
+                        (float)dit->layout->positions[row].w * spatial_scale};
         for (uint32_t axis = 0; axis < 3; axis++) {
             for (uint32_t frequency = 0; frequency < ROPE_FREQS; frequency++) {
                 size_t index = (size_t)row * ROPE_HALF +
@@ -1145,12 +1071,12 @@ static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
         uint32_t first, second;
         token_pool_sources(dit, row, &first, &second);
         float axes[] = {
-            (float)((dit->layout.positions[first].t +
-                     dit->layout.positions[second].t) * 0.5),
-            (float)((dit->layout.positions[first].h +
-                     dit->layout.positions[second].h) * 0.5) * spatial_scale,
-            (float)((dit->layout.positions[first].w +
-                     dit->layout.positions[second].w) * 0.5) * spatial_scale
+            (float)((dit->layout->positions[first].t +
+                     dit->layout->positions[second].t) * 0.5),
+            (float)((dit->layout->positions[first].h +
+                     dit->layout->positions[second].h) * 0.5) * spatial_scale,
+            (float)((dit->layout->positions[first].w +
+                     dit->layout->positions[second].w) * 0.5) * spatial_scale
         };
         for (uint32_t axis = 0; axis < 3; axis++) {
             for (uint32_t frequency = 0; frequency < ROPE_FREQS; frequency++) {
@@ -1172,24 +1098,12 @@ static int prepare_rope(h3_dit *dit, char *error, size_t error_size) {
     free(sines);
     free(reduced_cosines);
     free(reduced_sines);
-    if (dit->use_f16_dit) {
-        dit->rope_cos = h3_gpu_tensor_new(dit->gpu, count, H3_GPU_F16);
-        dit->rope_sin = h3_gpu_tensor_new(dit->gpu, count, H3_GPU_F16);
-        if (reduced_count) {
-            dit->reduced_rope_cos = h3_gpu_tensor_new(
-                dit->gpu, reduced_count, H3_GPU_F16);
-            dit->reduced_rope_sin = h3_gpu_tensor_new(
-                dit->gpu, reduced_count, H3_GPU_F16);
-        }
-    } else {
-        dit->rope_cos = h3_gpu_tensor_new(dit->gpu, count, H3_GPU_BF16);
-        dit->rope_sin = h3_gpu_tensor_new(dit->gpu, count, H3_GPU_BF16);
-        if (reduced_count) {
-            dit->reduced_rope_cos = h3_gpu_tensor_new(
-                dit->gpu, reduced_count, H3_GPU_BF16);
-            dit->reduced_rope_sin = h3_gpu_tensor_new(
-                dit->gpu, reduced_count, H3_GPU_BF16);
-        }
+    h3_gpu_dtype dtype = dit->use_f16_dit ? H3_GPU_F16 : H3_GPU_BF16;
+    dit->rope_cos = h3_gpu_tensor_new(dit->gpu, count, dtype);
+    dit->rope_sin = h3_gpu_tensor_new(dit->gpu, count, dtype);
+    if (reduced_count) {
+        dit->reduced_rope_cos = h3_gpu_tensor_new(dit->gpu, reduced_count, dtype);
+        dit->reduced_rope_sin = h3_gpu_tensor_new(dit->gpu, reduced_count, dtype);
     }
     int ok = cos_f32 && sin_f32 && dit->rope_cos && dit->rope_sin &&
         (!reduced_count || (reduced_cos_f32 && reduced_sin_f32 &&
@@ -1259,7 +1173,7 @@ static int prepare_maps(h3_dit *dit, const h3_text_embedding *text,
         return 0;
     }
     for (int step = 0; step < steps; step++) {
-        if (!h3_dit_schedule_row_map(dit->schedule, step, &dit->layout,
+        if (!h3_dit_schedule_row_map(dit->schedule, step, dit->layout,
                                      text->tags, text->tokens, rows,
                                      dit->sequence)) {
             fail(error, error_size, "cannot construct modulation row map");
@@ -1312,17 +1226,17 @@ static void free_maps(h3_dit *dit) {
         h3_gpu_tensor_free(dit->final_audio_maps[step]);
     if (dit->final_video_maps) for (int step = 0; step < steps; step++)
         h3_gpu_tensor_free(dit->final_video_maps[step]);
-    free(dit->row_maps);
-    free(dit->reduced_row_maps);
-    free(dit->final_audio_maps);
-    free(dit->final_video_maps);
+    free(dit->row_maps);            dit->row_maps = NULL;
+    free(dit->reduced_row_maps);    dit->reduced_row_maps = NULL;
+    free(dit->final_audio_maps);    dit->final_audio_maps = NULL;
+    free(dit->final_video_maps);    dit->final_video_maps = NULL;
 }
 
 static int prepare_projection_maps(h3_dit *dit, char *error,
                                    size_t error_size) {
     unsigned video_segments = 0, audio_segments = 0;
-    for (size_t index = 0; index < dit->layout.segment_count; index++) {
-        h3_segment_kind kind = dit->layout.segments[index].kind;
+    for (size_t index = 0; index < dit->layout->segment_count; index++) {
+        h3_segment_kind kind = dit->layout->segments[index].kind;
         if (kind == H3_SEG_COND || kind == H3_SEG_REF_IMAGE ||
             kind == H3_SEG_VIDEO)
             video_segments++;
@@ -1339,8 +1253,8 @@ static int prepare_projection_maps(h3_dit *dit, char *error,
         return 0;
     }
     size_t video_offset = 0, audio_offset = 0;
-    for (size_t index = 0; index < dit->layout.segment_count; index++) {
-        const h3_segment *segment = &dit->layout.segments[index];
+    for (size_t index = 0; index < dit->layout->segment_count; index++) {
+        const h3_segment *segment = &dit->layout->segments[index];
         size_t rows = segment->stop - segment->start;
         if (segment->kind == H3_SEG_COND ||
             segment->kind == H3_SEG_REF_IMAGE ||
@@ -1576,25 +1490,17 @@ static int load_core(h3_dit *dit, h3_dit_progress progress, void *opaque,
         dit->stream_bytes += job.bytes;
         dit->stream_read_seconds += job.seconds;
     }
-    dit->video_patch_w = f32_2(dit, "video_patch_proj.weight", HIDDEN,
-                            VIDEO_PATCH, error, error_size);
-    dit->video_patch_b = f32_1(dit, "video_patch_proj.bias", HIDDEN,
-                            error, error_size);
-    dit->audio_patch_w = f32_2(dit, "audio_patch_proj.weight", HIDDEN,
-                            AUDIO_CHANNELS, error, error_size);
-    dit->audio_patch_b = f32_1(dit, "audio_patch_proj.bias", HIDDEN,
-                            error, error_size);
-    dit->final_norm = bf16_1(dit, "final_layer.norm.weight", HIDDEN,
-                          error, error_size);
-    dit->final_video_w = f32_2(dit, "final_layer.video_out.weight", VIDEO_PATCH,
-                            HIDDEN, error, error_size);
-    dit->final_video_b = f32_1(dit, "final_layer.video_out.bias", VIDEO_PATCH,
-                            error, error_size);
-    dit->final_audio_w = f32_2(dit, "final_layer.audio_out.weight", AUDIO_CHANNELS,
-                            HIDDEN, error, error_size);
-    dit->final_audio_b = f32_1(dit, "final_layer.audio_out.bias", AUDIO_CHANNELS,
-                            error, error_size);
-    if (dit->bf16_final && dit->final_video_w && dit->final_video_b &&
+    dit->video_patch_w = load(dit, "video_patch_proj.weight", error, error_size);
+    dit->video_patch_b = load(dit, "video_patch_proj.bias", error, error_size);
+    dit->audio_patch_w = load(dit, "audio_patch_proj.weight", error, error_size);
+    dit->audio_patch_b = load(dit, "audio_patch_proj.bias", error, error_size);
+    dit->final_norm = load_native(dit, "final_layer.norm.weight", error, error_size);
+    dit->final_video_w = load(dit, "final_layer.video_out.weight", error, error_size);
+    dit->final_video_b = load(dit, "final_layer.video_out.bias", error, error_size);
+    dit->final_audio_w = load(dit, "final_layer.audio_out.weight", error, error_size);
+    dit->final_audio_b = load(dit, "final_layer.audio_out.bias", error, error_size);
+    if (dit->bf16_final &&
+        dit->final_video_w && dit->final_video_b &&
         dit->final_audio_w && dit->final_audio_b) {
         h3_gpu_tensor *source[4] = {
             dit->final_video_w, dit->final_video_b,
@@ -1612,9 +1518,7 @@ static int load_core(h3_dit *dit, h3_dit_progress progress, void *opaque,
         }
         if (ok) ok = h3_gpu_begin(dit->gpu);
         for (unsigned index = 0; ok && index < 4; index++)
-            ok = h3_gpu_cast(dit->gpu, target[index],
-                                         source[index],
-                                         (uint32_t)elements[index]);
+            ok = h3_gpu_cast(dit->gpu, target[index], source[index], (uint32_t)elements[index]);
         if (ok) ok = h3_gpu_submit(dit->gpu);
         if (ok) {
             for (unsigned index = 0; index < 4; index++)
@@ -1626,14 +1530,27 @@ static int load_core(h3_dit *dit, h3_dit_progress progress, void *opaque,
         } else {
             for (unsigned index = 0; index < 4; index++)
                 h3_gpu_tensor_free(target[index]);
-            fail(error, error_size, "cannot convert DiT final weights: %s",
-                 h3_gpu_error(dit->gpu));
+            fail(error, error_size, "cannot convert DiT final weights: %s", h3_gpu_error(dit->gpu));
             return 0;
         }
     }
-    return dit->video_patch_w && dit->video_patch_b && dit->audio_patch_w &&
-           dit->audio_patch_b && dit->final_norm && dit->final_video_w &&
-           dit->final_video_b && dit->final_audio_w && dit->final_audio_b;
+    return dit->video_patch_w && dit->video_patch_b &&
+           dit->audio_patch_w && dit->audio_patch_b &&
+           dit->final_norm &&
+           dit->final_video_w && dit->final_video_b &&
+           dit->final_audio_w && dit->final_audio_b;
+}
+
+void free_core(h3_dit *dit) {
+    free_tensor(&dit->video_patch_w); free_tensor(&dit->video_patch_b);
+    free_tensor(&dit->audio_patch_w); free_tensor(&dit->audio_patch_b);
+    free_tensor(&dit->final_norm);
+    free_tensor(&dit->final_video_w); free_tensor(&dit->final_video_b);
+    free_tensor(&dit->final_audio_w); free_tensor(&dit->final_audio_b);
+    for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
+        free_block(&dit->blocks[block]);
+    free_block(&dit->stream_slots[0]);
+    free_block(&dit->stream_slots[1]);
 }
 
 static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
@@ -1647,31 +1564,25 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
         !getenv("H3_DISABLE_FUSED_PATCH_CAST") && !getenv("H3_SCALAR_PATCH");
     dit->fused_patch_pack = dit->fused_patch_projection &&
         !getenv("H3_DISABLE_FUSED_PATCH_PACK");
-#define BF16(field, elements) dit->field = h3_gpu_tensor_new(dit->gpu, (elements), H3_GPU_BF16)
-#define F16(field, elements)  dit->field = h3_gpu_tensor_new(dit->gpu, (elements), H3_GPU_F16)
-#define F32(field, elements)  dit->field = h3_gpu_tensor_new(dit->gpu, (elements), H3_GPU_F32)
+    h3_gpu_dtype dtype = dit->use_f16_dit ? H3_GPU_F16 : H3_GPU_BF16;
+#define DTYPE(field, elements) dit->field = h3_gpu_tensor_new(dit->gpu, (elements), dtype)
+#define BF16(field, elements)  dit->field = h3_gpu_tensor_new(dit->gpu, (elements), H3_GPU_BF16)
+#define F32(field, elements)   dit->field = h3_gpu_tensor_new(dit->gpu, (elements), H3_GPU_F32)
     F32(video_input, video_total * VIDEO_PATCH);
     F32(audio_input, audio_total * AUDIO_CHANNELS);
     BF16(hidden, sequence * HIDDEN);
     BF16(mod_attention, sequence * HIDDEN);
-    if (dit->use_f16_dit) {
-        F16(qkv, sequence * INNER * 3);
-        F16(query, sequence * INNER);
-        F16(key, sequence * INNER);
-        F16(value, sequence * INNER);
-    } else {
-        BF16(qkv, sequence * INNER * 3);
-        BF16(query, sequence * INNER);
-        BF16(key, sequence * INNER);
-        BF16(value, sequence * INNER);
-    }
+    DTYPE(qkv, sequence * INNER * 3);
+    DTYPE(query, sequence * INNER);
+    DTYPE(key, sequence * INNER);
+    DTYPE(value, sequence * INNER);
     BF16(attention_output, sequence * HIDDEN);
     F32(final_audio_inverse, audio);
     F32(final_video_inverse, video);
     BF16(audio_output_bf16, audio * AUDIO_CHANNELS);
     BF16(video_output_bf16, video * VIDEO_PATCH);
+#undef DTYPE
 #undef BF16
-#undef F16
 #undef F32
     if (!dit->video_input || !dit->audio_input ||
         !dit->hidden || !dit->mod_attention ||
@@ -1825,7 +1736,7 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
             return 0;
         }
     }
-    if (dit->core_reuse_interval > 1) {
+    if (dit->core_reuse > 1) {
         dit->core_input = h3_gpu_tensor_new(
             dit->gpu, sequence * HIDDEN, H3_GPU_BF16);
         dit->core_residual = h3_gpu_tensor_new(
@@ -1882,110 +1793,162 @@ typedef struct {
     void *opaque;
 } lup_progress;
 
+static void lup_init_report(int completed, int total, void *opaque) {
+    lup_progress *state = opaque;
+    report(state->callback, state->opaque, "init latent upscaler", completed, total);
+}
+
 static void lup_load_report(int completed, int total, void *opaque) {
     lup_progress *state = opaque;
     report(state->callback, state->opaque, "load latent upscaler", completed, total);
 }
 
-static void lup_run_report(int completed, int total, void *opaque) {
+static void lup_forward_report(int completed, int total, void *opaque) {
     lup_progress *state = opaque;
     report(state->callback, state->opaque, "latent upscaler", completed, total);
 }
 
+static int lup_renoise(h3_dit *dit,
+                       h3_gpu_tensor *video_latent, h3_gpu_tensor *audio_latent,
+                       h3_sigma_schedule *sigmas,
+                       char *error, size_t error_size) {
+    h3_gpu *gpu = dit->gpu;
+    size_t video_count = h3_dit_video_elements(dit);
+    size_t audio_count = h3_dit_audio_elements(dit);
+    float video_sigma = sigmas->video[0];
+    float audio_sigma = sigmas->audio[0];
+    uint64_t seed = 42; // + 1;
+    h3_rng rng;
+    h3_rng_seed(&rng, seed); //config->seed);
+#define OP(call, label) do {                                                    \
+    if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
+} while (0)
+    OP(h3_gpu_begin(gpu),
+        "renoise noise begin");
+    OP(h3_gpu_randn(gpu, video_latent, &rng, video_sigma, (uint32_t)video_count),
+        "renoise noise video");
+    OP(h3_gpu_randn(gpu, audio_latent, &rng, audio_sigma, (uint32_t)audio_count),
+        "renoise noise audio");
+    OP(h3_gpu_submit(gpu),
+        "renoise input submit");
+#undef OP
+    return 1;
+}
+
+static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
+                          h3_gpu_tensor *video_latent, h3_gpu_tensor *audio_latent,
+                          h3_dit_progress progress, void *progress_opaque,
+                          char *error, size_t error_size) {
+    h3_lup_config *config = context->config;
+    // TODO: Implement a way to set one lora for lo-res (if needed) and another for hi-res (also if needed)
+    // Free lora weights store and set to null to flag lora disabled
+    //h3_weight_store_free(dit->lora_weights);
+    //dit->lora_weights = NULL;
+    // Replace layout
+    int token_reduction = dit->token_reduction;
+    dit->layout = context->layout;
+    if (!dit->layout ||
+        !validate_layout(dit, context->text, error, error_size) ||
+        !configure_token_reduction(dit, token_reduction, error, error_size)) {
+        fail(error, error_size, "lup_update_dit replace failed");
+        return 0;
+    }
+    /*
+    size_t wanted_video_condition =
+        (size_t)dit->video_condition_rows * VIDEO_PATCH;
+    size_t wanted_audio_condition =
+        (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+    if (condition_video_elements != wanted_video_condition ||
+        condition_audio_elements != wanted_audio_condition ||
+        (wanted_video_condition && !condition_video_rows) ||
+        (wanted_audio_condition && !condition_audio_rows)) {
+        fail(error, error_size,
+             "condition row elements do not match the packed DiT layout");
+        return 0;
+    }
+    */
+    // Hi-res pass sigmas
+    //h3_sigma_schedule sigmas;
+    if (!h3_upscaler_schedule_build(config->steps, config->denoise, config->shift, (77.0f/155.0f), &dit->sigmas)) {
+        fail(error, error_size, "lup_update_dit h3_serving_schedule_build failed");
+        return 0;
+    }
+    //dit->sigmas = sigmas;
+    // Re-precompute schedule
+    schedule_progress schedule_state = {progress, progress_opaque};
+    dit->schedule = h3_dit_schedule_precompute(
+        dit->gpu, dit->weights, dit->loras, &dit->sigmas, dit->video_condition_rows != 0,
+        dit->audio_condition_rows != 0, schedule_report, &schedule_state,
+        error, error_size);
+    if (dit->schedule) {
+        configure_gate_ranked_blocks(dit);
+        h3_dit_schedule_prune(dit->schedule, dit->block_active, H3_DIT_BLOCKS);
+    }
+    // Re-noise latent
+    if (!lup_renoise(dit, video_latent, audio_latent, &dit->sigmas, error, error_size)) return 0;
+    // Reload tensors
+    if (!dit->schedule ||
+        !prepare_rope(dit, error, error_size) ||
+        !prepare_maps(dit, context->text, error, error_size) ||
+        !prepare_projection_maps(dit, error, error_size) ||
+        !prepare_token_reduction_maps(dit, error, error_size) ||
+        !load_core(dit, progress, progress_opaque, error, error_size) ||
+        !allocate_activations(dit, error, error_size)) {
+        fail(error, error_size, "lup_update_dit prepare failed");
+        return 0;
+    }
+    /*
+    if ((wanted_video_condition &&
+         !h3_gpu_tensor_write_range(dit->video_input, 0,
+             condition_video_rows, wanted_video_condition)) ||
+        (wanted_audio_condition &&
+         !h3_gpu_tensor_write_range(dit->audio_input, 0,
+             condition_audio_rows, wanted_audio_condition))) {
+        fail(error, error_size, "cannot write persistent DiT condition rows");
+        return 0;
+    }
+    */
+    // Free lup context
+    h3_text_embedding_free(context->text);
+    free(context->text);
+    context->text = NULL;
+    return 1;
+}
+
 static void lup_free_dit(h3_dit *dit) {
     // Free old tensors
+    free_core(dit);
     free_rope(dit);
     free_maps(dit);
     free_projection_maps(dit);
     free_token_reduction_maps(dit);
     free_previous_velocities(dit);
     free_activations(dit);
+    h3_dit_schedule_free(&dit->schedule);
+    h3_layout_free(dit->layout);
 }
 
-static int lup_update_dit(h3_dit *dit,
-                          h3_dit_progress progress, void *progress_opaque,
-                          char *error, size_t error_size) {
-    h3_lup_ctx *ctx = h3_lup_get_ctx(dit->lup);
-    float lup_denoise = 0.3f;
-    // Free old layout
-    //h3_layout_free(&dit->layout);
-    // Replace layout
-    int token_reduction = dit->token_reduction;
-    if (!copy_layout(dit, ctx->layout, error, error_size) ||
-        !validate_layout(dit, ctx->text, error, error_size) ||
-        !configure_token_reduction(dit, token_reduction, error, error_size)) {
-        fail(error, error_size, "lup_update_dit replace failed");
-        return 0;
-    }
-    // Hi-res pass sigmas
-    h3_sigma_schedule sigmas;
-    if (!h3_serving_schedule_build(ctx->steps, lup_denoise, &sigmas)) {
-        fail(error, error_size, "lup_update_dit h3_serving_schedule_build failed");
-        return 0;
-    }
-    // Re-precompute schedule
-    schedule_progress schedule_state = {progress, progress_opaque};
-    dit->schedule = h3_dit_schedule_precompute(
-        dit->weights, dit->gpu, &sigmas, dit->video_condition_rows != 0,
-        dit->audio_condition_rows != 0, schedule_report, &schedule_state,
-        error, error_size);
-    if (dit->schedule) {
-        configure_gate_ranked_blocks(dit);
-        h3_dit_schedule_prune(dit->schedule, dit->block_active,
-                              H3_DIT_BLOCKS);
-    }
-    // Reload tensors
-    if (!dit->schedule ||
-        !prepare_rope(dit, error, error_size) ||
-        !prepare_maps(dit, ctx->text, error, error_size) ||
-        !prepare_projection_maps(dit, error, error_size) ||
-        !prepare_token_reduction_maps(dit, error, error_size) ||
-        !allocate_activations(dit, error, error_size)) {
-        fail(error, error_size, "lup_update_dit prepare failed");
-        return 0;
-    }
-    return 1;
-}
-
-static h3_dit *load_dit(const char *weight_directory,
-                        const char *shader_source_path,
-                        h3_text_embedding *text,
-                        h3_layout *layout,
-                        const h3_sigma_schedule *sigmas,
-                        unsigned active_blocks,
-                        unsigned core_reuse_interval,
-                        int token_reduction,
-                        int ssd_streaming,
-                        float spatial_rope_scale,
-                        int use_slower_bf16_mlp,
-                        int use_slower_bf16_qkv,
-                        int use_slower_bf16_attention_output,
-                        int use_slower_row_major_attention_output,
-                        int use_slower_unfused_int8_inputs,
-                        int use_slower_unfused_qkv_rope,
-                        int use_slower_scalar_qkv_rms,
-                        int use_slower_uncached_int8_scales,
-                        int use_slower_dynamic_fc1_k,
-                        int use_slower_grouped_quantizer,
-                        int use_int8_row_fc2,
-                        int use_f16_dit,
-                        int lup_enabled,
-                        float lup_scale,
-                        uint32_t lup_steps,
-                        h3_layout *lup_layout,
-                        const float *condition_video_rows,
-                        size_t condition_video_elements,
-                        const float *condition_audio_rows,
-                        size_t condition_audio_elements,
-                        h3_dit_progress progress, void *progress_opaque,
-                        char *error, size_t error_size) {
+h3_dit *h3_dit_load(h3_config *config,
+                    const char *weight_directory,
+                    const char *shader_source_path,
+                    h3_text_embedding *text,
+                    h3_layout *layout,
+                    const h3_sigma_schedule *sigmas,
+                    float spatial_rope_scale,
+                    h3_layout *lup_layout,
+                    const float *condition_video_rows,
+                    size_t condition_video_elements,
+                    const float *condition_audio_rows,
+                    size_t condition_audio_elements,
+                    h3_dit_progress progress, void *progress_opaque,
+                    char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!weight_directory || !shader_source_path || !layout || !sigmas ||
-        (ssd_streaming != 0 && ssd_streaming != 1) ||
+        (config->ssd_streaming != 0 && config->ssd_streaming != 1) ||
         !isfinite(spatial_rope_scale) || spatial_rope_scale <= 0.0f ||
-        active_blocks < H3_DIT_BLOCKS / 2 ||
-        active_blocks > H3_DIT_BLOCKS || core_reuse_interval < 1 ||
-        core_reuse_interval > 6) {
+        config->layers < H3_DIT_BLOCKS / 2 ||
+        config->layers > H3_DIT_BLOCKS || config->core_reuse < 1 ||
+        config->core_reuse > 6) {
         fail(error, error_size, "invalid DiT load arguments");
         return NULL;
     }
@@ -2000,14 +1963,14 @@ static h3_dit *load_dit(const char *weight_directory,
      * linear and eliminates two full-width casts plus the scalar F32 kernel.
      * Keep the old path available for close-reference diagnosis. */
     dit->bf16_final = getenv("H3_DIT_F32_FINAL") == NULL;
-    dit->core_reuse_interval = core_reuse_interval;
-    dit->ssd_streaming = ssd_streaming;
+    dit->core_reuse = config->core_reuse;
+    dit->ssd_streaming = config->ssd_streaming;
     dit->spatial_rope_scale = spatial_rope_scale;
-    configure_active_blocks(dit, active_blocks);
-    if (!copy_layout(dit, layout, error, error_size) ||
-        !validate_layout(dit, text, error, error_size) ||
-        !configure_token_reduction(dit, token_reduction,
-                                   error, error_size)) goto failed;
+    configure_active_blocks(dit, config->layers);
+    dit->layout = layout;
+    if (!dit->layout || !validate_layout(dit, text, error, error_size) ||
+        !configure_token_reduction(dit, config->token_reduction, error, error_size))
+        goto failed;
     size_t wanted_video_condition =
         (size_t)dit->video_condition_rows * VIDEO_PATCH;
     size_t wanted_audio_condition =
@@ -2016,8 +1979,7 @@ static h3_dit *load_dit(const char *weight_directory,
         condition_audio_elements != wanted_audio_condition ||
         (wanted_video_condition && !condition_video_rows) ||
         (wanted_audio_condition && !condition_audio_rows)) {
-        fail(error, error_size,
-             "condition row elements do not match the packed DiT layout");
+        fail(error, error_size, "condition row elements do not match the packed layout");
         goto failed;
     }
     dit->sigmas = *sigmas;
@@ -2027,34 +1989,42 @@ static h3_dit *load_dit(const char *weight_directory,
     if (!dit->gpu) goto failed;
     dit->nax_mlp = dit->fused_mlp && h3_gpu_has_nax_mlp(dit->gpu);
     dit->int8_mlp = !dit->ssd_streaming && dit->fused_mlp &&
-                    !use_slower_bf16_mlp &&
+                    !config->use_slower_bf16_mlp &&
                     h3_gpu_has_int8_mlp(dit->gpu);
-    dit->int8_qkv = !dit->ssd_streaming && !use_slower_bf16_qkv &&
+    dit->int8_qkv = !dit->ssd_streaming && !config->use_slower_bf16_qkv &&
                     dit->sequence >= 128 &&
                     h3_gpu_has_int8_mlp(dit->gpu);
     dit->int8_attention_out = !dit->ssd_streaming &&
-                              !use_slower_bf16_attention_output &&
+                              !config->use_slower_bf16_attention_output &&
                               dit->sequence >= 128 &&
                               h3_gpu_has_int8_mlp(dit->gpu);
-    dit->use_slower_row_major_attention_output =
-        use_slower_row_major_attention_output;
-    dit->use_slower_unfused_int8_inputs =
-        use_slower_unfused_int8_inputs;
-    dit->use_slower_unfused_qkv_rope =
-        use_slower_unfused_qkv_rope;
-    dit->use_slower_scalar_qkv_rms = use_slower_scalar_qkv_rms;
-    dit->use_slower_uncached_int8_scales =
-        use_slower_uncached_int8_scales;
-    dit->use_slower_dynamic_fc1_k = use_slower_dynamic_fc1_k;
+    dit->use_slower_row_major_attention_output = config->use_slower_row_major_attention_output;
+    dit->use_slower_unfused_int8_inputs = config->use_slower_unfused_int8_inputs;
+    dit->use_slower_unfused_qkv_rope = config->use_slower_unfused_qkv_rope;
+    dit->use_slower_scalar_qkv_rms = config->use_slower_scalar_qkv_rms;
+    dit->use_slower_uncached_int8_scales = config->use_slower_uncached_int8_scales;
+    dit->use_slower_dynamic_fc1_k = config->use_slower_dynamic_fc1_k;
     dit->keep_bf16_attention_out = dit->int8_attention_out &&
         (getenv("H3_INT8_KEEP_BF16_ATTENTION_OUT") ||
          getenv("H3_BENCH_INT8_ATTENTION_OUT_AB"));
     dit->keep_bf16_qkv = dit->int8_qkv &&
         (getenv("H3_INT8_KEEP_BF16_QKV") ||
          getenv("H3_BENCH_INT8_QKV_AB"));
-    dit->use_slower_grouped_quantizer = use_slower_grouped_quantizer;
-    dit->use_int8_row_fc2 = dit->int8_mlp && use_int8_row_fc2;
-    dit->use_f16_dit = use_f16_dit;
+    dit->use_slower_grouped_quantizer = config->use_slower_grouped_quantizer;
+    dit->use_int8_row_fc2 = dit->int8_mlp && config->use_int8_row_fc2;
+    dit->use_f16_dit = config->use_f16_dit;
+    if (config->lora_count > 0) {
+        for (int i = 0; i < (int)config->lora_count; i++) {
+            report(progress, progress_opaque, "load LoRA", i, H3_MAX_LORAS);
+            //const char *lora_directory = h3_path_join(weight_directory, loras[i].path);
+            dit->loras[i] = h3_weight_store_open(config->loras[i].path, error, error_size); //lora_directory
+            //free((void *)lora_directory);
+            if (!dit->loras[i]) break;
+            report(progress, progress_opaque, "load LoRA", i + 1, H3_MAX_LORAS);
+        }
+    } else {
+        dit->loras[0] = NULL;
+    }
     dit->keep_bf16_mlp = dit->int8_mlp &&
         (getenv("H3_INT8_KEEP_BF16_MLP") ||
          getenv("H3_BENCH_INT8_MLP_AB") ||
@@ -2065,15 +2035,15 @@ static h3_dit *load_dit(const char *weight_directory,
     report(progress, progress_opaque, "refine text", 1, 1);
     schedule_progress schedule_state = {progress, progress_opaque};
     dit->schedule = h3_dit_schedule_precompute(
-        dit->weights, dit->gpu, sigmas, dit->video_condition_rows != 0,
+        dit->gpu, dit->weights, dit->loras, sigmas, dit->video_condition_rows != 0,
         dit->audio_condition_rows != 0, schedule_report, &schedule_state,
         error, error_size);
     if (dit->schedule) {
         configure_gate_ranked_blocks(dit);
-        h3_dit_schedule_prune(dit->schedule, dit->block_active,
-                              H3_DIT_BLOCKS);
+        h3_dit_schedule_prune(dit->schedule, dit->block_active, H3_DIT_BLOCKS);
     }
-    if (!dit->schedule || !prepare_rope(dit, error, error_size) ||
+    if (!dit->schedule ||
+        !prepare_rope(dit, error, error_size) ||
         !prepare_maps(dit, text, error, error_size) ||
         !prepare_projection_maps(dit, error, error_size) ||
         !prepare_token_reduction_maps(dit, error, error_size) ||
@@ -2081,22 +2051,25 @@ static h3_dit *load_dit(const char *weight_directory,
         !allocate_activations(dit, error, error_size)) goto failed;
 
     dit->lup = NULL;
-    if (lup_enabled) {
+    if (config->lup_config.enabled) {
         const char *lup_path = h3_path_join(weight_directory, "../latent_upscaler");
+        h3_text_embedding *lup_text = malloc(sizeof(h3_text_embedding));
+        if (!lup_text || !h3_text_embedding_copy(lup_text, text)) {
+            fail(error, error_size, "failed to copy text for latent upscaler");
+            return 0;
+        }
         lup_progress lup_state = {progress, progress_opaque};
-        dit->lup = h3_lup_load(dit->gpu, lup_path,
-                                lup_scale, lup_steps,
-                                lup_layout, text,
-                                lup_load_report, &lup_state,
-                                error, error_size);
-        free((void *)lup_path);
+        dit->lup = h3_lup_init(lup_path,
+                               &config->lup_config, lup_layout, lup_text,
+                               lup_init_report, &lup_state,
+                               error, error_size);
         if (!dit->lup) goto failed;
     }
 
-    if ((wanted_video_condition && !h3_gpu_tensor_write_f32_range(
+    if ((wanted_video_condition && !h3_gpu_tensor_write_range(
              dit->video_input, 0, condition_video_rows,
              wanted_video_condition)) ||
-        (wanted_audio_condition && !h3_gpu_tensor_write_f32_range(
+        (wanted_audio_condition && !h3_gpu_tensor_write_range(
              dit->audio_input, 0, condition_audio_rows,
              wanted_audio_condition))) {
         fail(error, error_size, "cannot write persistent DiT condition rows");
@@ -2109,119 +2082,11 @@ failed:
     return NULL;
 }
 
-h3_dit *h3_dit_load_t2va(const char *weight_directory,
-                         const char *shader_source_path,
-                         h3_text_embedding *text,
-                         h3_layout *layout,
-                         const h3_sigma_schedule *sigmas,
-                         unsigned active_blocks,
-                         unsigned core_reuse_interval,
-                         int token_reduction,
-                         int ssd_streaming,
-                         float spatial_rope_scale,
-                         int use_slower_bf16_mlp,
-                         int use_slower_bf16_qkv,
-                         int use_slower_bf16_attention_output,
-                         int use_slower_row_major_attention_output,
-                         int use_slower_unfused_int8_inputs,
-                         int use_slower_unfused_qkv_rope,
-                         int use_slower_scalar_qkv_rms,
-                         int use_slower_uncached_int8_scales,
-                         int use_slower_dynamic_fc1_k,
-                         int use_slower_grouped_quantizer,
-                         int use_int8_row_fc2,
-                         int use_f16_dit,
-                         int lup_enabled,
-                         float lup_scale,
-                         uint32_t lup_steps,
-                         h3_layout *lup_layout,
-                         h3_dit_progress progress, void *progress_opaque,
-                         char *error, size_t error_size) {
-    return load_dit(weight_directory, shader_source_path, text, layout, sigmas,
-                    active_blocks, core_reuse_interval, token_reduction,
-                    ssd_streaming,
-                    spatial_rope_scale,
-                    use_slower_bf16_mlp, use_slower_bf16_qkv,
-                    use_slower_bf16_attention_output,
-                    use_slower_row_major_attention_output,
-                    use_slower_unfused_int8_inputs,
-                    use_slower_unfused_qkv_rope,
-                    use_slower_scalar_qkv_rms,
-                    use_slower_uncached_int8_scales,
-                    use_slower_dynamic_fc1_k,
-                    use_slower_grouped_quantizer,
-                    use_int8_row_fc2,
-                    use_f16_dit,
-                    lup_enabled,
-                    lup_scale,
-                    lup_steps,
-                    lup_layout,
-                    NULL, 0, NULL, 0, progress, progress_opaque,
-                    error, error_size);
-}
-
-h3_dit *h3_dit_load_conditioned(
-                         const char *weight_directory,
-                         const char *shader_source_path,
-                         h3_text_embedding *text,
-                         h3_layout *layout,
-                         const h3_sigma_schedule *sigmas,
-                         unsigned active_blocks,
-                         unsigned core_reuse_interval,
-                         int token_reduction,
-                         int ssd_streaming,
-                         float spatial_rope_scale,
-                         int use_slower_bf16_mlp,
-                         int use_slower_bf16_qkv,
-                         int use_slower_bf16_attention_output,
-                         int use_slower_row_major_attention_output,
-                         int use_slower_unfused_int8_inputs,
-                         int use_slower_unfused_qkv_rope,
-                         int use_slower_scalar_qkv_rms,
-                         int use_slower_uncached_int8_scales,
-                         int use_slower_dynamic_fc1_k,
-                         int use_slower_grouped_quantizer,
-                         int use_int8_row_fc2,
-                         int use_f16_dit,
-                         int lup_enabled,
-                         float lup_scale,
-                         uint32_t lup_steps,
-                         h3_layout *lup_layout,
-                         const float *condition_video_rows,
-                         size_t condition_video_elements,
-                         const float *condition_audio_rows,
-                         size_t condition_audio_elements,
-                         h3_dit_progress progress, void *progress_opaque,
-                         char *error, size_t error_size) {
-    return load_dit(weight_directory, shader_source_path, text, layout, sigmas,
-                    active_blocks, core_reuse_interval, token_reduction,
-                    ssd_streaming,
-                    spatial_rope_scale,
-                    use_slower_bf16_mlp, use_slower_bf16_qkv,
-                    use_slower_bf16_attention_output,
-                    use_slower_row_major_attention_output,
-                    use_slower_unfused_int8_inputs,
-                    use_slower_unfused_qkv_rope,
-                    use_slower_scalar_qkv_rms,
-                    use_slower_uncached_int8_scales,
-                    use_slower_dynamic_fc1_k,
-                    use_slower_grouped_quantizer,
-                    use_int8_row_fc2,
-                    use_f16_dit,
-                    lup_enabled,
-                    lup_scale,
-                    lup_steps,
-                    lup_layout,
-                    condition_video_rows, condition_video_elements,
-                    condition_audio_rows, condition_audio_elements,
-                    progress, progress_opaque, error, error_size);
-}
-
 static int enter_token_reduction(h3_dit *dit, char *error,
                                  size_t error_size) {
     h3_gpu_tensor *original = dit->token_original_in_qkv ?
         dit->qkv : dit->token_original;
-    if (!gpu_op(dit, h3_gpu_token_pool_bf16(
+    if (!gpu_op(dit, h3_gpu_token_pool(
             dit->gpu, dit->attention_output, dit->hidden, 0,
             original, dit->token_original_offset, dit->attention_output,
             dit->token_baseline_offset, dit->token_baseline_indices,
@@ -2243,7 +2108,7 @@ static int enter_token_reduction_adaln(h3_dit *dit, unsigned block,
     h3_dit_block *weight = &dit->blocks[block];
     const h3_gpu_tensor *modulation = h3_dit_schedule_block(
         dit->schedule, block);
-    if (!gpu_op(dit, h3_gpu_token_pool_adaln_bf16(
+    if (!gpu_op(dit, h3_gpu_token_pool_adaln(
             dit->gpu, dit->attention_output, dit->mod_attention,
             dit->hidden, 0, original, dit->token_original_offset,
             dit->attention_output, dit->token_baseline_offset,
@@ -2263,7 +2128,7 @@ static int leave_token_reduction(h3_dit *dit, char *error,
                                  size_t error_size) {
     h3_gpu_tensor *original = dit->token_original_in_qkv ?
         dit->qkv : dit->token_original;
-    if (!gpu_op(dit, h3_gpu_token_expand_delta_bf16(
+    if (!gpu_op(dit, h3_gpu_token_expand_delta(
             dit->gpu, dit->mod_attention, original,
             dit->token_original_offset, dit->hidden, dit->hidden,
             dit->token_baseline_offset, dit->token_baseline_indices,
@@ -2287,7 +2152,7 @@ static int leave_token_reduction_adaln(h3_dit *dit, unsigned block,
     h3_dit_block *weight = &dit->blocks[block];
     const h3_gpu_tensor *modulation = h3_dit_schedule_block(
         dit->schedule, block);
-    if (!gpu_op(dit, h3_gpu_token_expand_adaln_bf16(
+    if (!gpu_op(dit, h3_gpu_token_expand_adaln(
             dit->gpu, dit->attention_output, dit->mod_attention,
             original, dit->token_original_offset, dit->hidden, dit->hidden,
             dit->token_baseline_offset, dit->token_baseline_indices,
@@ -2326,7 +2191,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
     if (!attention_adaln_ready)
-        OP(h3_gpu_adaln_bf16(dit->gpu, dit->mod_attention, dit->hidden,
+        OP(h3_gpu_adaln(dit->gpu, dit->mod_attention, dit->hidden,
             weight->norm1, modulation, row_map, rows, HIDDEN, SLOTS,
             0, 1, 1e-5f), "DiT attention AdaLN");
     if (dit->int8_qkv && !getenv("H3_DISABLE_INT8_QKV")) {
@@ -2342,18 +2207,15 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             dit->use_slower_uncached_int8_scales),
            "DiT int8 QKV projection/norm/RoPE");
     } else {
-        if (dit->use_f16_dit)
-            OP(h3_gpu_grouped_qkv_linear_rope_f16(
-                dit->gpu, dit->query, dit->key, dit->value, dit->qkv,
-                dit->mod_attention, weight->qkv, weight->q_norm, weight->k_norm,
-                rope_cos, rope_sin, rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
-                "DiT f16 QKV projection/norm/RoPE");
-        else
-            OP(h3_gpu_grouped_qkv_linear_rope_bf16(
-                dit->gpu, dit->query, dit->key, dit->value, dit->qkv,
-                dit->mod_attention, weight->qkv, weight->q_norm, weight->k_norm,
-                rope_cos, rope_sin, rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
-                "DiT QKV projection/norm/RoPE");
+        if (dit->use_f16_dit) {
+            OP(h3_gpu_cast_bf16_to_f16_inplace(dit->gpu, dit->mod_attention, rows * HIDDEN),
+                "DiT cast mod_attention f16");
+        }
+        OP(h3_gpu_grouped_qkv_linear_rope(
+            dit->gpu, dit->query, dit->key, dit->value, dit->qkv,
+            dit->mod_attention, weight->qkv, weight->q_norm, weight->k_norm,
+            rope_cos, rope_sin, rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
+            "DiT QKV projection/norm/RoPE");
     }
     int int8_attention_output = dit->int8_attention_out &&
         !getenv("H3_DISABLE_INT8_ATTENTION_OUT");
@@ -2362,22 +2224,15 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         !dit->use_slower_uncached_int8_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
     if (head_major_attention_output) {
-        OP(h3_gpu_sdpa_bf16_head_major_output(
+        OP(h3_gpu_sdpa_head_major_output(
             dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
             rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
            "DiT int8 head-major full attention");
     } else {
-        if (dit->use_f16_dit) {
-            OP(h3_gpu_sdpa_f16(
-                dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
-                rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-            "DiT f16 full attention");
-        } else {
-            OP(h3_gpu_sdpa_bf16(
-                dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
-                rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-            "DiT bf16 full attention");
-        }
+        OP(h3_gpu_sdpa(
+            dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
+            rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
+            "DiT full attention");
     }
     if (int8_attention_output) {
         if (head_major_attention_output)
@@ -2394,14 +2249,17 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                 dit->use_slower_uncached_int8_scales),
                "DiT int8 attention output");
     } else {
-        if (dit->use_f16_dit)
+        if (dit->use_f16_dit) {
+            OP(h3_gpu_tensor_set_dtype(dit->mod_attention, H3_GPU_BF16),
+                "DiT set mod_attention bf16");
             OP(h3_gpu_linear_f16_scale_64(dit->gpu, dit->attention_output,
                 dit->attention_heads, weight->out, NULL, rows, INNER, HIDDEN),
                "DiT f16 attention output scale 64");
-        else
-            OP(h3_gpu_linear_bf16(dit->gpu, dit->attention_output,
+        } else {
+            OP(h3_gpu_linear(dit->gpu, dit->attention_output,
                 dit->attention_heads, weight->out, NULL, rows, INNER, HIDDEN),
                "DiT bf16 attention output");
+        }
     }
     int fused_int8_mlp_input = dit->int8_mlp &&
         !dit->use_slower_unfused_int8_inputs &&
@@ -2423,10 +2281,10 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             rows, HIDDEN, SLOTS, 2, 3, 4, 1e-5f),
            "DiT fused attention gate and MLP AdaLN");
     } else {
-        OP(h3_gpu_gate_bf16(dit->gpu, dit->hidden, dit->hidden,
+        OP(h3_gpu_gate(dit->gpu, dit->hidden, dit->hidden,
             dit->attention_output, modulation, row_map, rows, HIDDEN,
             SLOTS, 2), "DiT attention gate");
-        OP(h3_gpu_adaln_bf16(
+        OP(h3_gpu_adaln(
             dit->gpu, dit->mod_mlp, dit->hidden, weight->norm2,
             modulation, row_map, rows, HIDDEN, SLOTS, 3, 4, 1e-5f),
            "DiT MLP AdaLN");
@@ -2457,15 +2315,15 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                 weight->fc1, weight->fc2, rows, HIDDEN, FFN, HIDDEN),
             "DiT f16 fused MLP scale 256");
         else
-            OP(h3_gpu_mlp_bf16(dit->gpu, mlp_output, dit->mod_mlp,
+            OP(h3_gpu_mlp(dit->gpu, mlp_output, dit->mod_mlp,
                 weight->fc1, weight->fc2, rows, HIDDEN, FFN, HIDDEN),
             "DiT bf16 fused MLP");
     } else {
-        OP(h3_gpu_linear_bf16(dit->gpu, dit->fc1, dit->mod_mlp, weight->fc1,
+        OP(h3_gpu_linear(dit->gpu, dit->fc1, dit->mod_mlp, weight->fc1,
             NULL, rows, HIDDEN, FFN * 2), "DiT MLP input");
-        OP(h3_gpu_swiglu_bf16(dit->gpu, dit->activated, dit->fc1, rows, FFN),
+        OP(h3_gpu_swiglu(dit->gpu, dit->activated, dit->fc1, rows, FFN),
            "DiT SwiGLU");
-        OP(h3_gpu_linear_bf16(dit->gpu, mlp_output, dit->activated,
+        OP(h3_gpu_linear(dit->gpu, mlp_output, dit->activated,
             weight->fc2, NULL, rows, FFN, HIDDEN), "DiT MLP output");
     }
     if (fuse_next_attention) {
@@ -2495,7 +2353,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         }
         *next_attention_adaln_ready = 1;
     } else {
-        OP(h3_gpu_gate_bf16(
+        OP(h3_gpu_gate(
             dit->gpu, dit->hidden, dit->hidden, mlp_output,
             modulation, row_map, rows, HIDDEN, SLOTS, 5), "DiT MLP gate");
     }
@@ -2514,30 +2372,30 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
     size_t audio_offset = 0;
     if (dit->fused_patch_pack) {
         if (dit->video_projection_map)
-            OP(h3_gpu_patch_linear_bf16_map(
+            OP(h3_gpu_patch_linear_map_bf16(
                 dit->gpu, dit->hidden, dit->video_input, dit->video_patch_w,
                 dit->video_patch_b, dit->video_projection_map, dit->sequence,
                 dit->video_total_rows, VIDEO_PATCH, HIDDEN),
                "project mapped video sources");
         if (dit->audio_projection_map)
-            OP(h3_gpu_patch_linear_bf16_map(
+            OP(h3_gpu_patch_linear_map_bf16(
                 dit->gpu, dit->hidden, dit->audio_input, dit->audio_patch_w,
                 dit->audio_patch_b, dit->audio_projection_map, dit->sequence,
                 dit->audio_total_rows, AUDIO_CHANNELS, HIDDEN),
                "project mapped audio sources");
-        for (size_t index = 0; index < dit->layout.segment_count; index++) {
-            const h3_segment *segment = &dit->layout.segments[index];
+        for (size_t index = 0; index < dit->layout->segment_count; index++) {
+            const h3_segment *segment = &dit->layout->segments[index];
             size_t segment_rows = segment->stop - segment->start;
             size_t destination = segment->start * HIDDEN;
             if (segment->kind == H3_SEG_TEXT) {
-                OP(h3_gpu_copy_bf16(dit->gpu, dit->hidden, destination,
+                OP(h3_gpu_copy(dit->gpu, dit->hidden, destination,
                     dit->refined_text, 0, segment_rows * HIDDEN),
                    "pack refined text");
             } else if (segment->kind == H3_SEG_COND ||
                        segment->kind == H3_SEG_REF_IMAGE ||
                        segment->kind == H3_SEG_VIDEO) {
                 if (!dit->video_projection_map)
-                    OP(h3_gpu_patch_linear_bf16_offset(
+                    OP(h3_gpu_patch_linear_offset_bf16(
                         dit->gpu, dit->hidden, destination, dit->video_input,
                         video_offset * VIDEO_PATCH, dit->video_patch_w,
                         dit->video_patch_b, (uint32_t)segment_rows,
@@ -2545,7 +2403,7 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 video_offset += segment_rows;
             } else {
                 if (!dit->audio_projection_map)
-                    OP(h3_gpu_patch_linear_bf16_offset(
+                    OP(h3_gpu_patch_linear_offset_bf16(
                         dit->gpu, dit->hidden, destination, dit->audio_input,
                         audio_offset * AUDIO_CHANNELS, dit->audio_patch_w,
                         dit->audio_patch_b, (uint32_t)segment_rows,
@@ -2567,12 +2425,12 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 dit->audio_total_rows, AUDIO_CHANNELS, HIDDEN),
                "fused audio patch projection");
         } else {
-            OP(h3_gpu_linear_f32(
+            OP(h3_gpu_linear(
                 dit->gpu, dit->video_projected_f32, dit->video_input,
                 dit->video_patch_w, dit->video_patch_b,
                 dit->video_total_rows, VIDEO_PATCH, HIDDEN),
                "video patch projection");
-            OP(h3_gpu_linear_f32(
+            OP(h3_gpu_linear(
                 dit->gpu, dit->audio_projected_f32, dit->audio_input,
                 dit->audio_patch_w, dit->audio_patch_b,
                 dit->audio_total_rows, AUDIO_CHANNELS, HIDDEN),
@@ -2584,24 +2442,24 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 dit->gpu, dit->audio_projected, dit->audio_projected_f32,
                 dit->audio_total_rows * HIDDEN), "audio BF16 cast");
         }
-        for (size_t index = 0; index < dit->layout.segment_count; index++) {
-            const h3_segment *segment = &dit->layout.segments[index];
+        for (size_t index = 0; index < dit->layout->segment_count; index++) {
+            const h3_segment *segment = &dit->layout->segments[index];
             size_t segment_rows = segment->stop - segment->start;
             size_t destination = segment->start * HIDDEN;
             if (segment->kind == H3_SEG_TEXT) {
-                OP(h3_gpu_copy_bf16(dit->gpu, dit->hidden, destination,
+                OP(h3_gpu_copy(dit->gpu, dit->hidden, destination,
                     dit->refined_text, 0, segment_rows * HIDDEN),
                    "pack refined text");
             } else if (segment->kind == H3_SEG_COND ||
                        segment->kind == H3_SEG_REF_IMAGE ||
                        segment->kind == H3_SEG_VIDEO) {
-                OP(h3_gpu_copy_bf16(
+                OP(h3_gpu_copy(
                     dit->gpu, dit->hidden, destination, dit->video_projected,
                     video_offset * HIDDEN, segment_rows * HIDDEN),
                    "pack video source");
                 video_offset += segment_rows;
             } else {
-                OP(h3_gpu_copy_bf16(
+                OP(h3_gpu_copy(
                     dit->gpu, dit->hidden, destination, dit->audio_projected,
                     audio_offset * HIDDEN, segment_rows * HIDDEN),
                    "pack audio source");
@@ -2614,9 +2472,9 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         fail(error, error_size, "DiT segment packing did not consume row sources");
         return 0;
     }
-    int evaluate_core = dit->core_reuse_interval == 1 ||
+    int evaluate_core = dit->core_reuse == 1 ||
         !dit->core_residual_ready ||
-        dit->core_forward_count % dit->core_reuse_interval == 0 ||
+        dit->core_forward_count % dit->core_reuse == 0 ||
         step == h3_dit_schedule_steps(dit->schedule) - 1;
     int use_token_reduction = evaluate_core && dit->token_reduction &&
         !getenv("H3_DISABLE_TOKEN_REDUCTION");
@@ -2625,8 +2483,8 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         (unsigned)step < dit->token_reduction_early_steps ?
             dit->token_reduction_early_end : dit->token_reduction_end;
     uint32_t hidden_elements = dit->sequence * HIDDEN;
-    if (evaluate_core && dit->core_reuse_interval > 1)
-        OP(h3_gpu_copy_bf16(dit->gpu, dit->core_input, 0, dit->hidden, 0,
+    if (evaluate_core && dit->core_reuse > 1)
+        OP(h3_gpu_copy(dit->gpu, dit->core_input, 0, dit->hidden, 0,
                             hidden_elements), "save DiT core input");
     if (evaluate_core) {
         unsigned command_blocks = disable_command_split
@@ -2759,14 +2617,14 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         if (use_token_reduction &&
             token_reduction_end == H3_DIT_BLOCKS &&
             !leave_token_reduction(dit, error, error_size)) return 0;
-        if (dit->core_reuse_interval > 1) {
-            OP(h3_gpu_sub_bf16(dit->gpu, dit->core_residual, dit->hidden,
-                               dit->core_input, hidden_elements),
+        if (dit->core_reuse > 1) {
+            OP(h3_gpu_sub(dit->gpu, dit->core_residual, dit->hidden,
+                          dit->core_input, hidden_elements),
                "cache DiT core residual");
             dit->core_residual_ready = 1;
         }
     } else {
-        OP(h3_gpu_add_bf16(dit->gpu, dit->hidden, dit->hidden,
+        OP(h3_gpu_add(dit->gpu, dit->hidden, dit->hidden,
                            dit->core_residual, hidden_elements),
            "reuse DiT core residual");
     }
@@ -2791,38 +2649,38 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             VIDEO_PATCH, FINAL_SLOTS, 0, 1, 1e-5f),
            "fused final video AdaLN/head");
     } else if (getenv("H3_DISABLE_FUSED_FINAL_SLICE")) {
-        OP(h3_gpu_copy_bf16(dit->gpu, dit->final_audio_input, 0, dit->hidden,
+        OP(h3_gpu_copy(dit->gpu, dit->final_audio_input, 0, dit->hidden,
             (size_t)dit->audio_target_start * HIDDEN,
             (size_t)dit->audio_rows * HIDDEN), "slice final audio");
-        OP(h3_gpu_copy_bf16(dit->gpu, dit->final_video_input, 0, dit->hidden,
+        OP(h3_gpu_copy(dit->gpu, dit->final_video_input, 0, dit->hidden,
             (size_t)dit->video_target_start * HIDDEN,
             (size_t)dit->video_rows * HIDDEN), "slice final video");
-        OP(h3_gpu_adaln_bf16(dit->gpu, dit->final_audio_norm,
+        OP(h3_gpu_adaln(dit->gpu, dit->final_audio_norm,
             dit->final_audio_input, dit->final_norm, final,
             dit->final_audio_maps[step], dit->audio_rows, HIDDEN, FINAL_SLOTS,
             0, 1, 1e-5f), "final audio AdaLN");
-        OP(h3_gpu_adaln_bf16(dit->gpu, dit->final_video_norm,
+        OP(h3_gpu_adaln(dit->gpu, dit->final_video_norm,
             dit->final_video_input, dit->final_norm, final,
             dit->final_video_maps[step], dit->video_rows, HIDDEN, FINAL_SLOTS,
             0, 1, 1e-5f), "final video AdaLN");
     } else {
-        OP(h3_gpu_adaln_bf16_offset(
+        OP(h3_gpu_adaln_offset(
             dit->gpu, dit->final_audio_norm, dit->hidden,
             (size_t)dit->audio_target_start * HIDDEN, dit->final_norm, final,
             dit->final_audio_maps[step], dit->audio_rows, HIDDEN, FINAL_SLOTS,
             0, 1, 1e-5f), "fused final audio slice/AdaLN");
-        OP(h3_gpu_adaln_bf16_offset(
+        OP(h3_gpu_adaln_offset(
             dit->gpu, dit->final_video_norm, dit->hidden,
             (size_t)dit->video_target_start * HIDDEN, dit->final_norm, final,
             dit->final_video_maps[step], dit->video_rows, HIDDEN, FINAL_SLOTS,
             0, 1, 1e-5f), "fused final video slice/AdaLN");
     }
     if (dit->bf16_final && !fused_final_head) {
-        OP(h3_gpu_linear_bf16(dit->gpu, dit->audio_output_bf16,
+        OP(h3_gpu_linear(dit->gpu, dit->audio_output_bf16,
             dit->final_audio_norm, dit->final_audio_w, dit->final_audio_b,
             dit->audio_rows, HIDDEN, AUDIO_CHANNELS),
            "BF16 final audio head");
-        OP(h3_gpu_linear_bf16(dit->gpu, dit->video_output_bf16,
+        OP(h3_gpu_linear(dit->gpu, dit->video_output_bf16,
             dit->final_video_norm, dit->final_video_w, dit->final_video_b,
             dit->video_rows, HIDDEN, VIDEO_PATCH),
            "BF16 final video head");
@@ -2833,10 +2691,10 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         OP(h3_gpu_cast(dit->gpu, dit->final_video_f32,
             dit->final_video_norm, dit->video_rows * HIDDEN),
            "final video F32 cast");
-        OP(h3_gpu_linear_f32(dit->gpu, dit->audio_output,
+        OP(h3_gpu_linear(dit->gpu, dit->audio_output,
             dit->final_audio_f32, dit->final_audio_w, dit->final_audio_b,
             dit->audio_rows, HIDDEN, AUDIO_CHANNELS), "final audio head");
-        OP(h3_gpu_linear_f32(dit->gpu, dit->video_output,
+        OP(h3_gpu_linear(dit->gpu, dit->video_output,
             dit->final_video_f32, dit->final_video_w, dit->final_video_b,
             dit->video_rows, HIDDEN, VIDEO_PATCH), "final video head");
         OP(h3_gpu_cast(dit->gpu, dit->audio_output_bf16,
@@ -2861,6 +2719,7 @@ size_t h3_dit_audio_elements(const h3_dit *dit) {
         (size_t)dit->audio_t : 0;
 }
 
+// TODO: dit cache is currently not compatible with lup, dit will need to be reloaded before/after each hi-res pass
 int h3_dit_reset_run(h3_dit *dit,
                      const float *condition_video_rows,
                      size_t condition_video_elements,
@@ -2883,9 +2742,9 @@ int h3_dit_reset_run(h3_dit *dit,
         fail(error, error_size, "prepared DiT condition rows do not match");
         return 0;
     }
-    if ((wanted_video && !h3_gpu_tensor_write_f32_range(
+    if ((wanted_video && !h3_gpu_tensor_write_range(
              dit->video_input, 0, condition_video_rows, wanted_video)) ||
-        (wanted_audio && !h3_gpu_tensor_write_f32_range(
+        (wanted_audio && !h3_gpu_tensor_write_range(
              dit->audio_input, 0, condition_audio_rows, wanted_audio))) {
         fail(error, error_size, "cannot refresh prepared DiT conditions");
         return 0;
@@ -2895,76 +2754,14 @@ int h3_dit_reset_run(h3_dit *dit,
     return 1;
 }
 
-int h3_dit_forward(h3_dit *dit, int step,
-                   const float *video_latent, const float *audio_latent,
-                   float *video_velocity, float *audio_velocity,
-                   char *error, size_t error_size) {
-    if (error && error_size) error[0] = '\0';
-    if (!dit || step < 0 || step >= h3_dit_schedule_steps(dit->schedule) ||
-        !video_latent || !audio_latent || !video_velocity || !audio_velocity) {
-        fail(error, error_size, "invalid DiT forward arguments");
-        return 0;
-    }
-    size_t video_row_elements = (size_t)dit->video_rows * VIDEO_PATCH;
-    size_t audio_row_elements = (size_t)dit->audio_rows * AUDIO_CHANNELS;
-    float *video_rows = malloc(video_row_elements * sizeof(*video_rows));
-    float *audio_rows = malloc(audio_row_elements * sizeof(*audio_rows));
-    uint16_t *video_out = malloc(video_row_elements * sizeof(*video_out));
-    uint16_t *audio_out = malloc(audio_row_elements * sizeof(*audio_out));
-    float *video_f32 = malloc(video_row_elements * sizeof(*video_f32));
-    float *audio_f32 = malloc(audio_row_elements * sizeof(*audio_f32));
-    if (!video_rows || !audio_rows || !video_out || !audio_out ||
-        !video_f32 || !audio_f32) {
-        fail(error, error_size, "out of memory packing DiT latents");
-        free(video_rows); free(audio_rows); free(video_out); free(audio_out);
-        free(video_f32); free(audio_f32);
-        return 0;
-    }
-    int ok = h3_dit_patchify_video(video_latent, VIDEO_CHANNELS,
-        dit->latent_t, dit->latent_h, dit->latent_w, video_rows,
-        video_row_elements) &&
-        h3_dit_pack_audio(audio_latent, AUDIO_CHANNELS, dit->audio_t,
-                          audio_rows, audio_row_elements) &&
-        h3_gpu_tensor_write_f32_range(dit->video_input,
-                                      (size_t)dit->video_condition_rows * VIDEO_PATCH,
-                                      video_rows, video_row_elements) &&
-        h3_gpu_tensor_write_f32_range(dit->audio_input,
-                                      (size_t)dit->audio_condition_rows * AUDIO_CHANNELS,
-                                      audio_rows, audio_row_elements);
-    if (!ok) fail(error, error_size, "cannot pack/write DiT input latents");
-    if (ok) ok = encode_forward(dit, step, 1, 1, 0, error, error_size);
-    if (ok) ok = h3_gpu_tensor_read_bf16(dit->video_output_bf16, video_out,
-                                         video_row_elements) &&
-                 h3_gpu_tensor_read_bf16(dit->audio_output_bf16, audio_out,
-                                         audio_row_elements);
-    if (!ok && (!error || !*error)) fail(error, error_size, "cannot read DiT output");
-    if (ok) {
-        for (size_t index = 0; index < video_row_elements; index++) {
-            uint32_t bits = (uint32_t)video_out[index] << 16;
-            memcpy(&video_f32[index], &bits, sizeof(bits));
-        }
-        for (size_t index = 0; index < audio_row_elements; index++) {
-            uint32_t bits = (uint32_t)audio_out[index] << 16;
-            memcpy(&audio_f32[index], &bits, sizeof(bits));
-        }
-    }
-    if (ok) ok = h3_dit_unpatchify_video(video_f32, VIDEO_CHANNELS,
-        dit->latent_t, dit->latent_h, dit->latent_w, video_velocity,
-        h3_dit_video_elements(dit)) &&
-        h3_dit_unpack_audio(audio_f32, AUDIO_CHANNELS, dit->audio_t,
-                            audio_velocity, h3_dit_audio_elements(dit));
-    if (!ok && (!error || !*error)) fail(error, error_size, "cannot unpack DiT output");
-    free(video_rows); free(audio_rows); free(video_out); free(audio_out);
-    free(video_f32); free(audio_f32);
-    return ok;
-}
-
 int h3_dit_get_gpu_stats(const h3_dit *dit, h3_gpu_stats *stats) {
     return dit && h3_gpu_get_stats(dit->gpu, stats);
 }
 
-static float extrapolation_ratio(float current_sigma, float last_sigma,
-                                 float previous_sigma, int have_previous) {
+static inline float extrapolation_ratio(float current_sigma,
+                                        float last_sigma,
+                                        float previous_sigma,
+                                        int have_previous) {
     if (!have_previous) return 0.0f;
     float denominator = last_sigma - previous_sigma;
     float ratio = denominator != 0.0f
@@ -2976,27 +2773,11 @@ static float extrapolation_ratio(float current_sigma, float last_sigma,
     return ratio;
 }
 
-static void extrapolate_velocity(float *output, const float *last,
-                                 const float *previous, size_t count,
-                                 float current_sigma, float last_sigma,
-                                 float previous_sigma, int have_previous) {
-    if (!have_previous) {
-        memcpy(output, last, count * sizeof(*output));
-        return;
-    }
-    float ratio = extrapolation_ratio(current_sigma, last_sigma,
-                                      previous_sigma, have_previous);
-    for (size_t index = 0; index < count; index++)
-        output[index] = last[index] +
-                        ratio * (last[index] - previous[index]);
-}
-
 int h3_dit_reuse_schedule(int steps, int reuse_interval, uint8_t *selected,
                           size_t selected_count) {
     if (steps < 1 || reuse_interval < 1 || reuse_interval > 32 || !selected ||
         selected_count < (size_t)steps) return -1;
     memset(selected, 0, (size_t)steps);
-
     int count = 0;
     for (int step = 0; step < steps; step++) {
         if (reuse_interval == 1 || step == 0 || step == steps - 1 ||
@@ -3008,6 +2789,7 @@ int h3_dit_reuse_schedule(int steps, int reuse_interval, uint8_t *selected,
     return count;
 }
 
+// TODO: Move to config "reuse_steps" array
 static int parse_reuse_steps(int steps, uint8_t *selected) {
     const char *text = getenv("H3_REUSE_STEPS");
     if (!text || !*text) return 0;
@@ -3030,14 +2812,6 @@ static int parse_reuse_steps(int steps, uint8_t *selected) {
     return selected[0] && selected[steps - 1] ? count : -1;
 }
 
-static int gpu_sampler_requested(const h3_dit *dit) {
-    const char *cpu = getenv("H3_CPU_SAMPLER");
-    if (cpu && *cpu && strcmp(cpu, "0")) return 0;
-    const char *value = getenv("H3_GPU_SAMPLER");
-    if (value) return *value && strcmp(value, "0");
-    return h3_gpu_is_m5(dit->gpu);
-}
-
 static unsigned gpu_sampler_window(void) {
     const char *value = getenv("H3_GPU_SAMPLER_WINDOW");
     if (!value || !*value) return 1;
@@ -3047,18 +2821,65 @@ static unsigned gpu_sampler_window(void) {
         ? (unsigned)parsed : 1;
 }
 
+// TODO: Integrate denoise_euler_gpu into h3_dit_denoise_euler. ...
+// ... Favor ping-ponging to reduce rampant allocating
+int h3_dit_denoise(h3_dit *dit, h3_config *config,
+                   h3_gpu_tensor **video_out, h3_gpu_tensor **audio_out,
+                   h3_dit_progress progress, void *progress_opaque,
+                   h3_dit_preview preview, void *preview_opaque,
+                   char *error, size_t error_size) {
+    h3_gpu *gpu = dit->gpu;
+    int ok = 1;
+    if (error && error_size) error[0] = '\0';
 
+    // Check for valid dit denoise parameters
+    if (!dit ||
+        config->reuse < 1 ||
+        config->reuse > 32 ||
+        dit->sigmas.steps != h3_dit_schedule_steps(dit->schedule)) {
+        fail(error, error_size, "invalid denoise parameters");
+        return 0;
+    }
 
-static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
-                             float *audio_latent, int reuse_interval,
-                             int preview_mode,
-                             h3_dit_progress progress, void *progress_opaque,
-                             h3_dit_preview preview, void *preview_opaque,
-                             char *error, size_t error_size) {
+#define OP(call, label) do {                                                    \
+    if (!gpu_op(dit, (call), error, error_size, label)) { ok = 0; goto end; }   \
+} while (0)
+
+    // Verify latents and rows size
+    size_t video_latent_count = (size_t)VIDEO_CHANNELS * dit->latent_t * dit->latent_h * dit->latent_w;
+    size_t audio_latent_count = (size_t)AUDIO_CHANNELS * AUDIO_STREAMS * dit->audio_t;
+    size_t video_count = (size_t)dit->video_rows * VIDEO_PATCH;
+    size_t audio_count = (size_t)dit->audio_rows * AUDIO_CHANNELS;
+    if (video_latent_count != video_count || audio_latent_count != audio_count) {
+        fail(error, error_size, "latents and rows size mismatch");
+        return 0;
+    }
+    // Count and offset of latents within input
+    size_t video_offset = (size_t)dit->video_condition_rows * VIDEO_PATCH;
+    size_t audio_offset = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+    if (video_count > UINT32_MAX || audio_count > UINT32_MAX ||
+        video_offset > UINT32_MAX - video_count || audio_offset > UINT32_MAX - audio_count) {
+        fail(error, error_size, "latent size too large or offset out of bounds");
+        return 0;
+    }
+
+    // Create video/audio tensors
+    h3_gpu_tensor *video_latent = h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32);
+    h3_gpu_tensor *audio_latent = h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32);
+    h3_gpu_tensor *x0_scratch = preview && config->preview_mode == H3_PREVIEW_ESTIMATE
+        ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
+    if (!video_latent || !audio_latent ||
+        (preview && config->preview_mode == H3_PREVIEW_ESTIMATE && !x0_scratch)) {
+        fail(error, error_size, "out of memory allocating latent/row tensors");
+        ok = 0;
+        goto end;
+    }
+
+    // Determine reuse policy
     uint8_t selected[H3_MAX_STEPS] = {0};
     int selected_count = h3_dit_reuse_schedule(
-        dit->sigmas.steps, reuse_interval, selected, sizeof(selected));
-    int custom_count = reuse_interval > 1 ?
+        dit->sigmas.steps, config->reuse, selected, sizeof(selected));
+    int custom_count = config->reuse > 1 ?
         parse_reuse_steps(dit->sigmas.steps, selected) : 0;
     if (selected_count < 0 || custom_count < 0) {
         fail(error, error_size,
@@ -3067,84 +2888,82 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
         return 0;
     }
     if (custom_count > 0) selected_count = custom_count;
-    if (reuse_interval > 1 && getenv("H3_PROFILE"))
-        fprintf(stderr, "h3: %s GPU reuse schedule has %d evaluations\n",
+    if (config->reuse > 1 && getenv("H3_PROFILE"))
+        fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
                 custom_count > 0 ? "custom" : "selected", selected_count);
+    // Only allocate reuse velocity tensors if needed
+    if (config->reuse > 1 && !prepare_previous_velocities(dit, error, error_size)) {
+        fail(error, error_size, "failed to prepare reuse velocity tensors");
+        return 0;
+    }
+
+    // TODO: Get rid if this, determine a rational approach if
     unsigned window = gpu_sampler_window();
     int disable_command_split = window == 1 &&
                                 getenv("H3_DIT_COMMAND_BLOCKS") == NULL;
     if (getenv("H3_PROFILE"))
-        fprintf(stderr, "h3: GPU sampler encode window is %s; internal split "
+        fprintf(stderr, "h3: sampler encode window is %s; internal split "
                 "%s\n", window ? "bounded" : "unbounded",
                 disable_command_split ? "disabled" : "enabled");
 
-    size_t video_count = (size_t)dit->video_rows * VIDEO_PATCH;
-    size_t audio_count = (size_t)dit->audio_rows * AUDIO_CHANNELS;
-    size_t video_offset = (size_t)dit->video_condition_rows * VIDEO_PATCH;
-    size_t audio_offset = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
-    if (video_count > UINT32_MAX || audio_count > UINT32_MAX ||
-        video_offset > UINT32_MAX - video_count ||
-        audio_offset > UINT32_MAX - audio_count ||
-        (reuse_interval > 1 &&
-         !prepare_previous_velocities(dit, error, error_size))) return 0;
+    // Generate noise, patchify video and pack audio, then copy to input
+    // TODO: Generate directly into video and audio input via offset and count?
+    h3_rng rng;
+    h3_rng_seed(&rng, config->seed);
+    OP(h3_gpu_begin(gpu),
+        "denoise input begin");
+    OP(h3_gpu_randn(gpu, video_latent, &rng, 1.0, (uint32_t)video_count),
+        "denoise input noise video");
+    OP(h3_gpu_randn(gpu, audio_latent, &rng, 1.0, (uint32_t)audio_count),
+        "denoise input noise audio");
+    OP(h3_gpu_copy(gpu, dit->video_input, video_offset, video_latent, 0, video_count),
+        "denoise input copy video");
+    //OP(h3_gpu_patchify(gpu, dit->video_input, video_offset, video_latent, dit->latent_t, dit->latent_h, dit->latent_w),
+    //    "denoise input patchify");
+    OP(h3_gpu_copy(gpu, dit->audio_input, audio_offset, audio_latent, 0, audio_count),
+        "denoise input copy audio");
+    //OP(h3_gpu_pack_audio(gpu, dit->audio_input, audio_offset, audio_latent, dit->audio_t),
+    //    "denoise input pack audio");
+    OP(h3_gpu_submit(gpu),
+        "denoise input submit");
 
-    float *video_rows = malloc(video_count * sizeof(*video_rows));
-    float *audio_rows = malloc(audio_count * sizeof(*audio_rows));
-    h3_gpu_tensor *x0_scratch = preview && preview_mode == H3_PREVIEW_ESTIMATE
-        ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
-    if (!video_rows || !audio_rows ||
-        (preview && preview_mode == H3_PREVIEW_ESTIMATE && !x0_scratch)) {
-        fail(error, error_size, "out of memory packing GPU Euler latents");
-        free(video_rows);
-        free(audio_rows);
-        h3_gpu_tensor_free(x0_scratch);
-        return 0;
+    int steps = dit->sigmas.steps;
+    if (dit->lup) {
+        h3_lup_context *context = h3_lup_get_context(dit->lup);
+        steps += context->config->steps;
     }
-    int ok = h3_dit_patchify_video(video_latent, VIDEO_CHANNELS,
-        dit->latent_t, dit->latent_h, dit->latent_w, video_rows, video_count) &&
-        h3_dit_pack_audio(audio_latent, AUDIO_CHANNELS, dit->audio_t,
-                          audio_rows, audio_count) &&
-        h3_gpu_tensor_write_f32_range(dit->video_input, video_offset,
-                                      video_rows, video_count) &&
-        h3_gpu_tensor_write_f32_range(dit->audio_input, audio_offset,
-                                      audio_rows, audio_count);
-    if (!ok) fail(error, error_size, "cannot pack/write GPU Euler latents");
-
     int last_evaluated = -1;
     int previous_evaluated = -1;
     unsigned pending_evaluations = 0;
     int command_active = 0;
-    for (int step = 0; step < dit->sigmas.steps && ok; step++) {
-        report(progress, progress_opaque, "denoise enqueue", step,
-               dit->sigmas.steps);
+    for (int step_i = 0, step = 0; step_i < steps && ok; step++, step_i++) {
+        report(progress, progress_opaque, "denoise", step_i, steps);
+
         if (!command_active) {
-            ok = gpu_op(dit, h3_gpu_begin(dit->gpu), error, error_size,
-                        "begin GPU Euler command chain");
-            command_active = ok;
+            OP(h3_gpu_begin(gpu),
+                "denoise step begin");
+            command_active = 1;
         }
-        if (!ok) break;
+
         int evaluate = selected[step];
         if (evaluate) {
-            if (last_evaluated >= 0 && reuse_interval > 1) {
-                ok = gpu_op(dit, h3_gpu_copy_bf16(
-                    dit->gpu, dit->previous_video_velocity, 0,
-                    dit->video_output_bf16, 0, video_count),
-                    error, error_size, "cache previous video velocity") &&
-                    gpu_op(dit, h3_gpu_copy_bf16(
-                    dit->gpu, dit->previous_audio_velocity, 0,
-                    dit->audio_output_bf16, 0, audio_count),
-                    error, error_size, "cache previous audio velocity");
-                if (ok) previous_evaluated = last_evaluated;
+            // Reuse: Cache previous velocity
+            if (last_evaluated >= 0 && config->reuse > 1) {
+                OP(h3_gpu_copy(gpu, dit->previous_video_velocity, 0, dit->video_output_bf16, 0, video_count),
+                    "cache previous video velocity");
+                OP(h3_gpu_copy(gpu, dit->previous_audio_velocity, 0, dit->audio_output_bf16, 0, audio_count),
+                    "cache previous audio velocity");
+                previous_evaluated = last_evaluated;
             }
-            if (ok) ok = encode_forward(dit, step, 0, 0,
-                                        disable_command_split,
-                                        error, error_size);
-            if (ok) {
-                last_evaluated = step;
-                pending_evaluations++;
+
+            // Forward
+            if (!encode_forward(dit, step, 0, 0, disable_command_split, error, error_size)) {
+                ok = 0;
+                goto end;
             }
+            last_evaluated = step;
+            pending_evaluations++;
         }
-        if (!ok) break;
 
         float video_ratio = evaluate ? 0.0f : extrapolation_ratio(
             dit->sigmas.video[step], dit->sigmas.video[last_evaluated],
@@ -3160,273 +2979,145 @@ static int denoise_euler_gpu(h3_dit *dit, float *video_latent,
             ? dit->previous_video_velocity : dit->video_output_bf16;
         const h3_gpu_tensor *previous_audio = previous_evaluated >= 0
             ? dit->previous_audio_velocity : dit->audio_output_bf16;
-        ok = gpu_op(dit, h3_gpu_euler_bf16(
-                dit->gpu, dit->video_input, video_offset,
-                dit->video_output_bf16, previous_video, (uint32_t)video_count,
-                dit->sigmas.video[step] - dit->sigmas.video[step + 1],
-                video_ratio), error, error_size, "GPU video Euler step") &&
-             gpu_op(dit, h3_gpu_euler_bf16(
-                dit->gpu, dit->audio_input, audio_offset,
-                dit->audio_output_bf16, previous_audio, (uint32_t)audio_count,
-                dit->sigmas.audio[step] - dit->sigmas.audio[step + 1],
-                audio_ratio), error, error_size, "GPU audio Euler step");
-        if (ok && (evaluate || preview)) {
+        OP(h3_gpu_euler(gpu, dit->video_input, video_offset,
+                        dit->video_output_bf16, previous_video,
+                        (uint32_t)video_count,
+                        dit->sigmas.video[step] - dit->sigmas.video[step + 1],
+                        video_ratio),
+            "denoise step euler video");
+        OP(h3_gpu_euler(gpu, dit->audio_input, audio_offset,
+                        dit->audio_output_bf16, previous_audio,
+                        (uint32_t)audio_count,
+                        dit->sigmas.audio[step] - dit->sigmas.audio[step + 1],
+                        audio_ratio),
+            "denoise step euler audio");
+        if (evaluate || preview) {
             int finish = preview || step + 1 == dit->sigmas.steps ||
                          (window && pending_evaluations >= window);
-            ok = gpu_op(dit, finish ? h3_gpu_submit(dit->gpu)
-                                    : h3_gpu_continue(dit->gpu),
-                        error, error_size,
-                        finish ? "submit GPU Euler window"
-                               : "continue GPU Euler command chain");
-            if (ok && finish) {
+            OP(finish ? h3_gpu_submit(gpu)
+                      : h3_gpu_continue(gpu),
+                finish ? "denoise submit window"
+                       : "denoise continue");
+            if (finish) {
                 command_active = 0;
                 pending_evaluations = 0;
             }
         }
-        if (ok && preview && preview_mode == H3_PREVIEW_ESTIMATE) {
+        if (preview && config->preview_mode == H3_PREVIEW_ESTIMATE) {
             /* x0 = x_t + sigma_t * v, reusing the exact velocity composite
              * (last + ratio * (last - previous)) this step's real Euler
-             * update just applied — see h3_dit_denoise_euler_preview's doc
+             * update just applied — see h3_dit_denoise_euler's doc
              * comment. Computed into a scratch tensor so the real sampling
              * state (dit->video_input) is untouched. */
-            ok = gpu_op(dit, h3_gpu_begin(dit->gpu), error, error_size,
-                        "begin GPU preview estimate") &&
-                 gpu_op(dit, h3_gpu_copy_f32(
-                     dit->gpu, x0_scratch, 0, dit->video_input, video_offset,
-                     video_count), error, error_size,
-                     "copy preview estimate base") &&
-                 gpu_op(dit, h3_gpu_euler_bf16(
-                     dit->gpu, x0_scratch, 0, dit->video_output_bf16,
-                     previous_video, (uint32_t)video_count,
-                     dit->sigmas.video[step + 1], video_ratio),
-                     error, error_size, "GPU preview estimate step") &&
-                 gpu_op(dit, h3_gpu_submit(dit->gpu), error, error_size,
-                        "submit GPU preview estimate");
+            OP(h3_gpu_begin(gpu),
+                "denoise preview estimate begin");
+            OP(h3_gpu_copy(gpu, x0_scratch, 0, dit->video_input, video_offset, video_count),
+                "denoise preview estimate copy");
+            OP(h3_gpu_euler(gpu, x0_scratch, 0, dit->video_output_bf16,
+                            previous_video, (uint32_t)video_count,
+                            dit->sigmas.video[step + 1], video_ratio),
+                "denoise preview estimate step");
+            OP(h3_gpu_submit(gpu),
+                "denoise preview estimate submit");
         }
-        if (ok && preview) {
-            const h3_gpu_tensor *source = preview_mode == H3_PREVIEW_ESTIMATE
+        if (preview) {
+            const h3_gpu_tensor *source = config->preview_mode == H3_PREVIEW_ESTIMATE
                 ? x0_scratch : dit->video_input;
-            size_t source_offset = preview_mode == H3_PREVIEW_ESTIMATE
+            size_t source_offset = config->preview_mode == H3_PREVIEW_ESTIMATE
                 ? 0 : video_offset;
-            ok = h3_gpu_tensor_read_f32_range(
-                     source, source_offset, video_rows, video_count) &&
-                 h3_dit_unpatchify_video(
-                     video_rows, VIDEO_CHANNELS, dit->latent_t, dit->latent_h,
-                     dit->latent_w, video_latent,
-                     h3_dit_video_elements(dit));
-            if (!ok) {
-                fail(error, error_size,
-                     "cannot read GPU Euler preview latent at step %d", step);
-            } else if (preview(step + 1, dit->sigmas.steps, video_latent,
-                               h3_dit_video_elements(dit), preview_opaque)) {
+            OP(h3_gpu_begin(gpu),
+                "denoise preview begin");
+            OP(h3_gpu_unpatchify(gpu, video_latent, source, source_offset, dit->latent_t, dit->latent_h, dit->latent_w),
+                "denoise preview unpatchify");
+            OP(h3_gpu_submit(gpu),
+                "denoise preview submit");
+            if (preview(step + 1, dit->sigmas.steps,
+                        video_latent, h3_dit_video_elements(dit),
+                        preview_opaque)) {
                 fail(error, error_size,
                      "denoising preview stopped at step %d", step + 1);
                 ok = 0;
+                goto end;
             }
         }
-        if (ok) report(progress, progress_opaque, "denoise enqueue", step + 1,
-                       dit->sigmas.steps);
-    }
-    if (ok && command_active)
-        ok = gpu_op(dit, h3_gpu_submit(dit->gpu), error, error_size,
-                    "submit GPU Euler denoise");
-    if (ok) ok = h3_gpu_tensor_read_f32_range(
-                     dit->video_input, video_offset, video_rows, video_count) &&
-                 h3_gpu_tensor_read_f32_range(
-                     dit->audio_input, audio_offset, audio_rows, audio_count);
-    if (!ok && (!error || !*error))
-        fail(error, error_size, "cannot read GPU Euler latents");
-    if (ok) ok = h3_dit_unpatchify_video(
-                     video_rows, VIDEO_CHANNELS, dit->latent_t, dit->latent_h,
-                     dit->latent_w, video_latent, h3_dit_video_elements(dit)) &&
-                 h3_dit_unpack_audio(audio_rows, AUDIO_CHANNELS, dit->audio_t,
-                                     audio_latent,
-                                     h3_dit_audio_elements(dit));
-    if (!ok && (!error || !*error))
-        fail(error, error_size, "cannot unpack GPU Euler latents");
-    free(video_rows);
-    free(audio_rows);
-    h3_gpu_tensor_free(x0_scratch);
-    if (ok) report(progress, progress_opaque, "denoise", dit->sigmas.steps,
-                   dit->sigmas.steps);
-    h3_gpu_profile_mark(dit->gpu, "GPU Euler denoise");
-    return ok;
-}
 
-int h3_dit_denoise(h3_dit *dit, float *video_latent, float *audio_latent,
-                   h3_dit_progress progress, void *progress_opaque,
-                   char *error, size_t error_size) {
-    if (error && error_size) error[0] = '\0';
-    if (!dit || !video_latent || !audio_latent ||
-        dit->sigmas.steps != h3_dit_schedule_steps(dit->schedule)) {
-        fail(error, error_size, "invalid DiT denoising arguments");
-        return 0;
-    }
-    size_t video_count = h3_dit_video_elements(dit);
-    size_t audio_count = h3_dit_audio_elements(dit);
-    float *video_velocity = malloc(video_count * sizeof(*video_velocity));
-    float *audio_velocity = malloc(audio_count * sizeof(*audio_velocity));
-    float *video_denoised = malloc(video_count * sizeof(*video_denoised));
-    float *audio_denoised = malloc(audio_count * sizeof(*audio_denoised));
-    float *old_video = malloc(video_count * sizeof(*old_video));
-    float *old_audio = malloc(audio_count * sizeof(*old_audio));
-    float *video_next = malloc(video_count * sizeof(*video_next));
-    float *audio_next = malloc(audio_count * sizeof(*audio_next));
-    if (!video_velocity || !audio_velocity || !video_denoised ||
-        !audio_denoised || !old_video || !old_audio || !video_next ||
-        !audio_next) {
-        fail(error, error_size, "out of memory allocating RES solver state");
-        free(video_velocity); free(audio_velocity);
-        free(video_denoised); free(audio_denoised);
-        free(old_video); free(old_audio);
-        free(video_next); free(audio_next);
-        return 0;
-    }
-    int ok = 1;
-    for (int step = 0; step < dit->sigmas.steps && ok; step++) {
-        report(progress, progress_opaque, "denoise", step, dit->sigmas.steps);
-        ok = h3_dit_forward(dit, step, video_latent, audio_latent,
-                            video_velocity, audio_velocity,
-                            error, error_size);
-        float sigma = dit->sigmas.video[step];
-        float timestep = 1.0f - sigma;
-        float sigma_from_timestep = 1.0f - timestep;
-        float audio_slope = (float)h3_time_shift_slope(
-            sigma, H3_VIDEO_SIGMA_SHIFT, H3_AUDIO_SIGMA_SHIFT);
-        if (ok) {
-            for (size_t index = 0; index < video_count; index++)
-                video_denoised[index] = video_latent[index] +
-                    sigma_from_timestep * video_velocity[index];
-            for (size_t index = 0; index < audio_count; index++)
-                audio_denoised[index] = audio_latent[index] +
-                    sigma_from_timestep * audio_velocity[index] * audio_slope;
-            ok = h3_res_step(video_next, video_latent, video_denoised,
-                             step ? old_video : NULL, video_count,
-                             dit->sigmas.video, step, dit->sigmas.steps) &&
-                 h3_res_step(audio_next, audio_latent, audio_denoised,
-                             step ? old_audio : NULL, audio_count,
-                             dit->sigmas.video, step, dit->sigmas.steps);
-            if (!ok) fail(error, error_size, "RES solver rejected step %d", step);
-        }
-        if (ok) {
-            memcpy(video_latent, video_next,
-                   video_count * sizeof(*video_latent));
-            memcpy(audio_latent, audio_next,
-                   audio_count * sizeof(*audio_latent));
-            memcpy(old_video, video_denoised,
-                   video_count * sizeof(*old_video));
-            memcpy(old_audio, audio_denoised,
-                   audio_count * sizeof(*old_audio));
-        }
-    }
-    if (ok) report(progress, progress_opaque, "denoise", dit->sigmas.steps, dit->sigmas.steps);
-    free(video_velocity); free(audio_velocity);
-    free(video_denoised); free(audio_denoised);
-    free(old_video); free(old_audio);
-    free(video_next); free(audio_next);
-    h3_gpu_profile_mark(dit->gpu, "RES denoise");
-    return ok;
-}
-
-int h3_dit_denoise_euler_preview(
-                         h3_dit *dit, float **video_latent,
-                         float *audio_latent, int reuse_interval,
-                         int preview_mode,
-                         h3_dit_progress progress, void *progress_opaque,
-                         h3_dit_preview preview, void *preview_opaque,
-                         char *error, size_t error_size) {
-    if (error && error_size) error[0] = '\0';
-    if (!dit || !*video_latent || !audio_latent || reuse_interval < 1 ||
-        reuse_interval > 32 ||
-        dit->sigmas.steps != h3_dit_schedule_steps(dit->schedule)) {
-        fail(error, error_size, "invalid Euler denoising arguments");
-        return 0;
-    }
-    if (gpu_sampler_requested(dit))
-        return denoise_euler_gpu(dit, *video_latent, audio_latent,
-                                 reuse_interval, preview_mode,
-                                 progress, progress_opaque,
-                                 preview, preview_opaque,
-                                 error, error_size);
-    uint8_t selected[H3_MAX_STEPS] = {0};
-    int selected_count = h3_dit_reuse_schedule(
-        dit->sigmas.steps, reuse_interval, selected, sizeof(selected));
-    int custom_count = reuse_interval > 1 ?
-        parse_reuse_steps(dit->sigmas.steps, selected) : 0;
-    if (selected_count < 0 || custom_count < 0) {
-        fail(error, error_size,
-             "H3_REUSE_STEPS must be increasing and include 0 and %d",
-             dit->sigmas.steps - 1);
-        return 0;
-    }
-    if (custom_count > 0) selected_count = custom_count;
-    if (reuse_interval > 1 && getenv("H3_PROFILE"))
-        fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
-                custom_count > 0 ? "custom" : "selected", selected_count);
-    size_t video_count = h3_dit_video_elements(dit);
-    size_t audio_count = h3_dit_audio_elements(dit);
-    float *video_velocity = malloc(video_count * sizeof(*video_velocity));
-    float *audio_velocity = malloc(audio_count * sizeof(*audio_velocity));
-    float *last_video = reuse_interval > 1
-        ? malloc(video_count * sizeof(*last_video)) : NULL;
-    float *previous_video = reuse_interval > 1
-        ? malloc(video_count * sizeof(*previous_video)) : NULL;
-    float *last_audio = reuse_interval > 1
-        ? malloc(audio_count * sizeof(*last_audio)) : NULL;
-    float *previous_audio = reuse_interval > 1
-        ? malloc(audio_count * sizeof(*previous_audio)) : NULL;
-    if (!video_velocity || !audio_velocity ||
-        (reuse_interval > 1 &&
-         (!last_video || !previous_video || !last_audio || !previous_audio))) {
-        fail(error, error_size, "out of memory allocating Euler velocities");
-        free(video_velocity); free(audio_velocity);
-        free(last_video); free(last_audio);
-        free(previous_video); free(previous_audio);
-        return 0;
-    }
-
-    int steps = dit->sigmas.steps;
-    if (dit->lup) {
-        h3_lup_ctx *ctx = h3_lup_get_ctx(dit->lup);
-        steps += ctx->steps;
-    }
-
-    int ok = 1;
-    int last_evaluated = -1;
-    int previous_evaluated = -1;
-    for (int step_i = 0, step = 0; step_i < steps && ok; step_i++, step++) {
-        report(progress, progress_opaque, "denoise", step_i, steps);
-
-        if(dit->lup) {
-            h3_lup_ctx *ctx = h3_lup_get_ctx(dit->lup);
-            int lup_steps_lores = steps - ctx->steps;
-            if (step_i == lup_steps_lores) {
+        // Latent upscaler, free after upscaling
+        if (dit->lup) {
+            h3_lup_context *context = h3_lup_get_context(dit->lup);
+            int steps_hires = context->config->steps;
+            int steps_lores = steps - steps_hires;
+            if ((step_i + 1) == steps_lores) {
+                // TODO: Figure out all this command splitting, I'm thinking one command per step, one per lup
+                if (command_active) {
+                    OP(h3_gpu_submit(gpu),
+                        "denoise step submit");
+                    command_active = 0;
+                }
+                report(progress, progress_opaque, "denoise", step_i + 1, steps);
+                // Unpatchify
+                OP(h3_gpu_begin(gpu),
+                    "denoise lup input begin");
+                OP(h3_gpu_unpatchify(gpu, video_latent, dit->video_input, video_offset, dit->latent_t, dit->latent_h, dit->latent_w),
+                    "denoise lup input unpatchify");
+                OP(h3_gpu_copy(gpu, audio_latent, 0, dit->audio_input, audio_offset, audio_count),
+                    "denoise lup input copy audio");
+                //OP(h3_gpu_unpack_audio(gpu, audio_latent, dit->audio_input, audio_offset, dit->audio_t),
+                //    "denoise lup input unpack audio");
+                OP(h3_gpu_submit(gpu),
+                    "denoise lup input submit");
                 // Free old DiT activations
                 lup_free_dit(dit);
-                // Latent Upscaler Forward
+                // LUP
                 lup_progress lup_state = {progress, progress_opaque};
-                ok = h3_lup_forward(dit->lup, video_latent,
-                                    &dit->latent_t, &dit->latent_h, &dit->latent_w,
-                                    lup_run_report, &lup_state, error, error_size);
+                // LUP Load
+                ok = h3_lup_load(dit->lup, dit->gpu,
+                                 lup_load_report, &lup_state,
+                                 error, error_size);
+                if (!ok) {
+                    fail(error, error_size, "latent upscaler load failed");
+                    goto free_lup;
+                }
+                // LUP Forward
+                ok = h3_lup_forward(dit->lup, &video_latent,
+                                    dit->latent_t, dit->latent_h, dit->latent_w,
+                                    lup_forward_report, &lup_state,
+                                    error, error_size);
                 if (!ok) {
                     fail(error, error_size, "latent upscaler forward failed");
-                    break;
+                    goto free_lup;
                 }
-                // Update DiT
-                ok = lup_update_dit(dit, progress, progress_opaque, error, error_size);
-                if (!ok) {
-                    h3_lup_free(dit->lup);
-                    dit->lup = NULL;
-                    fail(error, error_size, "latent upscaler update failed");
-                    break;
-                }
+                // Retain LUP context
+                h3_lup_context context_retained = *context;
+            free_lup:
                 // Free Latent Upscaler
                 h3_lup_free(dit->lup);
                 dit->lup = NULL;
+                // Break if hi-res pass is disabled
+                if (!ok || steps_hires <= 0) break;
+                // Update DiT
+                ok = lup_update_dit(dit, &context_retained, video_latent, audio_latent, progress, progress_opaque, error, error_size);
+                if (!ok) {
+                    fail(error, error_size, "latent upscaler update failed");
+                    break;
+                }
+                //printf("\nvideo_offset %d\n", video_offset);
+                //printf("\naudio_offset %d\n", audio_offset);
+                //fflush(stdout);
+                // Patchify
+                OP(h3_gpu_begin(gpu),
+                    "denoise lup output begin");
+                OP(h3_gpu_patchify(gpu, dit->video_input, video_offset, video_latent, dit->latent_t, dit->latent_h, dit->latent_w),
+                    "denoise lup output patchify");
+                OP(h3_gpu_copy(gpu, dit->audio_input, audio_offset, audio_latent, 0, audio_count),
+                    "denoise lup output copy audio");
+                //OP(h3_gpu_pack_audio(gpu, dit->audio_input, audio_offset, audio_latent, dit->audio_t),
+                //    "denoise lup output pack audio");
+                OP(h3_gpu_submit(gpu),
+                    "denoise lup output submit");
                 // Reset reuse policy
                 selected_count = h3_dit_reuse_schedule(
-                    ctx->steps, reuse_interval, selected, sizeof(selected));
-                custom_count = reuse_interval > 1 ?
+                    dit->sigmas.steps, config->reuse, selected, sizeof(selected));
+                custom_count = config->reuse > 1 ?
                     parse_reuse_steps(dit->sigmas.steps, selected) : 0;
                 if (selected_count < 0 || custom_count < 0) {
                     fail(error, error_size,
@@ -3435,39 +3126,155 @@ int h3_dit_denoise_euler_preview(
                     return 0;
                 }
                 if (custom_count > 0) selected_count = custom_count;
-                if (reuse_interval > 1 && getenv("H3_PROFILE"))
+                if (config->reuse > 1 && getenv("H3_PROFILE"))
                     fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
                             custom_count > 0 ? "custom" : "selected", selected_count);
+                // Only allocate reuse velocity tensors if needed
+                if (config->reuse > 1 && !prepare_previous_velocities(dit, error, error_size)) {
+                    fail(error, error_size, "failed to prepare reuse velocity tensors");
+                    return 0;
+                }
                 // Reset local function vars
-                video_count = h3_dit_video_elements(dit);
-                free(video_velocity);
-                video_velocity = malloc(video_count * sizeof(*video_velocity));
-                last_video = reuse_interval > 1 ? malloc(video_count * sizeof(*last_video)) : NULL;
-                previous_video = reuse_interval > 1 ? malloc(video_count * sizeof(*previous_video)) : NULL;
+                video_count = (size_t)dit->video_rows * VIDEO_PATCH;
+                free_tensor(&x0_scratch);
+                x0_scratch = preview && config->preview_mode == H3_PREVIEW_ESTIMATE
+                    ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
                 // Reset step for hi-res pass
-                step = 0;
-                report(progress, progress_opaque, "denoise", step_i, steps);
+                step = -1; // Will be 0 after this iter finishes
             }
         }
 
+        report(progress, progress_opaque, "denoise", step_i + 1, steps);
+    }
+    if (command_active)
+        OP(h3_gpu_submit(gpu),
+            "denoise step submit");
+    report(progress, progress_opaque, "denoise", steps, steps);
+
+    // Unpatchify video and unpack audio
+    OP(h3_gpu_begin(gpu),
+        "denoise output begin");
+    OP(h3_gpu_unpatchify(gpu, video_latent, dit->video_input, video_offset, dit->latent_t, dit->latent_h, dit->latent_w),
+        "denoise output unpatchify");
+    // Leave audio packed for audio vae
+    OP(h3_gpu_copy(gpu, audio_latent, 0, dit->audio_input, audio_offset, audio_count),
+        "denoise output copy audio");
+    //OP(h3_gpu_unpack_audio(gpu, audio_latent, dit->audio_input, audio_offset, dit->audio_t),
+    //    "denoise output unpack audio");
+    OP(h3_gpu_submit(gpu),
+        "denoise output submit");
+
+    // Output latents
+    *video_out = video_latent;
+    *audio_out = audio_latent;
+    goto success;
+end:
+    if (!ok) {
+        printf("end: %s\n", error);
+        fflush(stdout);
+    }
+    free_tensor(&video_latent);
+    free_tensor(&audio_latent);
+success:
+#undef OP
+    free_tensor(&x0_scratch);
+    if (!ok) return 0;
+
+    report(progress, progress_opaque, "denoise", dit->sigmas.steps, dit->sigmas.steps);
+    h3_gpu_profile_mark(dit->gpu, "denoise");
+    return 1;
+}
+
+/*
+int h3_dit_denoise_euler(h3_dit *dit, h3_config *config,
+                         float **video_out, float **audio_out,
+                         h3_dit_progress progress, void *progress_opaque,
+                         h3_dit_preview preview, void *preview_opaque,
+                         char *error, size_t error_size) {
+    h3_gpu *gpu = dit->gpu;
+    if (error && error_size) error[0] = '\0';
+    if (!dit || config->reuse < 1 ||
+        config->reuse > 32 ||
+        dit->sigmas.steps != h3_dit_schedule_steps(dit->schedule)) {
+        fail(error, error_size, "invalid Euler denoising arguments");
+        return 0;
+    }
+    // Create video/audio float tensors
+    size_t video_count = h3_dit_video_elements(dit);
+    size_t audio_count = h3_dit_audio_elements(dit);
+    h3_gpu_tensor *video_latent_t = h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32);
+    h3_gpu_tensor *audio_latent_t = h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32);
+    if (!video_latent_t || !audio_latent_t) {
+        fail(error, error_size, "out of memory allocating latent tensors");
+        return 0;
+    }
+    // Generate noise
+
+    // TODO: Integrate "gpu" route
+    // .. Done!
+
+    uint8_t selected[H3_MAX_STEPS] = {0};
+    int selected_count = h3_dit_reuse_schedule(
+        dit->sigmas.steps, config->reuse, selected, sizeof(selected));
+    int custom_count = config->reuse > 1 ?
+        parse_reuse_steps(dit->sigmas.steps, selected) : 0;
+    if (selected_count < 0 || custom_count < 0) {
+        fail(error, error_size,
+             "H3_REUSE_STEPS must be increasing and include 0 and %d",
+             dit->sigmas.steps - 1);
+        return 0;
+    }
+    if (custom_count > 0) selected_count = custom_count;
+    if (config->reuse > 1 && getenv("H3_PROFILE"))
+        fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
+                custom_count > 0 ? "custom" : "selected", selected_count);
+
+    h3_gpu_tensor *video_velocity = h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32);
+    h3_gpu_tensor *audio_velocity = h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32);
+    h3_gpu_tensor *last_video = config->reuse > 1
+        ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
+    h3_gpu_tensor *previous_video = config->reuse > 1
+        ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
+    h3_gpu_tensor *last_audio = config->reuse > 1
+        ? h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32) : NULL;
+    h3_gpu_tensor *previous_audio = config->reuse > 1
+        ? h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32) : NULL;
+    if (!video_velocity || !audio_velocity ||
+        (config->reuse > 1 &&
+         (!last_video || !previous_video || !last_audio || !previous_audio))) {
+        fail(error, error_size, "out of memory allocating velocity tensors");
+        free_tensor(&video_velocity); free_tensor(&audio_velocity);
+        free_tensor(&last_video); free_tensor(&last_audio);
+        free_tensor(&previous_video); free_tensor(&previous_audio);
+        return 0;
+    }
+
+    int steps = dit->sigmas.steps;
+    if (dit->lup) {
+        h3_lup_context *context = h3_lup_get_context(dit->lup);
+        steps += context->config->steps;
+    }
+    int ok = 1;
+    int last_evaluated = -1;
+    int previous_evaluated = -1;
+    for (int step_i = 0, step = 0; step_i < steps && ok; step++, step_i++) {
+        report(progress, progress_opaque, "denoise", step_i, steps);
         int evaluate = selected[step];
         if (evaluate) {
-            ok = h3_dit_forward(dit, step, *video_latent, audio_latent,
+            ok = h3_dit_forward(dit, step, video_latent, audio_latent,
                                 video_velocity, audio_velocity,
                                 error, error_size);
-            if (ok && reuse_interval > 1) {
+            if (ok && config->reuse > 1) {
+                h3_gpu_begin(gpu);
                 if (last_evaluated >= 0) {
-                    memcpy(previous_video, last_video,
-                           video_count * sizeof(*previous_video));
-                    memcpy(previous_audio, last_audio,
-                           audio_count * sizeof(*previous_audio));
+                    h3_gpu_copy(gpu, previous_video, 0, last_video, 0, video_count);
+                    h3_gpu_copy(gpu, previous_audio, 0, last_audio, 0, audio_count);
                     previous_evaluated = last_evaluated;
                 }
-                memcpy(last_video, video_velocity,
-                       video_count * sizeof(*last_video));
-                memcpy(last_audio, audio_velocity,
-                       audio_count * sizeof(*last_audio));
+                h3_gpu_copy(gpu, last_video, 0, video_velocity, 0, video_count);
+                h3_gpu_copy(gpu, last_audio, 0, audio_velocity, 0, video_count);
                 last_evaluated = step;
+                h3_gpu_submit(gpu);
             }
         } else {
             extrapolate_velocity(
@@ -3485,7 +3292,7 @@ int h3_dit_denoise_euler_preview(
         }
         if (ok) {
             ok = h3_euler_velocity_step(
-                     *video_latent, video_velocity, video_count,
+                     video_latent, video_velocity, video_count,
                      dit->sigmas.video[step], dit->sigmas.video[step + 1]) &&
                  h3_euler_velocity_step(
                      audio_latent, audio_velocity, audio_count,
@@ -3496,10 +3303,10 @@ int h3_dit_denoise_euler_preview(
         if (ok && preview) {
             const float *preview_latent = *video_latent;
             float *estimate = NULL;
-            if (preview_mode == H3_PREVIEW_ESTIMATE) {
-                /* x0 = x_t + sigma_t * v: the estimated clean sample implied
-                 * by this step's velocity, rather than the raw noisy sample
-                 * itself. See h3_dit_denoise_euler_preview's doc comment. */
+            if (config->preview_mode == H3_PREVIEW_ESTIMATE) {
+                // x0 = x_t + sigma_t * v: the estimated clean sample implied
+                // by this step's velocity, rather than the raw noisy sample
+                // itself. See h3_dit_denoise_euler_preview's doc comment.
                 estimate = malloc(video_count * sizeof(*estimate));
                 if (!estimate) {
                     fail(error, error_size,
@@ -3520,6 +3327,74 @@ int h3_dit_denoise_euler_preview(
             }
             free(estimate);
         }
+
+        // Latent upscaler, free after upscaling
+        if (dit->lup) {
+            h3_lup_context *context = h3_lup_get_context(dit->lup);
+            int steps_hires = context->config->steps;
+            int steps_lores = steps - steps_hires;
+            if ((step_i + 1) == steps_lores) {
+                report(progress, progress_opaque, "denoise", step_i + 1, steps);
+                // Free old DiT activations
+                lup_free_dit(dit);
+                // LUP
+                lup_progress lup_state = {progress, progress_opaque};
+                // LUP Load
+                ok = h3_lup_load(dit->lup, dit->gpu,
+                                 lup_load_report, &lup_state, error, error_size);
+                if (!ok) {
+                    fail(error, error_size, "latent upscaler load failed");
+                    goto free_lup;
+                }
+                // LUP Forward
+                ok = h3_lup_forward(dit->lup, &video_latent,
+                                    &dit->latent_t, &dit->latent_h, &dit->latent_w,
+                                    lup_forward_report, &lup_state, error, error_size);
+                if (!ok) {
+                    fail(error, error_size, "latent upscaler forward failed");
+                    goto free_lup;
+                }
+                // Retain LUP context
+                h3_lup_context context_retained = *context;
+            free_lup:
+                // Free Latent Upscaler
+                h3_lup_free(dit->lup);
+                dit->lup = NULL;
+                // Break if hi-res pass is disabled
+                if (!ok || steps_hires <= 0) break;
+                // Update DiT
+                ok = lup_update_dit(dit, &context_retained, video_latent, audio_latent, progress, progress_opaque, error, error_size);
+                if (!ok) {
+                    fail(error, error_size, "latent upscaler update failed");
+                    break;
+                }
+                // Reset reuse policy
+                selected_count = h3_dit_reuse_schedule(
+                    dit->sigmas.steps, config->reuse, selected, sizeof(selected));
+                custom_count = config->reuse > 1 ?
+                    parse_reuse_steps(dit->sigmas.steps, selected) : 0;
+                if (selected_count < 0 || custom_count < 0) {
+                    fail(error, error_size,
+                         "H3_REUSE_STEPS must be increasing and include 0 and %d",
+                         dit->sigmas.steps - 1);
+                    return 0;
+                }
+                if (custom_count > 0) selected_count = custom_count;
+                if (config->reuse > 1 && getenv("H3_PROFILE"))
+                    fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
+                            custom_count > 0 ? "custom" : "selected", selected_count);
+                // Reset local function vars
+                video_count = h3_dit_video_elements(dit);
+                free(video_velocity);
+                free(last_video);
+                free(previous_video);
+                video_velocity = malloc(video_count * sizeof(*video_velocity));
+                last_video = config->reuse > 1 ? malloc(video_count * sizeof(*last_video)) : NULL;
+                previous_video = config->reuse > 1 ? malloc(video_count * sizeof(*previous_video)) : NULL;
+                // Reset step for hi-res pass
+                step = -1; // Will be 0 after this iter finishes
+            }
+        }
     }
     if (ok) report(progress, progress_opaque, "denoise", steps, steps);
     free(video_velocity); free(audio_velocity);
@@ -3528,44 +3403,23 @@ int h3_dit_denoise_euler_preview(
     h3_gpu_profile_mark(dit->gpu, "Euler denoise");
     return ok;
 }
-
-int h3_dit_denoise_euler(h3_dit *dit, float **video_latent,
-                         float *audio_latent, int reuse_interval,
-                         h3_dit_progress progress, void *progress_opaque,
-                         char *error, size_t error_size) {
-    return h3_dit_denoise_euler_preview(
-        dit, video_latent, audio_latent, reuse_interval, H3_PREVIEW_RAW,
-        progress, progress_opaque, NULL, NULL, error, error_size);
-}
+*/
 
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;
-
-    free_tensor(&dit->video_patch_w); free_tensor(&dit->video_patch_b);
-    free_tensor(&dit->audio_patch_w); free_tensor(&dit->audio_patch_b);
-    for (unsigned block = 0; block < H3_DIT_BLOCKS; block++)
-        free_block(&dit->blocks[block]);
-    free_tensor(&dit->final_norm);
-    free_tensor(&dit->final_video_w); free_tensor(&dit->final_video_b);
-    free_tensor(&dit->final_audio_w); free_tensor(&dit->final_audio_b);
-
-    free_tensor(&dit->refined_text);
-
-    free_block(&dit->stream_slots[0]);
-    free_block(&dit->stream_slots[1]);
-
+    free_core(dit);
     free_rope(dit);
     free_maps(dit);
     free_projection_maps(dit);
     free_token_reduction_maps(dit);
     free_previous_velocities(dit);
     free_activations(dit);
-
-    h3_dit_schedule_free(dit->schedule);
+    h3_dit_schedule_free(&dit->schedule);
+    free_tensor(&dit->refined_text);
     if (dit->ssd_streaming && getenv("H3_PROFILE")) {
         double gib = (double)dit->stream_bytes / (1024.0 * 1024.0 * 1024.0);
         fprintf(stderr,
-                "h3: BF16 SSD stream %.3f GiB read in %.3fs (%.3f GiB/s), "
+                "h3: stream %.3f GiB read in %.3fs (%.3f GiB/s), "
                 "unhidden wait %.3fs\n",
                 gib, dit->stream_read_seconds,
                 dit->stream_read_seconds > 0.0
@@ -3574,95 +3428,5 @@ void h3_dit_free(h3_dit *dit) {
     }
     h3_gpu_free(dit->gpu);
     h3_weight_store_free(dit->weights);
-    h3_layout_free(&dit->layout);
     free(dit);
-}
-
-static int video_shape(int channels, int time, int height, int width,
-                       size_t *latent_count, size_t *row_count) {
-    if (channels < 1 || time < 1 || height < 2 || width < 2 ||
-        height % 2 || width % 2) return 0;
-    size_t c = (size_t)channels, t = (size_t)time;
-    size_t h = (size_t)height, w = (size_t)width;
-    if (c > SIZE_MAX / t || c * t > SIZE_MAX / h ||
-        c * t * h > SIZE_MAX / w) return 0;
-    *latent_count = c * t * h * w;
-    *row_count = t * (h / 2) * (w / 2) * c * 4;
-    return 1;
-}
-
-int h3_dit_patchify_video(const float *latent,
-                          int channels, int time, int height, int width,
-                          float *rows, size_t row_elements) {
-    size_t latent_count, expected;
-    if (!latent || !rows ||
-        !video_shape(channels, time, height, width, &latent_count, &expected) ||
-        row_elements != expected || latent_count != expected) return 0;
-    size_t output = 0;
-    for (int t = 0; t < time; t++)
-        for (int h = 0; h < height; h += 2)
-            for (int w = 0; w < width; w += 2)
-                for (int c = 0; c < channels; c++)
-                    for (int dh = 0; dh < 2; dh++)
-                        for (int dw = 0; dw < 2; dw++) {
-                            size_t input = (((size_t)c * (size_t)time +
-                                (size_t)t) * (size_t)height + (size_t)(h + dh)) *
-                                (size_t)width + (size_t)(w + dw);
-                            rows[output++] = latent[input];
-                        }
-    return output == row_elements;
-}
-
-int h3_dit_unpatchify_video(const float *rows,
-                            int channels, int time, int height, int width,
-                            float *latent, size_t latent_elements) {
-    size_t expected, row_count;
-    if (!rows || !latent ||
-        !video_shape(channels, time, height, width, &expected, &row_count) ||
-        latent_elements != expected || row_count != expected) return 0;
-    size_t input = 0;
-    for (int t = 0; t < time; t++)
-        for (int h = 0; h < height; h += 2)
-            for (int w = 0; w < width; w += 2)
-                for (int c = 0; c < channels; c++)
-                    for (int dh = 0; dh < 2; dh++)
-                        for (int dw = 0; dw < 2; dw++) {
-                            size_t output = (((size_t)c * (size_t)time +
-                                (size_t)t) * (size_t)height + (size_t)(h + dh)) *
-                                (size_t)width + (size_t)(w + dw);
-                            latent[output] = rows[input++];
-                        }
-    return input == row_count;
-}
-
-int h3_dit_pack_audio(const float *latent, int channels, int time,
-                      float *rows, size_t row_elements) {
-    if (!latent || !rows || channels < 1 || time < 1 ||
-        (size_t)channels > SIZE_MAX / (2 * (size_t)time) ||
-        row_elements != (size_t)channels * 2 * (size_t)time) return 0;
-    size_t output = 0;
-    for (int stream = 0; stream < 2; stream++)
-        for (int t = 0; t < time; t++)
-            for (int channel = 0; channel < channels; channel++) {
-                size_t input = ((size_t)channel * 2 + (size_t)stream) *
-                               (size_t)time + (size_t)t;
-                rows[output++] = latent[input];
-            }
-    return output == row_elements;
-}
-
-int h3_dit_unpack_audio(const float *rows, int channels, int time,
-                        float *latent, size_t latent_elements) {
-    if (!rows || !latent || channels < 1 || time < 1 ||
-        (size_t)channels > SIZE_MAX / (2 * (size_t)time) ||
-        latent_elements != (size_t)channels * 2 * (size_t)time) return 0;
-    size_t input = 0;
-    for (int stream = 0; stream < 2; stream++)
-        for (int t = 0; t < time; t++)
-            for (int channel = 0; channel < channels; channel++) {
-                size_t output = ((size_t)channel * 2 + (size_t)stream) *
-                                (size_t)time + (size_t)t;
-                latent[output] = rows[input++];
-            }
-    return input == latent_elements;
 }

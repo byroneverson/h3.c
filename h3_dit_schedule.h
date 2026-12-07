@@ -22,13 +22,13 @@ typedef void (*h3_dit_schedule_progress)(int completed_blocks,
 /* Materialize every per-step AdaLN value. This intentionally submits one
  * projection at a time, so a 498 MiB block projection is released before the
  * next is loaded. */
-h3_dit_schedule *h3_dit_schedule_precompute(
-    const h3_weight_store *weights, h3_gpu *gpu,
+h3_dit_schedule *h3_dit_schedule_precompute(h3_gpu *gpu,
+    const h3_weight_store *weights, h3_weight_store **loras,
     const h3_sigma_schedule *sigmas, int visual_condition,
     int audio_condition,
     h3_dit_schedule_progress progress, void *progress_opaque,
     char *error, size_t error_size);
-void h3_dit_schedule_free(h3_dit_schedule *schedule);
+void h3_dit_schedule_free(h3_dit_schedule **schedule);
 
 int h3_dit_schedule_steps(const h3_dit_schedule *schedule);
 uint32_t h3_dit_schedule_time_rows(const h3_dit_schedule *schedule);

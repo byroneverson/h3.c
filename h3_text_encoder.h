@@ -28,8 +28,6 @@ typedef struct {
     const uint16_t *deepstack[3];
 } h3_text_vision_span;
 
-void h3_text_init_arch(int text_enc_size, const char *text_enc_adapter);
-
 /* Run the released first 50 Qwen3-VL language layers. The caller owns the
  * returned BF16 values and releases them with h3_text_embedding_free(). */
 int h3_text_encode_bf16(const char *weight_directory,
@@ -67,6 +65,10 @@ int h3_text_encode_multimodal_layers_bf16(
                         h3_text_embedding *output,
                         int text_enc_size,
                         char *error, size_t error_size);
+
+int h3_text_embedding_copy(h3_text_embedding *destination,
+                           const h3_text_embedding *source);
+
 void h3_text_embedding_free(h3_text_embedding *embedding);
 
 #endif

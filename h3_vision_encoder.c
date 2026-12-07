@@ -71,7 +71,7 @@ static void debug_tensor(const char *label, const h3_gpu_tensor *tensor,
                          size_t elements) {
     if (!getenv("H3_DEBUG_VISION") || !tensor) return;
     uint16_t *values = malloc(elements * sizeof(*values));
-    if (!values || !h3_gpu_tensor_read_bf16(tensor, values, elements)) {
+    if (!values || !h3_gpu_tensor_read(tensor, values, elements)) {
         free(values);
         fprintf(stderr, "h3 vision debug %-24s unreadable\n", label);
         return;
@@ -91,27 +91,10 @@ static void debug_tensor(const char *label, const h3_gpu_tensor *tensor,
     free(values);
 }
 
-static h3_gpu_tensor *bf1(const h3_weight_store *weights, h3_gpu *gpu,
-                          const char *name, uint64_t width,
+static h3_gpu_tensor *load(const h3_weight_store *weights, h3_gpu *gpu,
+                          const char *name,
                           char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return h3_weight_load_bf16(weights, gpu, name, 1, shape,
-                               error, error_size);
-}
-
-static h3_gpu_tensor *bf2(const h3_weight_store *weights, h3_gpu *gpu,
-                          const char *name, uint64_t rows, uint64_t columns,
-                          char *error, size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return h3_weight_load_bf16(weights, gpu, name, 2, shape,
-                               error, error_size);
-}
-
-static h3_gpu_tensor *bf5(const h3_weight_store *weights, h3_gpu *gpu,
-                          const char *name, const uint64_t shape[5],
-                          char *error, size_t error_size) {
-    return h3_weight_load_bf16(weights, gpu, name, 5, shape,
-                               error, error_size);
+    return h3_weight_load(weights, gpu, name, error, error_size);
 }
 
 static int gpu_op(h3_gpu *gpu, int ok, const char *operation,
@@ -253,30 +236,24 @@ static int load_block_weights(const h3_weight_store *store, h3_gpu *gpu,
     memset(weights, 0, sizeof(*weights));
     char prefix[96], name[160];
     snprintf(prefix, sizeof(prefix), "model.visual.blocks.%d.", layer);
-#define LOAD1(field, suffix, width) do {                                      \
+#define LOAD(field, suffix) do {                                      \
     snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    weights->field = bf1(store, gpu, name, width, error, error_size);          \
+    weights->field = load(store, gpu, name, error, error_size);          \
     if (!weights->field) goto failed;                                          \
 } while (0)
-#define LOAD2(field, suffix, rows, columns) do {                              \
-    snprintf(name, sizeof(name), "%s%s", prefix, suffix);                    \
-    weights->field = bf2(store, gpu, name, rows, columns, error, error_size);  \
-    if (!weights->field) goto failed;                                          \
-} while (0)
-    LOAD1(norm1_w, "norm1.weight", VISION_HIDDEN);
-    LOAD1(norm1_b, "norm1.bias", VISION_HIDDEN);
-    LOAD2(qkv_w, "attn.qkv.weight", VISION_HIDDEN * 3, VISION_HIDDEN);
-    LOAD1(qkv_b, "attn.qkv.bias", VISION_HIDDEN * 3);
-    LOAD2(out_w, "attn.proj.weight", VISION_HIDDEN, VISION_HIDDEN);
-    LOAD1(out_b, "attn.proj.bias", VISION_HIDDEN);
-    LOAD1(norm2_w, "norm2.weight", VISION_HIDDEN);
-    LOAD1(norm2_b, "norm2.bias", VISION_HIDDEN);
-    LOAD2(fc1_w, "mlp.linear_fc1.weight", VISION_INTERMEDIATE, VISION_HIDDEN);
-    LOAD1(fc1_b, "mlp.linear_fc1.bias", VISION_INTERMEDIATE);
-    LOAD2(fc2_w, "mlp.linear_fc2.weight", VISION_HIDDEN, VISION_INTERMEDIATE);
-    LOAD1(fc2_b, "mlp.linear_fc2.bias", VISION_HIDDEN);
-#undef LOAD1
-#undef LOAD2
+    LOAD(norm1_w, "norm1.weight");
+    LOAD(norm1_b, "norm1.bias");
+    LOAD(qkv_w, "attn.qkv.weight");
+    LOAD(qkv_b, "attn.qkv.bias");
+    LOAD(out_w, "attn.proj.weight");
+    LOAD(out_b, "attn.proj.bias");
+    LOAD(norm2_w, "norm2.weight");
+    LOAD(norm2_b, "norm2.bias");
+    LOAD(fc1_w, "mlp.linear_fc1.weight");
+    LOAD(fc1_b, "mlp.linear_fc1.bias");
+    LOAD(fc2_w, "mlp.linear_fc2.weight");
+    LOAD(fc2_b, "mlp.linear_fc2.bias");
+#undef LOAD
     return 1;
 failed:
 #undef LOAD1
@@ -302,44 +279,44 @@ static int run_block(h3_gpu *gpu, const vision_block_weights *weights,
     if (!debug_sync(gpu, label, tensor, elements, error, error_size)) return 0;\
 } while (0)
     OP(h3_gpu_begin(gpu), "begin Qwen vision block");
-    OP(h3_gpu_layer_norm_bf16(gpu, norm, hidden, weights->norm1_w,
+    OP(h3_gpu_layer_norm(gpu, norm, hidden, weights->norm1_w,
         weights->norm1_b, rows, VISION_HIDDEN, 1e-6f),
        "Qwen vision attention norm");
     SYNC("stage attention norm", norm, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_linear_bf16(gpu, qkv, norm, weights->qkv_w, weights->qkv_b,
+    OP(h3_gpu_linear(gpu, qkv, norm, weights->qkv_w, weights->qkv_b,
         rows, VISION_HIDDEN, VISION_HIDDEN * 3), "Qwen vision QKV");
     SYNC("stage qkv", qkv, (size_t)rows * VISION_HIDDEN * 3);
-    OP(h3_gpu_vision_qkv_rope_bf16(gpu, query, key, value, qkv,
+    OP(h3_gpu_vision_qkv_rope(gpu, query, key, value, qkv,
         rope_cos, rope_sin, rows, VISION_HEADS, VISION_HEAD_DIM,
         VISION_ROPE_HALF), "Qwen vision RoPE");
     SYNC("stage query", query, (size_t)rows * VISION_HIDDEN);
     SYNC("stage key", key, (size_t)rows * VISION_HIDDEN);
     SYNC("stage value", value, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_sdpa_bf16(gpu, heads, query, key, value, rows,
+    OP(h3_gpu_sdpa(gpu, heads, query, key, value, rows,
         VISION_HEADS, VISION_HEAD_DIM,
         1.0f / sqrtf((float)VISION_HEAD_DIM)), "Qwen vision attention");
     SYNC("stage attention", heads, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_linear_bf16(gpu, branch, heads, weights->out_w, weights->out_b,
+    OP(h3_gpu_linear(gpu, branch, heads, weights->out_w, weights->out_b,
         rows, VISION_HIDDEN, VISION_HIDDEN), "Qwen vision attention output");
     SYNC("stage attention output", branch, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_add_bf16(gpu, hidden, hidden, branch,
+    OP(h3_gpu_add(gpu, hidden, hidden, branch,
         rows * VISION_HIDDEN), "Qwen vision attention residual");
     SYNC("stage attention residual", hidden, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_layer_norm_bf16(gpu, norm, hidden, weights->norm2_w,
+    OP(h3_gpu_layer_norm(gpu, norm, hidden, weights->norm2_w,
         weights->norm2_b, rows, VISION_HIDDEN, 1e-6f),
        "Qwen vision MLP norm");
     SYNC("stage mlp norm", norm, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_linear_bf16(gpu, fc1, norm, weights->fc1_w, weights->fc1_b,
+    OP(h3_gpu_linear(gpu, fc1, norm, weights->fc1_w, weights->fc1_b,
         rows, VISION_HIDDEN, VISION_INTERMEDIATE), "Qwen vision MLP input");
     SYNC("stage mlp input", fc1, (size_t)rows * VISION_INTERMEDIATE);
-    OP(h3_gpu_gelu_bf16(gpu, activated, fc1,
+    OP(h3_gpu_gelu(gpu, activated, fc1,
         rows * VISION_INTERMEDIATE, 1), "Qwen vision GELU");
     SYNC("stage gelu", activated, (size_t)rows * VISION_INTERMEDIATE);
-    OP(h3_gpu_linear_bf16(gpu, branch, activated, weights->fc2_w,
+    OP(h3_gpu_linear(gpu, branch, activated, weights->fc2_w,
         weights->fc2_b, rows, VISION_INTERMEDIATE, VISION_HIDDEN),
        "Qwen vision MLP output");
     SYNC("stage mlp output", branch, (size_t)rows * VISION_HIDDEN);
-    OP(h3_gpu_add_bf16(gpu, hidden, hidden, branch,
+    OP(h3_gpu_add(gpu, hidden, hidden, branch,
         rows * VISION_HIDDEN), "Qwen vision MLP residual");
     OP(h3_gpu_submit(gpu), "submit Qwen vision block");
 #undef SYNC
@@ -362,18 +339,12 @@ static h3_gpu_tensor *run_merger(const h3_weight_store *weights, h3_gpu *gpu,
     else
         snprintf(prefix, sizeof(prefix), "model.visual.merger.");
 #define NAME(suffix) (snprintf(name, sizeof(name), "%s%s", prefix, suffix), name)
-    h3_gpu_tensor *norm_w = bf1(weights, gpu, NAME("norm.weight"), norm_width,
-                                 error, error_size);
-    h3_gpu_tensor *norm_b = bf1(weights, gpu, NAME("norm.bias"), norm_width,
-                                 error, error_size);
-    h3_gpu_tensor *fc1_w = bf2(weights, gpu, NAME("linear_fc1.weight"),
-                                MERGE_DIM, MERGE_DIM, error, error_size);
-    h3_gpu_tensor *fc1_b = bf1(weights, gpu, NAME("linear_fc1.bias"),
-                                MERGE_DIM, error, error_size);
-    h3_gpu_tensor *fc2_w = bf2(weights, gpu, NAME("linear_fc2.weight"),
-                                OUTPUT_WIDTH, MERGE_DIM, error, error_size);
-    h3_gpu_tensor *fc2_b = bf1(weights, gpu, NAME("linear_fc2.bias"),
-                                OUTPUT_WIDTH, error, error_size);
+    h3_gpu_tensor *norm_w = load(weights, gpu, NAME("norm.weight"), error, error_size);
+    h3_gpu_tensor *norm_b = load(weights, gpu, NAME("norm.bias"), error, error_size);
+    h3_gpu_tensor *fc1_w = load(weights, gpu, NAME("linear_fc1.weight"), error, error_size);
+    h3_gpu_tensor *fc1_b = load(weights, gpu, NAME("linear_fc1.bias"), error, error_size);
+    h3_gpu_tensor *fc2_w = load(weights, gpu, NAME("linear_fc2.weight"), error, error_size);
+    h3_gpu_tensor *fc2_b = load(weights, gpu, NAME("linear_fc2.bias"), error, error_size);
 #undef NAME
     h3_gpu_tensor *norm = h3_gpu_tensor_new(
         gpu, (size_t)patch_rows * VISION_HIDDEN, H3_GPU_BF16);
@@ -393,16 +364,16 @@ static h3_gpu_tensor *run_merger(const h3_weight_store *weights, h3_gpu *gpu,
     }
     if (!gpu_op(gpu, h3_gpu_begin(gpu), "begin Qwen vision merger",
                 error, error_size) ||
-        !gpu_op(gpu, h3_gpu_layer_norm_bf16(
+        !gpu_op(gpu, h3_gpu_layer_norm(
             gpu, norm, hidden, norm_w, norm_b, norm_rows, norm_width, 1e-6f),
             "Qwen vision merger norm", error, error_size) ||
-        !gpu_op(gpu, h3_gpu_linear_bf16(
+        !gpu_op(gpu, h3_gpu_linear(
             gpu, fc1, norm, fc1_w, fc1_b, rows, MERGE_DIM, MERGE_DIM),
             "Qwen vision merger input", error, error_size) ||
-        !gpu_op(gpu, h3_gpu_gelu_bf16(
+        !gpu_op(gpu, h3_gpu_gelu(
             gpu, activated, fc1, rows * MERGE_DIM, 0),
             "Qwen vision merger GELU", error, error_size) ||
-        !gpu_op(gpu, h3_gpu_linear_bf16(
+        !gpu_op(gpu, h3_gpu_linear(
             gpu, output, activated, fc2_w, fc2_b, rows, MERGE_DIM,
             OUTPUT_WIDTH), "Qwen vision merger output", error, error_size) ||
         !gpu_op(gpu, h3_gpu_submit(gpu), "submit Qwen vision merger",
@@ -469,13 +440,11 @@ int h3_vision_encode_bf16(const char *weight_directory,
         (size_t)rows * VISION_ROPE_HALF * sizeof(*rope_cos_data));
     uint16_t *rope_sin_data = malloc(
         (size_t)rows * VISION_ROPE_HALF * sizeof(*rope_sin_data));
-    h3_gpu_tensor *position_weight = bf2(weights, gpu,
-        "model.visual.pos_embed.weight", POSITION_COUNT, VISION_HIDDEN,
-        error, error_size);
+    h3_gpu_tensor *position_weight = load(weights, gpu, "model.visual.pos_embed.weight", error, error_size);
     if (!patch_data || !position_table || !position_data || !rope_cos_data ||
         !rope_sin_data || !position_weight ||
-        !h3_gpu_tensor_read_bf16(position_weight, position_table,
-                                 (size_t)POSITION_COUNT * VISION_HIDDEN) ||
+        !h3_gpu_tensor_read(position_weight, position_table,
+                            (size_t)POSITION_COUNT * VISION_HIDDEN) ||
         !prepare_patch_rows(pixels, frames, height, width, patch_data) ||
         !prepare_position_rows(position_table, (int)grid_h, (int)grid_w,
                                position_data)) {
@@ -499,22 +468,17 @@ int h3_vision_encode_bf16(const char *weight_directory,
     free(position_data); position_data = NULL;
     free(rope_cos_data); rope_cos_data = NULL;
     free(rope_sin_data); rope_sin_data = NULL;
-    uint64_t patch_shape[] = {VISION_HIDDEN, 3, TEMPORAL_PATCH, PATCH, PATCH};
-    h3_gpu_tensor *patch_w = bf5(weights, gpu,
-        "model.visual.patch_embed.proj.weight", patch_shape,
-        error, error_size);
-    h3_gpu_tensor *patch_b = bf1(weights, gpu,
-        "model.visual.patch_embed.proj.bias", VISION_HIDDEN,
-        error, error_size);
+    h3_gpu_tensor *patch_w = load(weights, gpu, "model.visual.patch_embed.proj.weight", error, error_size);
+    h3_gpu_tensor *patch_b = load(weights, gpu, "model.visual.patch_embed.proj.bias", error, error_size);
     h3_gpu_tensor *hidden = h3_gpu_tensor_new(gpu, hidden_elements, H3_GPU_BF16);
     if (!patches || !position || !rope_cos || !rope_sin || !patch_w ||
         !patch_b || !hidden ||
         !gpu_op(gpu, h3_gpu_begin(gpu), "begin Qwen vision patch embed",
                 error, error_size) ||
-        !gpu_op(gpu, h3_gpu_linear_bf16(
+        !gpu_op(gpu, h3_gpu_linear(
             gpu, hidden, patches, patch_w, patch_b, rows, PATCH_DIM,
             VISION_HIDDEN), "Qwen vision patch embed", error, error_size) ||
-        !gpu_op(gpu, h3_gpu_add_bf16(
+        !gpu_op(gpu, h3_gpu_add(
             gpu, hidden, hidden, position, rows * VISION_HIDDEN),
             "Qwen vision position add", error, error_size) ||
         !gpu_op(gpu, h3_gpu_submit(gpu), "submit Qwen vision patch embed",
@@ -595,10 +559,10 @@ int h3_vision_encode_bf16(const char *weight_directory,
                 output_elements * sizeof(*output->deepstack[index]));
         ok = output->merged && output->deepstack[0] && output->deepstack[1] &&
              output->deepstack[2];
-        if (ok) ok = h3_gpu_tensor_read_bf16(
+        if (ok) ok = h3_gpu_tensor_read(
             merged, output->merged, output_elements);
         for (unsigned index = 0; index < H3_VISION_DEEPSTACKS && ok; index++)
-            ok = h3_gpu_tensor_read_bf16(
+            ok = h3_gpu_tensor_read(
                 deepstack[index], output->deepstack[index], output_elements);
         if (ok) ok = h3_gpu_get_stats(gpu, &output->gpu_stats);
         if (!ok && (!error || !*error))

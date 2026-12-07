@@ -1,5 +1,6 @@
 #include "h3_audio_vae.h"
 
+#include "h3_gpu.h"
 #include "h3_weights.h"
 
 #include <errno.h>
@@ -115,7 +116,7 @@ static void free_stage(audio_stage *stage) {
         free_resblock(&stage->blocks[index]);
 }
 
-static void cleanup(audio_context *audio) {
+static void free_vae(audio_context *audio) {
     if (!audio) return;
     free_tensor(&audio->upsample_filter);
     free_tensor(&audio->downsample_filter);
@@ -125,31 +126,8 @@ static void cleanup(audio_context *audio) {
     memset(audio, 0, sizeof(*audio));
 }
 
-static h3_gpu_tensor *load_f32(audio_context *audio, const char *name,
-                               int ndim, const uint64_t *shape, char *error,
-                               size_t error_size) {
-    return h3_weight_load_f32(audio->weights, audio->gpu, name, ndim, shape,
-                              error, error_size);
-}
-
-static h3_gpu_tensor *f1(audio_context *audio, const char *name,
-                         uint64_t width, char *error, size_t error_size) {
-    uint64_t shape[] = {width};
-    return load_f32(audio, name, 1, shape, error, error_size);
-}
-
-static h3_gpu_tensor *f3(audio_context *audio, const char *name,
-                         uint64_t first, uint64_t second, uint64_t third,
-                         char *error, size_t error_size) {
-    uint64_t shape[] = {first, second, third};
-    return load_f32(audio, name, 3, shape, error, error_size);
-}
-
-static h3_gpu_tensor *f2(audio_context *audio, const char *name,
-                         uint64_t rows, uint64_t columns, char *error,
-                         size_t error_size) {
-    uint64_t shape[] = {rows, columns};
-    return load_f32(audio, name, 2, shape, error, error_size);
+static h3_gpu_tensor *load(audio_context *audio, const char *name, char *error, size_t error_size) {
+    return h3_weight_load(audio->weights, audio->gpu, name, error, error_size);
 }
 
 static int load_plain_conv(audio_context *audio, audio_conv *conv,
@@ -165,12 +143,11 @@ static int load_plain_conv(audio_context *audio, audio_conv *conv,
     conv->dilation = dilation;
     conv->stride = 1;
     snprintf(name, sizeof(name), "%s.weight", prefix);
-    conv->weight = f3(audio, name, output_channels, input_channels, kernel,
-                      error, error_size);
+    conv->weight = load(audio, name, error, error_size);
     if (!conv->weight) return 0;
     if (has_bias) {
         snprintf(name, sizeof(name), "%s.bias", prefix);
-        conv->bias = f1(audio, name, output_channels, error, error_size);
+        conv->bias = load(audio, name, error, error_size);
         if (!conv->bias) return 0;
     }
     return 1;
@@ -194,11 +171,10 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     conv->stride = stride;
     conv->transpose = transpose;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
-    conv->vector = f3(audio, name, outer, inner_channels, kernel,
-                      error, error_size);
+    conv->vector = load(audio, name, error, error_size);
     if (!conv->vector) return 0;
     snprintf(name, sizeof(name), "%s.weight_g", prefix);
-    conv->magnitude = f3(audio, name, outer, 1, 1, error, error_size);
+    conv->magnitude = load(audio, name, error, error_size);
     if (!conv->magnitude) return 0;
     size_t elements = (size_t)outer * inner_channels * kernel;
     conv->weight = h3_gpu_tensor_new(audio->gpu, elements, H3_GPU_F32);
@@ -209,7 +185,7 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     }
     if (has_bias) {
         snprintf(name, sizeof(name), "%s.bias", prefix);
-        conv->bias = f1(audio, name, output_channels, error, error_size);
+        conv->bias = load(audio, name, error, error_size);
         if (!conv->bias) return 0;
     }
     return 1;
@@ -218,17 +194,17 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
 static int normalize_conv(audio_context *audio, audio_conv *conv,
                           char *error, size_t error_size) {
     uint32_t outer = conv->transpose ? conv->input_channels :
-                                      conv->output_channels;
+                                       conv->output_channels;
     uint32_t inner_channels = conv->transpose ? conv->output_channels :
-                                               conv->input_channels;
+                                                conv->input_channels;
     uint64_t inner = (uint64_t)inner_channels * conv->kernel;
     if (inner > UINT32_MAX) {
-        fail(error, error_size, "audio convolution weight is too large");
+        fail(error, error_size, "audio_vae norm conv weight too large");
         return 0;
     }
-    return gpu_op(audio, h3_gpu_weight_norm_f32(
+    return gpu_op(audio, h3_gpu_weight_norm(
         audio->gpu, conv->weight, conv->vector, conv->magnitude, outer,
-        (uint32_t)inner), error, error_size, "AudioVAE weight normalization");
+        (uint32_t)inner), error, error_size, "audio_vae norm conv weight norm");
 }
 
 static void retire_normalization_inputs(audio_conv *conv) {
@@ -238,24 +214,20 @@ static void retire_normalization_inputs(audio_conv *conv) {
 
 static int load_activation(audio_context *audio,
                            audio_activation *activation, const char *prefix,
-                           uint32_t channels, char *error, size_t error_size) {
+                           char *error, size_t error_size) {
     char name[224];
     snprintf(name, sizeof(name), "%s.act.alpha", prefix);
-    activation->alpha = f1(audio, name, channels, error, error_size);
+    activation->alpha = load(audio, name, error, error_size);
     if (!activation->alpha) return 0;
     snprintf(name, sizeof(name), "%s.act.beta", prefix);
-    activation->beta = f1(audio, name, channels, error, error_size);
+    activation->beta = load(audio, name, error, error_size);
     return activation->beta != NULL;
 }
 
 static int load_filters(audio_context *audio, char *error,
                         size_t error_size) {
-    audio->upsample_filter = f3(
-        audio, "decoder.activation_post.upsample.filter", 1, 1, FILTER_SIZE,
-        error, error_size);
-    audio->downsample_filter = f3(
-        audio, "decoder.activation_post.downsample.lowpass.filter", 1, 1,
-        FILTER_SIZE, error, error_size);
+    audio->upsample_filter = load(audio, "decoder.activation_post.upsample.filter", error, error_size);
+    audio->downsample_filter = load(audio, "decoder.activation_post.downsample.lowpass.filter", error, error_size);
     return audio->upsample_filter && audio->downsample_filter;
 }
 
@@ -266,7 +238,7 @@ static int parse_float_array(const char *json, const char *key, float *values,
     const char *cursor = strstr(json, pattern);
     if (!cursor || !(cursor = strchr(cursor + strlen(pattern), ':')) ||
         !(cursor = strchr(cursor, '['))) {
-        fail(error, error_size, "audio VAE config is missing %s", key);
+        fail(error, error_size, "audio_vae config is missing %s", key);
         return 0;
     }
     cursor++;
@@ -277,7 +249,7 @@ static int parse_float_array(const char *json, const char *key, float *values,
         char *end = NULL;
         float value = strtof(cursor, &end);
         if (errno || end == cursor || !isfinite(value)) {
-            fail(error, error_size, "audio VAE config has malformed %s", key);
+            fail(error, error_size, "audio_vae config has malformed %s", key);
             return 0;
         }
         values[index] = value;
@@ -286,11 +258,11 @@ static int parse_float_array(const char *json, const char *key, float *values,
                *cursor == '\t') cursor++;
         if (index + 1 < count) {
             if (*cursor++ != ',') {
-                fail(error, error_size, "audio VAE config has short %s", key);
+                fail(error, error_size, "audio_vae config has short %s", key);
                 return 0;
             }
         } else if (*cursor != ']') {
-            fail(error, error_size, "audio VAE config has long %s", key);
+            fail(error, error_size, "audio_vae config has long %s", key);
             return 0;
         }
     }
@@ -303,13 +275,13 @@ static int load_latent_normalization(const char *weight_directory,
     size_t path_size = strlen(weight_directory) + strlen("/config.json") + 1;
     char *path = malloc(path_size);
     if (!path) {
-        fail(error, error_size, "out of memory resolving audio VAE config");
+        fail(error, error_size, "out of memory resolving audio_vae config");
         return 0;
     }
     snprintf(path, path_size, "%s/config.json", weight_directory);
     FILE *file = fopen(path, "rb");
     if (!file || fseek(file, 0, SEEK_END)) {
-        fail(error, error_size, "cannot open audio VAE config %s: %s", path,
+        fail(error, error_size, "cannot open audio_vae config %s: %s", path,
              strerror(errno));
         if (file) fclose(file);
         free(path);
@@ -317,14 +289,14 @@ static int load_latent_normalization(const char *weight_directory,
     }
     long end = ftell(file);
     if (end < 1 || end > 1024 * 1024 || fseek(file, 0, SEEK_SET)) {
-        fail(error, error_size, "invalid audio VAE config %s", path);
+        fail(error, error_size, "invalid audio_vae config %s", path);
         fclose(file);
         free(path);
         return 0;
     }
     char *json = malloc((size_t)end + 1);
     if (!json || fread(json, 1, (size_t)end, file) != (size_t)end) {
-        fail(error, error_size, "cannot read audio VAE config %s", path);
+        fail(error, error_size, "cannot read audio_vae config %s", path);
         free(json);
         fclose(file);
         free(path);
@@ -341,82 +313,68 @@ static int load_latent_normalization(const char *weight_directory,
     if (ok) for (int channel = 0; channel < LATENT_CHANNELS; channel++) {
         if (deviation[channel] <= 0.0f) {
             fail(error, error_size,
-                 "audio VAE latent standard deviation is invalid");
+                 "audio_vae latent std dev is invalid");
             return 0;
         }
     }
     return ok;
 }
 
-static int prepare_input(audio_context *audio, const float *input,
-                         const float *mean, const float *deviation,
+static int prepare_input(audio_context *audio, h3_gpu_tensor *input,
+                         h3_gpu_tensor *mean, h3_gpu_tensor *std,
                          char *error, size_t error_size) {
-    size_t elements = (size_t)STEREO * audio->length * LATENT_CHANNELS;
-    float *rows = malloc(elements * sizeof(*rows));
-    if (!rows) {
-        fail(error, error_size, "out of memory transposing audio latent");
-        return 0;
-    }
-    size_t destination = 0;
-    for (int stereo = 0; stereo < STEREO; stereo++)
-        for (uint32_t time = 0; time < audio->length; time++)
-            for (int channel = 0; channel < LATENT_CHANNELS; channel++) {
-                size_t source = ((size_t)channel * STEREO + (size_t)stereo) *
-                                audio->length + time;
-                rows[destination++] = input[source] * deviation[channel] +
-                                      mean[channel];
-            }
-    h3_gpu_tensor *latent = h3_gpu_tensor_load(audio->gpu, rows, elements, H3_GPU_F32);
-    free(rows);
-    if (!latent) {
-        fail(error, error_size, "cannot allocate audio latent: %s",
-             h3_gpu_error(audio->gpu));
-        return 0;
-    }
-
-    audio_conv projection = {0}, pre = {0};
+    int ok = 1;
+#define OP(call, label) do {                                                            \
+    if (!gpu_op(audio, (call), error, error_size, label)) { ok = 0; goto end; }    \
+} while (0)
     h3_gpu_tensor *projected = NULL, *hidden = NULL;
-    int ok = load_plain_conv(audio, &projection, "dec_in_proj",
-                             LATENT_CHANNELS, LATENT_DIM, 1, 0, 1, 1,
-                             error, error_size) &&
-             load_normalized_conv(audio, &pre, "decoder.conv_pre",
-                                  LATENT_DIM, DECODER_DIM, 7, 3, 1, 1, 0, 1,
-                                  error, error_size);
-    if (!ok) goto done;
+    audio_conv projection = {0}, pre = {0};
+    if (!load_plain_conv(audio, &projection, "dec_in_proj",
+                         LATENT_CHANNELS, LATENT_DIM, 1, 0, 1, 1,
+                         error, error_size) ||
+        !load_normalized_conv(audio, &pre, "decoder.conv_pre",
+                              LATENT_DIM, DECODER_DIM, 7, 3, 1, 1, 0, 1,
+                              error, error_size)) {
+        ok = 0;
+        goto end;
+    }
     projected = h3_gpu_tensor_new(
         audio->gpu, (size_t)STEREO * audio->length * LATENT_DIM, H3_GPU_F32);
     hidden = h3_gpu_tensor_new(
         audio->gpu, (size_t)STEREO * audio->length * DECODER_DIM, H3_GPU_F32);
     if (!projected || !hidden) {
-        fail(error, error_size, "cannot allocate AudioVAE input activations: %s",
+        fail(error, error_size, "cannot allocate audio_vae input activations: %s",
              h3_gpu_error(audio->gpu));
         ok = 0;
-        goto done;
+        goto end;
     }
-    ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                "begin AudioVAE input") &&
-         normalize_conv(audio, &pre, error, error_size) &&
-         gpu_op(audio, h3_gpu_conv1d_f32(
-             audio->gpu, projected, latent, projection.weight, projection.bias,
-             STEREO, audio->length, LATENT_CHANNELS, LATENT_DIM, 1, 0, 1),
-             error, error_size, "AudioVAE input projection") &&
-         gpu_op(audio, h3_gpu_conv1d_f32(
-             audio->gpu, hidden, projected, pre.weight, pre.bias, STEREO,
-             audio->length, LATENT_DIM, DECODER_DIM, 7, 3, 1), error,
-             error_size, "AudioVAE pre convolution") &&
-         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-                "submit AudioVAE input");
-    if (ok) {
-        audio->hidden = hidden;
-        hidden = NULL;
+    OP(h3_gpu_begin(audio->gpu),
+        "audio_vae input begin");
+    if (!normalize_conv(audio, &pre, error, error_size)) {
+        ok = 0;
+        goto end;
     }
-
-done:
-    h3_gpu_tensor_free(latent);
+    uint32_t audio_count = STEREO * audio->length * LATENT_CHANNELS;
+    OP(h3_gpu_unstandardize(audio->gpu, input, input, mean, std,
+                            audio_count, LATENT_CHANNELS, 1),
+        "audio_vae input unstandardize");
+    OP(h3_gpu_conv1d(audio->gpu, projected, input, projection.weight,
+                     projection.bias, STEREO, audio->length,
+                     LATENT_CHANNELS, LATENT_DIM, 1, 0, 1),
+        "audio_vae input proj");
+    OP(h3_gpu_conv1d(audio->gpu, hidden, projected, pre.weight, pre.bias, STEREO,
+                     audio->length, LATENT_DIM, DECODER_DIM, 7, 3, 1),
+        "audio_vae input pre conv");
+    OP(h3_gpu_submit(audio->gpu),
+        "audio_vae input submit");
+    audio->hidden = hidden;
+    hidden = NULL;
+end:
     h3_gpu_tensor_free(projected);
     h3_gpu_tensor_free(hidden);
     free_conv(&projection);
     free_conv(&pre);
+#undef OP
     return ok;
 }
 
@@ -444,8 +402,7 @@ static int load_stage(audio_context *audio, audio_stage *stage, int index,
                          "decoder.resblocks.%d.activations.%d", global,
                          activation);
                 if (!load_activation(audio, &block->activations[activation],
-                                     prefix, output_channels, error,
-                                     error_size)) return 0;
+                                     prefix, error, error_size)) return 0;
             }
             uint32_t dilation = residual_dilations[pair];
             uint32_t dilated_padding =
@@ -471,7 +428,7 @@ static int load_stage(audio_context *audio, audio_stage *stage, int index,
 static int normalize_stage(audio_context *audio, audio_stage *stage,
                            char *error, size_t error_size) {
     if (!gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                "begin AudioVAE stage normalization") ||
+                "audio_vae norm begin") ||
         !normalize_conv(audio, &stage->upsample, error, error_size)) return 0;
     for (int block = 0; block < RESBLOCKS; block++)
         for (int pair = 0; pair < RESIDUAL_PAIRS; pair++)
@@ -480,7 +437,7 @@ static int normalize_stage(audio_context *audio, audio_stage *stage,
                 !normalize_conv(audio, &stage->blocks[block].convs2[pair],
                                 error, error_size)) return 0;
     if (!gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-                "submit AudioVAE stage normalization")) return 0;
+                "audio_vae norm submit")) return 0;
     retire_normalization_inputs(&stage->upsample);
     for (int block = 0; block < RESBLOCKS; block++)
         for (int pair = 0; pair < RESIDUAL_PAIRS; pair++) {
@@ -495,25 +452,25 @@ static int run_activation(audio_context *audio, h3_gpu_tensor *output,
                           const audio_activation *activation,
                           uint32_t length, uint32_t channels, char *error,
                           size_t error_size) {
-    return gpu_op(audio, h3_gpu_alias_free_snake_f32(
+    return gpu_op(audio, h3_gpu_alias_free_snake(
         audio->gpu, output, input, activation->alpha, activation->beta,
         audio->upsample_filter, audio->downsample_filter, STEREO, length,
-        channels), error, error_size, "AudioVAE alias-free SnakeBeta");
+        channels), error, error_size, "audio_vae alias free snake");
 }
 
 static int run_conv(audio_context *audio, h3_gpu_tensor *output,
                     const h3_gpu_tensor *input, const audio_conv *conv,
                     uint32_t length, char *error, size_t error_size) {
-    int ok = conv->transpose ? h3_gpu_conv_transpose1d_f32(
+    int ok = conv->transpose ? h3_gpu_conv_transpose1d(
         audio->gpu, output, input, conv->weight, conv->bias, STEREO, length,
         conv->input_channels, conv->output_channels, conv->kernel, conv->stride,
-        conv->padding) : h3_gpu_conv1d_f32(
+        conv->padding) : h3_gpu_conv1d(
         audio->gpu, output, input, conv->weight, conv->bias, STEREO, length,
         conv->input_channels, conv->output_channels, conv->kernel, conv->padding,
         conv->dilation);
     return gpu_op(audio, ok, error, error_size,
-                  conv->transpose ? "AudioVAE transposed convolution" :
-                                    "AudioVAE residual convolution");
+                  conv->transpose ? "audio_vae conv transposed" :
+                                    "audio_vae conv residual");
 }
 
 static int run_stage(audio_context *audio, audio_stage *stage, int index,
@@ -526,13 +483,13 @@ static int run_stage(audio_context *audio, audio_stage *stage, int index,
     uint64_t expanded = (uint64_t)(input_length - 1) * stride + kernel -
                         2 * padding;
     if (expanded > UINT32_MAX) {
-        fail(error, error_size, "AudioVAE stage length overflows");
+        fail(error, error_size, "audio_vae run length overflows");
         return 0;
     }
     uint32_t output_length = (uint32_t)expanded;
     uint64_t elements64 = (uint64_t)STEREO * output_length * channels;
     if (elements64 > UINT32_MAX || elements64 > SIZE_MAX) {
-        fail(error, error_size, "AudioVAE stage activation is too large");
+        fail(error, error_size, "audio_vae run activation is too large");
         return 0;
     }
     size_t elements = (size_t)elements64;
@@ -543,20 +500,20 @@ static int run_stage(audio_context *audio, audio_stage *stage, int index,
     h3_gpu_tensor *branch = h3_gpu_tensor_new(audio->gpu, elements, H3_GPU_F32);
     int ok = upsampled && sum && work && activated && branch;
     if (!ok) {
-        fail(error, error_size, "cannot allocate AudioVAE stage activations: %s",
+        fail(error, error_size, "cannot allocate audio_vae stage activations: %s",
              h3_gpu_error(audio->gpu));
         goto done;
     }
     ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                "begin AudioVAE stage") &&
+                "audio_vae run begin") &&
          run_conv(audio, upsampled, audio->hidden, &stage->upsample,
                   input_length, error, error_size);
     for (int block_index = 0; ok && block_index < RESBLOCKS; block_index++) {
         audio_resblock *block = &stage->blocks[block_index];
         h3_gpu_tensor *target = block_index == 0 ? sum : work;
-        ok = gpu_op(audio, h3_gpu_copy_f32(audio->gpu, target, 0, upsampled, 0,
+        ok = gpu_op(audio, h3_gpu_copy(audio->gpu, target, 0, upsampled, 0,
                                            elements), error, error_size,
-                    "copy AudioVAE residual input");
+                    "audio_vae run copy residual input");
         for (int pair = 0; ok && pair < RESIDUAL_PAIRS; pair++) {
             ok = run_activation(audio, activated, target,
                                 &block->activations[pair * 2], output_length,
@@ -568,24 +525,24 @@ static int run_stage(audio_context *audio, audio_stage *stage, int index,
                                 output_length, channels, error, error_size) &&
                  run_conv(audio, branch, activated, &block->convs2[pair],
                           output_length, error, error_size) &&
-                 gpu_op(audio, h3_gpu_add_scaled_f32(
+                 gpu_op(audio, h3_gpu_add_scaled(
                      audio->gpu, target, target, branch, 1.0f, 1.0f,
                      (uint32_t)elements), error, error_size,
-                     "AudioVAE residual add");
+                     "audio_vae run residual add");
         }
         if (ok && block_index == 1)
-            ok = gpu_op(audio, h3_gpu_add_scaled_f32(
+            ok = gpu_op(audio, h3_gpu_add_scaled(
                 audio->gpu, sum, sum, work, 1.0f, 1.0f,
                 (uint32_t)elements), error, error_size,
-                "AudioVAE resblock accumulation");
+                "audio_vae run resblock accumulation");
         if (ok && block_index == 2)
-            ok = gpu_op(audio, h3_gpu_add_scaled_f32(
+            ok = gpu_op(audio, h3_gpu_add_scaled(
                 audio->gpu, sum, sum, work, 1.0f / 3.0f, 1.0f / 3.0f,
                 (uint32_t)elements), error, error_size,
-                "AudioVAE resblock average");
+                "audio_vae run resblock average");
     }
     if (ok) ok = gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-                        "submit AudioVAE stage");
+                        "audio_vae run submit");
     if (ok) {
         free_tensor(&audio->hidden);
         audio->hidden = sum;
@@ -609,37 +566,36 @@ static int decode_output(audio_context *audio, h3_audio_waveform *output,
     h3_gpu_tensor *activated = NULL, *waveform = NULL;
     size_t hidden_elements = (size_t)STEREO * audio->length * 8;
     size_t waveform_elements = (size_t)STEREO * audio->length;
-    int ok = load_activation(audio, &activation, "decoder.activation_post", 8,
-                             error, error_size) &&
+    int ok = load_activation(audio, &activation, "decoder.activation_post", error, error_size) &&
              load_normalized_conv(audio, &post, "decoder.conv_post", 8, 1, 7,
                                   3, 1, 1, 0, 0, error, error_size);
     if (!ok) goto done;
     activated = h3_gpu_tensor_new(audio->gpu, hidden_elements, H3_GPU_F32);
     waveform = h3_gpu_tensor_new(audio->gpu, waveform_elements, H3_GPU_F32);
     if (!activated || !waveform || waveform_elements > UINT32_MAX) {
-        fail(error, error_size, "cannot allocate AudioVAE output: %s",
+        fail(error, error_size, "cannot allocate audio_vae output: %s",
              h3_gpu_error(audio->gpu));
         ok = 0;
         goto done;
     }
     ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                "begin AudioVAE output") &&
+                "audio_vae output begint") &&
          normalize_conv(audio, &post, error, error_size) &&
          run_activation(audio, activated, audio->hidden, &activation,
                         audio->length, 8, error, error_size) &&
          run_conv(audio, waveform, activated, &post, audio->length,
                   error, error_size) &&
-         gpu_op(audio, h3_gpu_clip_f32(audio->gpu, waveform, waveform,
-                                       (uint32_t)waveform_elements,
-                                       -1.0f, 1.0f), error, error_size,
-                "AudioVAE output clip") &&
+         gpu_op(audio, h3_gpu_clip(audio->gpu, waveform, waveform,
+                                   (uint32_t)waveform_elements,
+                                   -1.0f, 1.0f), error, error_size,
+                "audio_vae output clip") &&
          gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-                "submit AudioVAE output");
+                "audio_vae output submit");
     if (!ok) goto done;
     output->pcm = malloc(waveform_elements * sizeof(*output->pcm));
-    if (!output->pcm || !h3_gpu_tensor_read_f32(
+    if (!output->pcm || !h3_gpu_tensor_read(
             waveform, output->pcm, waveform_elements)) {
-        fail(error, error_size, "cannot read AudioVAE waveform");
+        fail(error, error_size, "cannot read audio_vae waveform");
         free(output->pcm);
         output->pcm = NULL;
         ok = 0;
@@ -659,30 +615,37 @@ done:
 
 int h3_audio_vae_decode(const char *weight_directory,
                         const char *shader_source_path,
-                        const float *normalized_latent, int latent_length,
+                        h3_gpu_tensor *audio_latent, int latent_length,
                         h3_audio_vae_progress progress, void *progress_opaque,
                         h3_audio_waveform *output,
                         char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (output) memset(output, 0, sizeof(*output));
     if (!weight_directory || !*weight_directory || !shader_source_path ||
-        !*shader_source_path || !normalized_latent || !output ||
+        !*shader_source_path || !audio_latent || !output ||
         latent_length < 1 || latent_length > INT32_MAX / HOP_LENGTH) {
-        fail(error, error_size, "invalid AudioVAE decode arguments");
+        fail(error, error_size, "invalid audio_vae decode arguments");
         return 0;
     }
     audio_context audio = {0};
     audio.length = (uint32_t)latent_length;
-    float mean[LATENT_CHANNELS], deviation[LATENT_CHANNELS];
-    if (!load_latent_normalization(weight_directory, mean, deviation,
-                                   error, error_size)) return 0;
     audio.gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (!audio.gpu) return 0;
-    h3_gpu_profile_set_label(audio.gpu, "audio VAE decoder");
+    h3_gpu_profile_set_label(audio.gpu, "audio vae decoder");
+    h3_gpu_tensor_transfer(audio.gpu, audio_latent);
     audio.weights = h3_weight_store_open(weight_directory, error, error_size);
-    int ok = audio.weights && load_filters(&audio, error, error_size) &&
-             prepare_input(&audio, normalized_latent, mean, deviation,
+    if (!audio.weights) return 0;
+    h3_gpu_tensor *mean = h3_gpu_tensor_new(audio.gpu, LATENT_CHANNELS, H3_GPU_F32);
+    h3_gpu_tensor *std = h3_gpu_tensor_new(audio.gpu, LATENT_CHANNELS, H3_GPU_F32);
+    if (!load_latent_normalization(weight_directory,
+                                   (float *)h3_gpu_tensor_buffer(mean),
+                                   (float *)h3_gpu_tensor_buffer(std),
+                                   error, error_size)) return 0;
+    int ok = load_filters(&audio, error, error_size) &&
+             prepare_input(&audio, audio_latent, mean, std,
                            error, error_size);
+    free_tensor(&mean);
+    free_tensor(&std);
     for (int index = 0; ok && index < STAGES; index++) {
         audio_stage stage = {0};
         ok = load_stage(&audio, &stage, index, error, error_size) &&
@@ -693,13 +656,13 @@ int h3_audio_vae_decode(const char *weight_directory,
     }
     if (ok) ok = audio.length == (uint32_t)latent_length * HOP_LENGTH;
     if (!ok && error && error_size && !error[0])
-        fail(error, error_size, "AudioVAE produced the wrong sample count");
+        fail(error, error_size, "audio_vae produced the wrong sample count");
     if (ok) ok = decode_output(&audio, output, error, error_size);
     if (ok && !h3_gpu_get_stats(audio.gpu, &output->gpu_stats)) {
-        fail(error, error_size, "cannot read AudioVAE GPU statistics");
+        fail(error, error_size, "cannot read audio_vae gpu statistics");
         ok = 0;
     }
-    cleanup(&audio);
+    free_vae(&audio);
     if (!ok) h3_audio_waveform_free(output);
     return ok;
 }
@@ -725,7 +688,7 @@ static void encoder_trace(audio_context *audio, const char *label,
     (void)audio;
     if (!getenv("H3_AUDIO_ENCODER_TRACE") || !tensor || !elements) return;
     float *values = malloc(elements * sizeof(*values));
-    if (!values || !h3_gpu_tensor_read_f32(tensor, values, elements)) {
+    if (!values || !h3_gpu_tensor_read(tensor, values, elements)) {
         free(values);
         return;
     }
@@ -755,12 +718,6 @@ static int encoder_conv_length(uint32_t length, uint32_t kernel,
     return 1;
 }
 
-static h3_gpu_tensor *encoder_alpha(audio_context *audio, const char *name,
-                                    uint32_t channels, char *error,
-                                    size_t error_size) {
-    return f3(audio, name, 1, channels, 1, error, error_size);
-}
-
 static int encoder_initial(audio_context *audio, const float *pcm, int samples,
                            char *error, size_t error_size) {
     uint32_t padded = (uint32_t)(((uint64_t)(uint32_t)samples +
@@ -785,17 +742,17 @@ static int encoder_initial(audio_context *audio, const float *pcm, int samples,
         audio, &conv, "encoder.block.0", 1, ENCODER_DIM, 7, 3, 1, 1, 0, 1,
         error, error_size);
     if (!ok && error && error_size && !error[0])
-        fail(error, error_size, "cannot allocate AudioVAE encoder input: %s",
+        fail(error, error_size, "cannot allocate audio_vae encoder input: %s",
              h3_gpu_error(audio->gpu));
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE encoder input") &&
+                        "audio_vae encoder input begin") &&
         normalize_conv(audio, &conv, error, error_size) &&
-        gpu_op(audio, h3_gpu_conv1d_f32(
+        gpu_op(audio, h3_gpu_conv1d(
             audio->gpu, hidden, input, conv.weight, conv.bias, STEREO, padded,
             1, ENCODER_DIM, 7, 3, 1), error, error_size,
-            "AudioVAE encoder input convolution") &&
+            "audio_vae encoder input convolution") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE encoder input");
+               "audio_vae encoder input submit");
     if (ok) {
         audio->hidden = hidden;
         audio->length = padded;
@@ -819,7 +776,7 @@ static int encoder_residual(audio_context *audio, int stage, int residual,
     uint32_t dilation = encoder_dilations[residual];
     snprintf(name, sizeof(name),
              "encoder.block.%d.block.%d.block.0.alpha", stage, residual);
-    alpha1 = encoder_alpha(audio, name, channels, error, error_size);
+    alpha1 = load(audio, name, error, error_size);
     snprintf(name, sizeof(name),
              "encoder.block.%d.block.%d.block.1", stage, residual);
     int ok = alpha1 && load_normalized_conv(
@@ -827,7 +784,7 @@ static int encoder_residual(audio_context *audio, int stage, int residual,
         1, 0, 1, error, error_size);
     snprintf(name, sizeof(name),
              "encoder.block.%d.block.%d.block.2.alpha", stage, residual);
-    if (ok) alpha2 = encoder_alpha(audio, name, channels, error, error_size);
+    if (ok) alpha2 = load(audio, name, error, error_size);
     snprintf(name, sizeof(name),
              "encoder.block.%d.block.%d.block.3", stage, residual);
     if (ok) ok = alpha2 && load_normalized_conv(
@@ -839,36 +796,36 @@ static int encoder_residual(audio_context *audio, int stage, int residual,
         branch = h3_gpu_tensor_new(audio->gpu, elements, H3_GPU_F32);
         if (!activated || !branch) {
             fail(error, error_size,
-                 "cannot allocate AudioVAE encoder residual activations: %s",
+                 "cannot allocate audio_vae encoder residual activations: %s",
                  h3_gpu_error(audio->gpu));
             ok = 0;
         }
     }
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE encoder residual") &&
+                        "audio_vae encoder residual begin") &&
         normalize_conv(audio, &conv1, error, error_size) &&
         normalize_conv(audio, &conv2, error, error_size) &&
-        gpu_op(audio, h3_gpu_snake1d_f32(
+        gpu_op(audio, h3_gpu_snake1d(
             audio->gpu, activated, audio->hidden, alpha1, STEREO,
             audio->length, channels), error, error_size,
-            "AudioVAE encoder Snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d_f32(
+            "audio_vae encoder residual snake1d") &&
+        gpu_op(audio, h3_gpu_conv1d(
             audio->gpu, branch, activated, conv1.weight, conv1.bias, STEREO,
             audio->length, channels, channels, 7, 3 * dilation, dilation),
-            error, error_size, "AudioVAE encoder dilated convolution") &&
-        gpu_op(audio, h3_gpu_snake1d_f32(
+            error, error_size, "audio_vae encoder residual dilated conv") &&
+        gpu_op(audio, h3_gpu_snake1d(
             audio->gpu, activated, branch, alpha2, STEREO, audio->length,
-            channels), error, error_size, "AudioVAE encoder Snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d_f32(
+            channels), error, error_size, "audio_vae encoder residual snake1d") &&
+        gpu_op(audio, h3_gpu_conv1d(
             audio->gpu, branch, activated, conv2.weight, conv2.bias, STEREO,
             audio->length, channels, channels, 1, 0, 1), error, error_size,
-            "AudioVAE encoder pointwise convolution") &&
-        gpu_op(audio, h3_gpu_add_scaled_f32(
+            "audio_vae encoder residual pointwise conv") &&
+        gpu_op(audio, h3_gpu_add_scaled(
             audio->gpu, audio->hidden, audio->hidden, branch, 1.0f, 1.0f,
             (uint32_t)elements), error, error_size,
-            "AudioVAE encoder residual add") &&
+            "audio_vae encoder residual add") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE encoder residual");
+            "audio_vae encoder residual submit ");
     h3_gpu_tensor_free(alpha1);
     h3_gpu_tensor_free(alpha2);
     h3_gpu_tensor_free(activated);
@@ -889,7 +846,7 @@ static int encoder_downsample(audio_context *audio, int stage,
     uint32_t padding = (stride + 1) / 2;
     uint32_t output_length = 0;
     snprintf(name, sizeof(name), "encoder.block.%d.block.3.alpha", stage);
-    alpha = encoder_alpha(audio, name, channels, error, error_size);
+    alpha = load(audio, name, error, error_size);
     snprintf(name, sizeof(name), "encoder.block.%d.block.4", stage);
     int ok = alpha && load_normalized_conv(
         audio, &conv, name, channels, channels * 2, kernel, padding, 1,
@@ -903,24 +860,24 @@ static int encoder_downsample(audio_context *audio, int stage,
         down = h3_gpu_tensor_new(audio->gpu, output_elements, H3_GPU_F32);
         if (!activated || !down) {
             fail(error, error_size,
-                 "cannot allocate AudioVAE encoder downsample: %s",
+                 "cannot allocate audio_vae encoder downsample: %s",
                  h3_gpu_error(audio->gpu));
             ok = 0;
         }
     }
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE encoder downsample") &&
+                        "audio_vae encoder downsample begin") &&
         normalize_conv(audio, &conv, error, error_size) &&
-        gpu_op(audio, h3_gpu_snake1d_f32(
+        gpu_op(audio, h3_gpu_snake1d(
             audio->gpu, activated, audio->hidden, alpha, STEREO,
             audio->length, channels), error, error_size,
-            "AudioVAE encoder downsample Snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d_stride_f32(
+            "audio_vae encoder downsample snake1d") &&
+        gpu_op(audio, h3_gpu_conv1d_stride(
             audio->gpu, down, activated, conv.weight, conv.bias, STEREO,
             audio->length, channels, channels * 2, kernel, stride, padding, 1),
-            error, error_size, "AudioVAE encoder strided convolution") &&
+            error, error_size, "audio_vae encoder downsample conv") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE encoder downsample");
+               "audio_vae encoder downsample submit");
     if (ok) {
         free_tensor(&audio->hidden);
         audio->hidden = down;
@@ -939,8 +896,7 @@ static int encoder_downsample(audio_context *audio, int stage,
 
 static int encoder_final_conv(audio_context *audio, char *error,
                               size_t error_size) {
-    h3_gpu_tensor *alpha = encoder_alpha(
-        audio, "encoder.block.6.alpha", LATENT_DIM, error, error_size);
+    h3_gpu_tensor *alpha = load(audio, "encoder.block.6.alpha", error, error_size);
     audio_conv conv = {0};
     h3_gpu_tensor *activated = NULL, *hidden = NULL;
     int ok = alpha && load_normalized_conv(
@@ -952,24 +908,24 @@ static int encoder_final_conv(audio_context *audio, char *error,
         hidden = h3_gpu_tensor_new(audio->gpu, elements, H3_GPU_F32);
         if (!activated || !hidden) {
             fail(error, error_size,
-                 "cannot allocate AudioVAE encoder final activations: %s",
+                 "cannot allocate audio_vae encoder final activations: %s",
                  h3_gpu_error(audio->gpu));
             ok = 0;
         }
     }
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE encoder final convolution") &&
+                        "audio_vae encoder final begin") &&
         normalize_conv(audio, &conv, error, error_size) &&
-        gpu_op(audio, h3_gpu_snake1d_f32(
+        gpu_op(audio, h3_gpu_snake1d(
             audio->gpu, activated, audio->hidden, alpha, STEREO,
             audio->length, LATENT_DIM), error, error_size,
-            "AudioVAE encoder final Snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d_f32(
+            "audio_vae encoder final snake1d") &&
+        gpu_op(audio, h3_gpu_conv1d(
             audio->gpu, hidden, activated, conv.weight, conv.bias, STEREO,
             audio->length, LATENT_DIM, LATENT_DIM, 3, 1, 1), error,
-            error_size, "AudioVAE encoder final convolution") &&
+            error_size, "audio_vae encoder final convolution") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE encoder final convolution");
+               "audio_vae encoder final submit");
     if (ok) {
         free_tensor(&audio->hidden);
         audio->hidden = hidden;
@@ -983,27 +939,26 @@ static int encoder_final_conv(audio_context *audio, char *error,
     return ok;
 }
 
-static int load_norm(audio_context *audio, const char *prefix, uint32_t width,
+static int load_norm(audio_context *audio, const char *prefix,
                      h3_gpu_tensor **weight, h3_gpu_tensor **bias,
                      char *error, size_t error_size) {
     char name[160];
     snprintf(name, sizeof(name), "%s.weight", prefix);
-    *weight = f1(audio, name, width, error, error_size);
+    *weight = load(audio, name, error, error_size);
     snprintf(name, sizeof(name), "%s.bias", prefix);
-    *bias = f1(audio, name, width, error, error_size);
+    *bias = load(audio, name, error, error_size);
     return *weight && *bias;
 }
 
 static int load_linear(audio_context *audio, const char *prefix,
-                       uint32_t input_dim, uint32_t output_dim,
                        h3_gpu_tensor **weight, h3_gpu_tensor **bias,
                        int has_bias, char *error, size_t error_size) {
     char name[160];
     snprintf(name, sizeof(name), "%s.weight", prefix);
-    *weight = f2(audio, name, output_dim, input_dim, error, error_size);
+    *weight = load(audio, name, error, error_size);
     if (has_bias) {
         snprintf(name, sizeof(name), "%s.bias", prefix);
-        *bias = f1(audio, name, output_dim, error, error_size);
+        *bias = load(audio, name, error, error_size);
     }
     return *weight && (!has_bias || *bias);
 }
@@ -1015,10 +970,8 @@ static int encoder_projection_branch(audio_context *audio,
     h3_gpu_tensor *proj_w = NULL, *proj_b = NULL;
     h3_gpu_tensor *normalized = NULL, *projected = NULL;
     uint32_t rows = STEREO * audio->length;
-    int ok = load_norm(audio, "pre_block.norm3", LATENT_DIM,
-                       &norm_w, &norm_b, error, error_size) &&
-        load_linear(audio, "pre_block.proj", LATENT_DIM, LATENT_CHANNELS,
-                    &proj_w, &proj_b, 1, error, error_size);
+    int ok = load_norm(audio, "pre_block.norm3", &norm_w, &norm_b, error, error_size) &&
+        load_linear(audio, "pre_block.proj", &proj_w, &proj_b, 1, error, error_size);
     if (ok) {
         normalized = h3_gpu_tensor_new(
             audio->gpu, (size_t)rows * LATENT_DIM, H3_GPU_F32);
@@ -1026,23 +979,23 @@ static int encoder_projection_branch(audio_context *audio,
             audio->gpu, (size_t)rows * LATENT_CHANNELS, H3_GPU_F32);
         if (!normalized || !projected) {
             fail(error, error_size,
-                 "cannot allocate AudioVAE projection branch: %s",
+                 "cannot allocate audio_vae projection branch: %s",
                  h3_gpu_error(audio->gpu));
             ok = 0;
         }
     }
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE projection branch") &&
-        gpu_op(audio, h3_gpu_layer_norm_f32(
+                        "audio_vae projection begin") &&
+        gpu_op(audio, h3_gpu_layer_norm(
             audio->gpu, normalized, audio->hidden, norm_w, norm_b, rows,
             LATENT_DIM, 1e-5f), error, error_size,
-            "AudioVAE projection LayerNorm") &&
-        gpu_op(audio, h3_gpu_linear_f32(
+            "audio_vae projection layer norm") &&
+        gpu_op(audio, h3_gpu_linear(
             audio->gpu, projected, normalized, proj_w, proj_b, rows,
             LATENT_DIM, LATENT_CHANNELS), error, error_size,
-            "AudioVAE projection linear") &&
+            "audio_vae projection linear") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE projection branch");
+               "audio_vae projection submit");
     if (ok) {
         *base = projected;
         projected = NULL;
@@ -1066,19 +1019,13 @@ static int encoder_attention_branch(audio_context *audio,
     h3_gpu_tensor *pooled = NULL, *projected = NULL;
     uint32_t rows = STEREO * audio->length;
     size_t attention_elements = (size_t)rows * LATENT_DIM;
-    int ok = load_norm(audio, "pre_block.norm1", LATENT_DIM,
-                       &norm_w, &norm_b, error, error_size) &&
-        load_linear(audio, "pre_block.attn.qkv", LATENT_DIM, LATENT_DIM * 3,
-                    &qkv_w, &unused_bias, 0, error, error_size);
-    if (ok) q_bias = f1(audio, "pre_block.attn.q_bias", LATENT_DIM,
-                        error, error_size);
-    if (ok) k_bias = f1(audio, "pre_block.attn.zero_k_bias", LATENT_DIM,
-                        error, error_size);
-    if (ok) v_bias = f1(audio, "pre_block.attn.v_bias", LATENT_DIM,
-                        error, error_size);
-    if (ok) ok = q_bias && k_bias && v_bias && load_linear(
-        audio, "pre_block.attn.proj", LATENT_CHANNELS, LATENT_CHANNELS,
-        &proj_w, &proj_b, 1, error, error_size);
+    int ok = load_norm(audio, "pre_block.norm1", &norm_w, &norm_b, error, error_size) &&
+        load_linear(audio, "pre_block.attn.qkv", &qkv_w, &unused_bias, 0, error, error_size);
+    if (ok) q_bias = load(audio, "pre_block.attn.q_bias", error, error_size);
+    if (ok) k_bias = load(audio, "pre_block.attn.zero_k_bias", error, error_size);
+    if (ok) v_bias = load(audio, "pre_block.attn.v_bias", error, error_size);
+    if (ok) ok = q_bias && k_bias && v_bias &&
+        load_linear(audio, "pre_block.attn.proj", &proj_w, &proj_b, 1, error, error_size);
     if (ok) {
         normalized = h3_gpu_tensor_new(audio->gpu, attention_elements, H3_GPU_F32);
         qkv = h3_gpu_tensor_new(audio->gpu, attention_elements * 3, H3_GPU_F32);
@@ -1093,44 +1040,44 @@ static int encoder_attention_branch(audio_context *audio,
         if (!normalized || !qkv || !query || !key || !value || !attended ||
             !pooled || !projected) {
             fail(error, error_size,
-                 "cannot allocate AudioVAE attention branch: %s",
+                 "cannot allocate audio_vae attention branch: %s",
                  h3_gpu_error(audio->gpu));
             ok = 0;
         }
     }
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE attention branch") &&
-        gpu_op(audio, h3_gpu_layer_norm_f32(
+                        "audio_vae attention begin") &&
+        gpu_op(audio, h3_gpu_layer_norm(
             audio->gpu, normalized, audio->hidden, norm_w, norm_b, rows,
             LATENT_DIM, 1e-5f), error, error_size,
-            "AudioVAE attention LayerNorm") &&
-        gpu_op(audio, h3_gpu_linear_f32(
+            "audio_vae attention layer norm") &&
+        gpu_op(audio, h3_gpu_linear(
             audio->gpu, qkv, normalized, qkv_w, NULL, rows, LATENT_DIM,
-            LATENT_DIM * 3), error, error_size, "AudioVAE attention QKV") &&
-        gpu_op(audio, h3_gpu_audio_qkv_split_f32(
+            LATENT_DIM * 3), error, error_size, "audio_vae attention qkv") &&
+        gpu_op(audio, h3_gpu_audio_qkv_split(
             audio->gpu, query, key, value, qkv, q_bias, k_bias, v_bias,
             STEREO, audio->length, ENCODER_HEADS,
             LATENT_DIM / ENCODER_HEADS), error, error_size,
-            "AudioVAE attention QKV split") &&
-        gpu_op(audio, h3_gpu_sdpa_causal_f32(
+            "audio_vae attention qkv split") &&
+        gpu_op(audio, h3_gpu_sdpa_causal(
             audio->gpu, attended, query, key, value, STEREO, audio->length,
             ENCODER_HEADS, LATENT_DIM / ENCODER_HEADS,
             1.0f / sqrtf((float)(LATENT_DIM / ENCODER_HEADS))),
-            error, error_size, "AudioVAE causal attention") &&
-        gpu_op(audio, h3_gpu_audio_attention_pool_f32(
+            error, error_size, "audio_vae attention causal") &&
+        gpu_op(audio, h3_gpu_audio_attention_pool(
             audio->gpu, pooled, attended, STEREO, audio->length,
             ENCODER_HEADS, LATENT_DIM / ENCODER_HEADS, LATENT_CHANNELS),
-            error, error_size, "AudioVAE attention pooling") &&
-        gpu_op(audio, h3_gpu_linear_f32(
+            error, error_size, "audio_vae attention pooling") &&
+        gpu_op(audio, h3_gpu_linear(
             audio->gpu, projected, pooled, proj_w, proj_b, rows,
             LATENT_CHANNELS, LATENT_CHANNELS), error, error_size,
-            "AudioVAE attention output projection") &&
-        gpu_op(audio, h3_gpu_add_scaled_f32(
+            "audio_vae attention output") &&
+        gpu_op(audio, h3_gpu_add_scaled(
             audio->gpu, base, base, projected, 1.0f, 1.0f,
             rows * LATENT_CHANNELS), error, error_size,
-            "AudioVAE projection branch add") &&
+            "audio_vae attention add") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE attention branch");
+               "audio_vae attention submit");
     if (ok) encoder_trace(audio, "base+attn", base,
                           (size_t)rows * LATENT_CHANNELS);
     h3_gpu_tensor_free(norm_w); h3_gpu_tensor_free(norm_b);
@@ -1152,16 +1099,11 @@ static int encoder_mlp(audio_context *audio, h3_gpu_tensor *base,
     h3_gpu_tensor *norm2 = NULL, *normm = NULL, *gate = NULL, *linear = NULL;
     h3_gpu_tensor *geglu = NULL, *branch = NULL;
     uint32_t rows = STEREO * audio->length;
-    int ok = load_norm(audio, "pre_block.norm2", LATENT_CHANNELS,
-                       &n2w, &n2b, error, error_size) &&
-        load_norm(audio, "pre_block.mlp.norm", LATENT_CHANNELS,
-                  &nmw, &nmb, error, error_size) &&
-        load_linear(audio, "pre_block.mlp.w0", LATENT_CHANNELS,
-                    LATENT_CHANNELS * 2, &w0, &b0, 1, error, error_size) &&
-        load_linear(audio, "pre_block.mlp.w1", LATENT_CHANNELS,
-                    LATENT_CHANNELS * 2, &w1, &b1, 1, error, error_size) &&
-        load_linear(audio, "pre_block.mlp.w2", LATENT_CHANNELS * 2,
-                    LATENT_CHANNELS, &w2, &b2, 1, error, error_size);
+    int ok = load_norm(audio, "pre_block.norm2", &n2w, &n2b, error, error_size) &&
+        load_norm(audio, "pre_block.mlp.norm", &nmw, &nmb, error, error_size) &&
+        load_linear(audio, "pre_block.mlp.w0", &w0, &b0, 1, error, error_size) &&
+        load_linear(audio, "pre_block.mlp.w1", &w1, &b1, 1, error, error_size) &&
+        load_linear(audio, "pre_block.mlp.w2", &w2, &b2, 1, error, error_size);
     if (ok) {
         norm2 = h3_gpu_tensor_new(
             audio->gpu, (size_t)rows * LATENT_CHANNELS, H3_GPU_F32);
@@ -1176,37 +1118,37 @@ static int encoder_mlp(audio_context *audio, h3_gpu_tensor *base,
         branch = h3_gpu_tensor_new(
             audio->gpu, (size_t)rows * LATENT_CHANNELS, H3_GPU_F32);
         if (!norm2 || !normm || !gate || !linear || !geglu || !branch) {
-            fail(error, error_size, "cannot allocate AudioVAE MLP: %s",
+            fail(error, error_size, "cannot allocate audio_vae mlp: %s",
                  h3_gpu_error(audio->gpu));
             ok = 0;
         }
     }
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE MLP") &&
-        gpu_op(audio, h3_gpu_layer_norm_f32(
+                        "audio_vae mlp begin") &&
+        gpu_op(audio, h3_gpu_layer_norm(
             audio->gpu, norm2, base, n2w, n2b, rows, LATENT_CHANNELS, 1e-5f),
-            error, error_size, "AudioVAE pre-MLP LayerNorm") &&
-        gpu_op(audio, h3_gpu_layer_norm_f32(
+            error, error_size, "audio_vae mlp pre layer norm") &&
+        gpu_op(audio, h3_gpu_layer_norm(
             audio->gpu, normm, norm2, nmw, nmb, rows, LATENT_CHANNELS, 1e-5f),
-            error, error_size, "AudioVAE MLP LayerNorm") &&
-        gpu_op(audio, h3_gpu_linear_f32(
+            error, error_size, "audio_vae mlp layer norm") &&
+        gpu_op(audio, h3_gpu_linear(
             audio->gpu, gate, normm, w0, b0, rows, LATENT_CHANNELS,
-            LATENT_CHANNELS * 2), error, error_size, "AudioVAE MLP gate") &&
-        gpu_op(audio, h3_gpu_linear_f32(
+            LATENT_CHANNELS * 2), error, error_size, "audio_vae mlp gate") &&
+        gpu_op(audio, h3_gpu_linear(
             audio->gpu, linear, normm, w1, b1, rows, LATENT_CHANNELS,
-            LATENT_CHANNELS * 2), error, error_size, "AudioVAE MLP linear") &&
-        gpu_op(audio, h3_gpu_geglu_f32(
+            LATENT_CHANNELS * 2), error, error_size, "audio_vae mlp linear") &&
+        gpu_op(audio, h3_gpu_geglu(
             audio->gpu, geglu, gate, linear, rows * LATENT_CHANNELS * 2),
-            error, error_size, "AudioVAE GeGLU") &&
-        gpu_op(audio, h3_gpu_linear_f32(
+            error, error_size, "audio_vae mlp geglu") &&
+        gpu_op(audio, h3_gpu_linear(
             audio->gpu, branch, geglu, w2, b2, rows, LATENT_CHANNELS * 2,
-            LATENT_CHANNELS), error, error_size, "AudioVAE MLP output") &&
-        gpu_op(audio, h3_gpu_add_scaled_f32(
+            LATENT_CHANNELS), error, error_size, "audio_vae mlp output") &&
+        gpu_op(audio, h3_gpu_add_scaled(
             audio->gpu, base, base, branch, 1.0f, 1.0f,
             rows * LATENT_CHANNELS), error, error_size,
-            "AudioVAE MLP residual") &&
+            "audio_vae mlp residual") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE MLP");
+               "audio_vae mlp submit");
     if (ok) encoder_trace(audio, "base+mlp", base,
                           (size_t)rows * LATENT_CHANNELS);
     h3_gpu_tensor_free(n2w); h3_gpu_tensor_free(n2b);
@@ -1231,23 +1173,23 @@ static int encoder_output(audio_context *audio, h3_gpu_tensor *base,
         audio, &conv, "mean_proj", LATENT_CHANNELS, LATENT_CHANNELS, 1, 0, 1,
         1, error, error_size);
     if (!ok && error && error_size && !error[0])
-        fail(error, error_size, "cannot allocate AudioVAE latent output: %s",
+        fail(error, error_size, "cannot allocate audio_vae latent output: %s",
              h3_gpu_error(audio->gpu));
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "begin AudioVAE mean projection") &&
-        gpu_op(audio, h3_gpu_conv1d_f32(
+                        "audio_vae output begin") &&
+        gpu_op(audio, h3_gpu_conv1d(
             audio->gpu, latent, base, conv.weight, conv.bias, STEREO,
             audio->length, LATENT_CHANNELS, LATENT_CHANNELS, 1, 0, 1),
-            error, error_size, "AudioVAE mean projection") &&
+            error, error_size, "audio_vae output mean proj") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "submit AudioVAE mean projection");
+            "audio_vae output submit");
     float *rows = NULL;
     if (ok) {
         rows = malloc(elements * sizeof(*rows));
         output->values = malloc(elements * sizeof(*output->values));
         if (!rows || !output->values ||
-            !h3_gpu_tensor_read_f32(latent, rows, elements)) {
-            fail(error, error_size, "cannot read AudioVAE encoded latent");
+            !h3_gpu_tensor_read(latent, rows, elements)) {
+            fail(error, error_size, "cannot read audio_vae encoded latent");
             ok = 0;
         }
     }
@@ -1283,7 +1225,7 @@ int h3_audio_vae_encode(const char *weight_directory,
     if (!weight_directory || !*weight_directory || !shader_source_path ||
         !*shader_source_path || !pcm || !output || samples < 1 ||
         samples > SAMPLE_RATE * 15) {
-        fail(error, error_size, "invalid AudioVAE encode arguments");
+        fail(error, error_size, "invalid audio_vae encode arguments");
         return 0;
     }
     audio_context audio = {0};
@@ -1292,7 +1234,7 @@ int h3_audio_vae_encode(const char *weight_directory,
                                    error, error_size)) return 0;
     audio.gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (!audio.gpu) return 0;
-    h3_gpu_profile_set_label(audio.gpu, "audio VAE encoder");
+    h3_gpu_profile_set_label(audio.gpu, "audio vae encoder");
     audio.weights = h3_weight_store_open(weight_directory, error, error_size);
     int ok = audio.weights && encoder_initial(&audio, pcm, samples,
                                                error, error_size);
@@ -1310,7 +1252,7 @@ int h3_audio_vae_encode(const char *weight_directory,
     if (ok && (channels != LATENT_DIM ||
                audio.length != (uint32_t)((samples + HOP_LENGTH - 1) /
                                            HOP_LENGTH))) {
-        fail(error, error_size, "AudioVAE encoder produced invalid geometry");
+        fail(error, error_size, "audio_vae encoder produced invalid geometry");
         ok = 0;
     }
     if (ok) ok = encoder_final_conv(&audio, error, error_size);
@@ -1326,12 +1268,12 @@ int h3_audio_vae_encode(const char *weight_directory,
                                 error, error_size);
     h3_gpu_tensor_free(base);
     if (ok && !h3_gpu_get_stats(audio.gpu, &output->gpu_stats)) {
-        fail(error, error_size, "cannot read AudioVAE encoder GPU statistics");
+        fail(error, error_size, "cannot read audio_vae encoder gpu statistics");
         ok = 0;
     }
     if (ok && progress) progress(ENCODER_STAGES + 2, ENCODER_STAGES + 2,
                                  progress_opaque);
-    cleanup(&audio);
+    free_vae(&audio);
     if (!ok) h3_audio_latent_free(output);
     return ok;
 }
