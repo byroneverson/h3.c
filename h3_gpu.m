@@ -5077,10 +5077,14 @@ int h3_gpu_mlp_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
 
 static inline H3Linear *h3_gpu_lora_graph(H3GPU *gpu,
                                           h3_gpu_dtype inout_dtype, h3_gpu_dtype lora_dtype,
-                                          uint32_t output_dim, uint32_t rank, uint32_t input_dim) {
+                                          uint32_t output_dim, uint32_t rank, uint32_t input_dim,
+                                          int scale_milli) {
     @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"lora:%u:%u:%u:%u:%u",
-            inout_dtype, lora_dtype, output_dim, rank, input_dim];
+        /* scale_milli is the application strength quantized to 1/1024 steps;
+         * the graph bakes scale_milli / 1024.0 as a constant, so the quantized
+         * value in the key fully describes the graph. */
+        NSString *key = [NSString stringWithFormat:@"lora:%u:%u:%u:%u:%u:%d",
+            inout_dtype, lora_dtype, output_dim, rank, input_dim, scale_milli];
         H3Linear *cached = gpu.linearCache[key];
         if (cached) return cached;
         H3Linear *lora = [[H3Linear alloc] init];
@@ -5094,6 +5098,11 @@ static inline H3Linear *h3_gpu_lora_graph(H3GPU *gpu,
         MPSGraphTensor *output = [lora.graph matrixMultiplicationWithPrimaryTensor:lora.input
                                              secondaryTensor:lora.weight name:nil];
         output = [lora.graph castTensor:output toType:gpu_dtypes[inout_dtype].mps name:nil];
+        if (scale_milli != 1024) {
+            MPSGraphTensor *scale = [lora.graph constantWithScalar:(float)scale_milli / 1024.0f
+                                                          dataType:gpu_dtypes[inout_dtype].mps];
+            output = [lora.graph multiplicationWithPrimaryTensor:output secondaryTensor:scale name:nil];
+        }
         lora.output = [lora.graph additionWithPrimaryTensor:output secondaryTensor:lora.bias name:nil];
         gpu.linearCache[key] = lora;
         return lora;
@@ -5103,7 +5112,10 @@ static inline H3Linear *h3_gpu_lora_graph(H3GPU *gpu,
 int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
                        const h3_gpu_tensor *lora_b,
                        const h3_gpu_tensor *lora_a,
-                       uint32_t output_dim, uint32_t rank, uint32_t input_dim) {
+                       uint32_t output_dim, uint32_t rank, uint32_t input_dim,
+                       float scale) {
+    if (!(scale > 0.0f) && scale != 0.0f) return 0; /* NaN or negative */
+    if (scale == 0.0f) return 1;                    /* zero strength is a no-op */
     h3_gpu_dtype inout_dtype = TENSOR(inout).dtype;
     h3_gpu_dtype lora_dtype = TENSOR(lora_b).dtype;
     if (TENSOR(lora_a).dtype != lora_dtype) return 0;
@@ -5115,7 +5127,8 @@ int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
         !h3_gpu_require_elements(gpu, lora_a, lora_a_count, @"lora a") ||
         !h3_gpu_require_elements(gpu, inout, tensor_count, @"lora tensor") ||
         !h3_gpu_require_command(gpu)) return 0;
-    H3Linear *lora = h3_gpu_lora_graph(gpu, inout_dtype, lora_dtype, output_dim, rank, input_dim);
+    int scale_milli = (int)lrintf(scale * 1024.0f);
+    H3Linear *lora = h3_gpu_lora_graph(gpu, inout_dtype, lora_dtype, output_dim, rank, input_dim, scale_milli);
     if (!lora) return 0;
     @autoreleasepool {
         MPSCommandBuffer *command = h3_gpu_mps_command(gpu);

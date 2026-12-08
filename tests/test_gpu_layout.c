@@ -1,11 +1,13 @@
 /* GPU layout and host-transfer round-trip tests: video patchify/unpatchify,
- * audio pack/unpack, spatial interpolation, and tensor read/write for every
- * supported dtype. These re-home the CPU row-conversion coverage deleted
- * from test_h3.c during the refactor. The kernels hard-code 24 video
- * channels and 32-channel/2-stream audio, and the transfers only move bytes
- * without arithmetic, so every comparison below is exact — except the
- * bilinear interpolation checks, which are tolerance-based because the exact
- * resampling weights are an MPSGraph implementation detail. */
+ * audio pack/unpack, spatial interpolation, LoRA merge scaling, and tensor
+ * read/write for every supported dtype. These re-home the CPU row-conversion
+ * coverage deleted from test_h3.c during the refactor. The kernels hard-code
+ * 24 video channels and 32-channel/2-stream audio, and the transfers only
+ * move bytes without arithmetic, so every comparison below is exact — except
+ * the bilinear interpolation checks, which are tolerance-based because the
+ * exact resampling weights are an MPSGraph implementation detail. The LoRA
+ * checks use exactly representable values, so matmul and scaling stay exact
+ * there too. */
 #include "h3_gpu.h"
 
 #include <math.h>
@@ -390,6 +392,71 @@ static void test_interpolate(test_context *test) {
                    "uniform hi-res latent differs");
 }
 
+/* LoRA merge scaling: inout += scale * (lora_b @ lora_a) for exact binary
+ * scales, a zero scale is a no-op, and two scales on the same shape get
+ * distinct cached graphs (each result matches its own scale). */
+static void test_gpu_lora(test_context *test) {
+    enum { OUT = 4, RANK = 2, IN = 3 };
+    size_t out_count = (size_t)OUT * IN;
+    size_t b_count = (size_t)OUT * RANK;
+    size_t a_count = (size_t)RANK * IN;
+    float base[out_count], lora_b[b_count], lora_a[a_count];
+    for (size_t i = 0; i < out_count; i++) base[i] = (float)(int)i * 0.5f - 1.0f;
+    for (size_t i = 0; i < b_count; i++) lora_b[i] = (float)(int)(i % 3) - 1.0f;
+    for (size_t i = 0; i < a_count; i++) lora_a[i] = (float)(int)(i % 5) * 0.25f;
+
+    /* Each scale gets a fresh copy of the base tensor; the merges run
+     * sequentially, and each result is compared against base + its own
+     * scaled delta. */
+    static const float scales[] = {1.0f, 0.5f, 0.25f};
+    h3_gpu_tensor *inouts[3];
+    for (size_t s = 0; s < 3; s++) {
+        inouts[s] = own(test, h3_gpu_tensor_load(test->gpu, base, out_count,
+                                                 H3_GPU_F32));
+        h3_gpu_tensor *tensor_b = own(test, h3_gpu_tensor_load(
+            test->gpu, lora_b, b_count, H3_GPU_F32));
+        h3_gpu_tensor *tensor_a = own(test, h3_gpu_tensor_load(
+            test->gpu, lora_a, a_count, H3_GPU_F32));
+        gpu_ok(test, h3_gpu_begin(test->gpu), "begin lora merge");
+        gpu_ok(test, h3_gpu_lora(test->gpu, inouts[s], tensor_b, tensor_a,
+                                 OUT, RANK, IN, scales[s]), "lora merge");
+        gpu_ok(test, h3_gpu_submit(test->gpu), "submit lora merge");
+    }
+    float expected[out_count];
+    for (size_t s = 0; s < 3; s++) {
+        memcpy(expected, base, sizeof(expected));
+        for (size_t i = 0; i < OUT; i++)
+            for (size_t j = 0; j < IN; j++) {
+                float sum = 0.0f;
+                for (size_t k = 0; k < RANK; k++)
+                    sum += lora_b[i * RANK + k] * lora_a[k * IN + j];
+                expected[i * IN + j] += scales[s] * sum;
+            }
+        expect_exact(inouts[s], expected, out_count,
+                     "scaled lora merge differs from the host reference");
+    }
+
+    /* A zero scale is a successful no-op: the tensor is untouched. */
+    h3_gpu_tensor *untouched = own(test, h3_gpu_tensor_load(
+        test->gpu, base, out_count, H3_GPU_F32));
+    h3_gpu_tensor *tensor_b = own(test, h3_gpu_tensor_load(
+        test->gpu, lora_b, b_count, H3_GPU_F32));
+    h3_gpu_tensor *tensor_a = own(test, h3_gpu_tensor_load(
+        test->gpu, lora_a, a_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_lora(test->gpu, untouched, tensor_b, tensor_a,
+                             OUT, RANK, IN, 0.0f), "zero-scale lora no-op");
+    expect_exact(untouched, base, out_count,
+                 "zero-scale lora modified the tensor");
+
+    /* Negative and NaN scales are rejected. */
+    require(!h3_gpu_lora(test->gpu, untouched, tensor_b, tensor_a,
+                         OUT, RANK, IN, -0.5f),
+            "negative lora scale accepted");
+    require(!h3_gpu_lora(test->gpu, untouched, tensor_b, tensor_a,
+                         OUT, RANK, IN, NAN),
+            "NaN lora scale accepted");
+}
+
 int main(void) {
     test_context test = {0};
     char error[512];
@@ -399,9 +466,10 @@ int main(void) {
     test_audio_pack(&test);
     test_tensor_read_write(&test);
     test_interpolate(&test);
+    test_gpu_lora(&test);
     for (size_t index = 0; index < test.count; index++)
         h3_gpu_tensor_free(test.owned[index]);
     h3_gpu_free(test.gpu);
-    puts("ok: GPU layout round-trips, interpolation, and host transfers match references");
+    puts("ok: GPU layout round-trips, interpolation, LoRA scaling, and host transfers match references");
     return 0;
 }

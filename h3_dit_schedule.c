@@ -47,10 +47,11 @@ static h3_gpu_tensor *load(const h3_weight_store *store, h3_gpu *gpu,
 }
 
 static h3_gpu_tensor *load_lora(const h3_weight_store *store, h3_weight_store **loras,
+                                const float *strengths,
                                 h3_gpu *gpu,
                                 const char *name,
                                 char *error, size_t error_size) {
-    return h3_weight_load_lora(store, loras, gpu, name, error, error_size);
+    return h3_weight_load_lora(store, loras, strengths, gpu, name, error, error_size);
 }
 
 static void free_tensor(h3_gpu_tensor **tensor) {
@@ -206,6 +207,7 @@ cleanup:
 
 h3_dit_schedule *h3_dit_schedule_precompute(h3_gpu *gpu,
     const h3_weight_store *weights, h3_weight_store **loras,
+    const float *strengths,
     const h3_sigma_schedule *sigmas, int video_condition,
     int audio_condition,
     h3_dit_schedule_progress progress, void *progress_opaque,
@@ -237,7 +239,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(h3_gpu *gpu,
                  "blocks.%u.adaln_proj.linear.weight", block);
         snprintf(bias_name, sizeof(bias_name),
                  "blocks.%u.adaln_proj.linear.bias", block);
-        h3_gpu_tensor *weight = load_lora(weights, loras, gpu, weight_name, error, error_size);
+        h3_gpu_tensor *weight = load_lora(weights, loras, strengths, gpu, weight_name, error, error_size);
         h3_gpu_tensor *bias = load(weights, gpu, bias_name, error, error_size);
         schedule->blocks[block] = h3_gpu_tensor_new(
             gpu, (size_t)schedule->time_rows * BLOCK_OUTPUT, H3_GPU_BF16);
@@ -267,7 +269,7 @@ h3_dit_schedule *h3_dit_schedule_precompute(h3_gpu *gpu,
                                progress_opaque);
     }
 
-    h3_gpu_tensor *final_w = load_lora(weights, loras, gpu, "final_layer.adaln_proj.linear.weight", error, error_size);
+    h3_gpu_tensor *final_w = load_lora(weights, loras, strengths, gpu, "final_layer.adaln_proj.linear.weight", error, error_size);
     h3_gpu_tensor *final_b = load(weights, gpu, "final_layer.adaln_proj.linear.bias", error, error_size);
     schedule->final = h3_gpu_tensor_new(
         gpu, (size_t)schedule->time_rows * FINAL_OUTPUT, H3_GPU_BF16);

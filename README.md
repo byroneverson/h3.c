@@ -41,7 +41,10 @@ full key reference. Minimal example:
 * **LoRA Support**: Built-in functionality for loading and applying Low-Rank Adaptation weights dynamically during inference, specifically targeted to support LoRAs from larryvrh. Only tested with `minimax_h3_turbo_v4_step600.safetensors`.
   *(Based on [larryvrh/MiniMax-H3-Turbo-Lora](https://huggingface.co/larryvrh/MiniMax-H3-Turbo-Lora))*
 
-  Usage — up to 8 LoRAs, each with an optional `strength` (default 1.0):
+  Usage — up to 8 LoRAs, each with an optional `strength` (default 1.0).
+  A `path` is either a single `.safetensors` file or a directory of
+  safetensors shards. `strength` scales the LoRA's contribution to every
+  merged weight; `0` skips the LoRA entirely:
   ```json
   {
     "loras": [
@@ -77,6 +80,12 @@ full key reference. Minimal example:
   }
   ```
   (values shown are the defaults)
+
+  `"lup-loras"` optionally configures a separate hi-res LoRA set (same
+  shape as `"loras"`) applied after the upscale transition. When it is
+  identical to `"loras"` (paths and strengths), the resident merged
+  transformer core survives the transition; otherwise the core reloads
+  with the hi-res merge.
 
 * **Denoising Previews**: Watch generation evolve in a graphical terminal (Kitty/Ghostty/iTerm2/WezTerm/Konsole).
   - `"show": true` displays a frame after every denoising step (adds preview decode time and temporary model residency).

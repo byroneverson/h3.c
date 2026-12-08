@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 struct h3_weight_store {
     h3_st_header *headers;
@@ -58,11 +59,64 @@ static void free_paths(char **paths, size_t count) {
     free(paths);
 }
 
+/* Build a store from a list of safetensors shard paths. Takes ownership of
+ * the paths array (freed on every exit path). */
+static h3_weight_store *h3_store_from_paths(char **paths, size_t count,
+                                            char *error, size_t error_size) {
+    qsort(paths, count, sizeof(*paths), compare_paths);
+    h3_weight_store *store = calloc(1, sizeof(*store));
+    if (!store) {
+        fail(error, error_size, "out of memory creating weight store");
+        free_paths(paths, count);
+        return NULL;
+    }
+    store->headers = calloc(count, sizeof(*store->headers));
+    if (!store->headers) {
+        fail(error, error_size, "out of memory allocating weight headers");
+        free(store);
+        free_paths(paths, count);
+        return NULL;
+    }
+    store->count = count;
+    for (size_t index = 0; index < count; index++) {
+        char detail[384];
+        if (!h3_st_read_header(paths[index], &store->headers[index], detail,
+                               sizeof(detail))) {
+            fail(error, error_size, "%s", detail);
+            free_paths(paths, count);
+            h3_weight_store_free(store);
+            return NULL;
+        }
+    }
+    free_paths(paths, count);
+    return store;
+}
+
+/* Open a weight store: either a directory of safetensors shards or a single
+ * .safetensors file (the shape most released LoRAs ship in). */
 h3_weight_store *h3_weight_store_open(const char *directory,
                                       char *error, size_t error_size) {
     if (!directory || !*directory) {
         fail(error, error_size, "weight directory is required");
         return NULL;
+    }
+    struct stat status;
+    if (stat(directory, &status) == 0 && S_ISREG(status.st_mode) &&
+        safetensors_name(directory)) {
+        /* h3_store_from_paths frees the array itself, so it must be heap
+         * allocated even for the single-shard case. */
+        char **paths = malloc(sizeof(*paths));
+        if (!paths) {
+            fail(error, error_size, "out of memory allocating the shard list");
+            return NULL;
+        }
+        paths[0] = strdup(directory);
+        if (!paths[0]) {
+            fail(error, error_size, "out of memory copying the shard path");
+            free(paths);
+            return NULL;
+        }
+        return h3_store_from_paths(paths, 1, error, error_size);
     }
     DIR *stream = opendir(directory);
     if (!stream) {
@@ -104,33 +158,7 @@ h3_weight_store *h3_weight_store_open(const char *directory,
         free(paths);
         return NULL;
     }
-    qsort(paths, count, sizeof(*paths), compare_paths);
-    h3_weight_store *store = calloc(1, sizeof(*store));
-    if (!store) {
-        fail(error, error_size, "out of memory creating weight store");
-        free_paths(paths, count);
-        return NULL;
-    }
-    store->headers = calloc(count, sizeof(*store->headers));
-    if (!store->headers) {
-        fail(error, error_size, "out of memory allocating weight headers");
-        free(store);
-        free_paths(paths, count);
-        return NULL;
-    }
-    store->count = count;
-    for (size_t index = 0; index < count; index++) {
-        char detail[384];
-        if (!h3_st_read_header(paths[index], &store->headers[index], detail,
-                               sizeof(detail))) {
-            fail(error, error_size, "%s", detail);
-            free_paths(paths, count);
-            h3_weight_store_free(store);
-            return NULL;
-        }
-    }
-    free_paths(paths, count);
-    return store;
+    return h3_store_from_paths(paths, count, error, error_size);
 }
 
 void h3_weight_store_free(h3_weight_store *store) {
@@ -254,8 +282,19 @@ h3_gpu_tensor *h3_weight_load_bf16_to_f16(const h3_weight_store *store, h3_gpu *
 }
 
 h3_gpu_tensor *h3_weight_load_lora(const h3_weight_store *store, h3_weight_store **loras,
+                                   const float *strengths,
                                    h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size) {
+    if (strengths) {
+        for (int i = 0; i < H3_MAX_LORAS; i++) {
+            float strength = strengths[i];
+            if (!(strength > 0.0f) && strength != 0.0f) {
+                fail(error, error_size,
+                     "LoRA %d has an invalid strength: %g", i, (double)strength);
+                return NULL;
+            }
+        }
+    }
     h3_gpu_tensor *tensor = h3_weight_load(store, gpu, name, error, error_size);
     if (!tensor) {
         return NULL;
@@ -265,6 +304,9 @@ h3_gpu_tensor *h3_weight_load_lora(const h3_weight_store *store, h3_weight_store
     for (int i = 0; i < H3_MAX_LORAS; i++) {
         const h3_weight_store *lora_store = loras[i];
         if (!lora_store || !lora_a || !lora_b) goto end;
+        /* A zero strength skips the LoRA without touching its store. */
+        if (strengths && strengths[i] == 0.0f) continue;
+        float strength = strengths ? strengths[i] : 1.0f;
         h3_gpu_tensor *tensor_a = h3_weight_load(lora_store, gpu, lora_a, error, error_size);
         if (!tensor_a) {
             goto end;
@@ -281,7 +323,7 @@ h3_gpu_tensor *h3_weight_load_lora(const h3_weight_store *store, h3_weight_store
         uint32_t output_dim = shape[0];
         uint32_t input_dim = shape[1];
         h3_gpu_begin(gpu);
-        if (!h3_gpu_lora(gpu, tensor, tensor_b, tensor_a, output_dim, rank, input_dim)) {
+        if (!h3_gpu_lora(gpu, tensor, tensor_b, tensor_a, output_dim, rank, input_dim, strength)) {
             h3_gpu_tensor_free(tensor_a);
             h3_gpu_tensor_free(tensor_b);
             goto end;
@@ -297,8 +339,19 @@ end:
 }
 
 h3_gpu_tensor *h3_weight_load_lora_bf16_to_f16(const h3_weight_store *store, h3_weight_store **loras,
+                                   const float *strengths,
                                    h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size) {
+    if (strengths) {
+        for (int i = 0; i < H3_MAX_LORAS; i++) {
+            float strength = strengths[i];
+            if (!(strength > 0.0f) && strength != 0.0f) {
+                fail(error, error_size,
+                     "LoRA %d has an invalid strength: %g", i, (double)strength);
+                return NULL;
+            }
+        }
+    }
     h3_gpu_tensor *tensor = h3_weight_load_bf16_to_f16(store, gpu, name, error, error_size);
     if (!tensor) {
         return NULL;
@@ -308,6 +361,9 @@ h3_gpu_tensor *h3_weight_load_lora_bf16_to_f16(const h3_weight_store *store, h3_
     for (int i = 0; i < H3_MAX_LORAS; i++) {
         const h3_weight_store *lora_store = loras[i];
         if (!lora_store || !lora_a || !lora_b) goto end;
+        /* A zero strength skips the LoRA without touching its store. */
+        if (strengths && strengths[i] == 0.0f) continue;
+        float strength = strengths ? strengths[i] : 1.0f;
         h3_gpu_tensor *tensor_a = h3_weight_load_bf16_to_f16(lora_store, gpu, lora_a, error, error_size);
         if (!tensor_a) {
             goto end;
@@ -324,7 +380,7 @@ h3_gpu_tensor *h3_weight_load_lora_bf16_to_f16(const h3_weight_store *store, h3_
         uint32_t output_dim = shape[0];
         uint32_t input_dim = shape[1];
         h3_gpu_begin(gpu);
-        if (!h3_gpu_lora(gpu, tensor, tensor_b, tensor_a, output_dim, rank, input_dim)) {
+        if (!h3_gpu_lora(gpu, tensor, tensor_b, tensor_a, output_dim, rank, input_dim, strength)) {
             h3_gpu_tensor_free(tensor_a);
             h3_gpu_tensor_free(tensor_b);
             goto end;

@@ -24,6 +24,7 @@ typedef void (*h3_dit_schedule_progress)(int completed_blocks,
  * next is loaded. */
 h3_dit_schedule *h3_dit_schedule_precompute(h3_gpu *gpu,
     const h3_weight_store *weights, h3_weight_store **loras,
+    const float *strengths,
     const h3_sigma_schedule *sigmas, int visual_condition,
     int audio_condition,
     h3_dit_schedule_progress progress, void *progress_opaque,

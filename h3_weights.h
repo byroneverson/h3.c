@@ -11,8 +11,8 @@
 
 typedef struct h3_weight_store h3_weight_store;
 
-/* Open every safetensors header in a component directory without reading
- * tensor payloads. */
+/* Open a weight store from a component directory of safetensors shards or a
+ * single .safetensors file, without reading tensor payloads. */
 h3_weight_store *h3_weight_store_open(const char *directory,
                                       char *error, size_t error_size);
 void h3_weight_store_free(h3_weight_store *store);
@@ -45,11 +45,17 @@ h3_gpu_tensor *h3_weight_load_bf16_to_f16(const h3_weight_store *store, h3_gpu *
                                             const char *name,
                                             char *error, size_t error_size);
 
+/* Load a base weight and merge every LoRA in loras[] into it. strengths is
+ * a H3_MAX_LORAS-parallel array of application strengths (NULL = all 1.0);
+ * a zero (or negative/NaN) strength skips that LoRA entirely — its tensors
+ * are never loaded. */
 h3_gpu_tensor *h3_weight_load_lora(const h3_weight_store *store, h3_weight_store **loras,
+                                   const float *strengths,
                                    h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size);
 
 h3_gpu_tensor *h3_weight_load_lora_bf16_to_f16(const h3_weight_store *store, h3_weight_store **loras,
+                                   const float *strengths,
                                    h3_gpu *gpu, const char *name,
                                    char *error, size_t error_size);
 

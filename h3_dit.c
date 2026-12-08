@@ -98,6 +98,11 @@ struct h3_dit {
     h3_gpu *gpu;
     h3_weight_store *weights;
     h3_weight_store *loras[H3_MAX_LORAS];
+    /* Application strengths parallel to loras[] / lup_loras[]; swapped in
+     * lockstep with the stores at a lup transition. A zero strength skips
+     * that LoRA during every merge. */
+    float lora_strengths[H3_MAX_LORAS];
+    float lup_lora_strengths[H3_MAX_LORAS];
     h3_dit_schedule *schedule;
     h3_lup *lup;
     int fused_mlp;
@@ -303,8 +308,8 @@ static inline h3_gpu_tensor *load(h3_dit *dit, const char *name,
 static inline h3_gpu_tensor *load_lora(h3_dit *dit, const char *name,
                           char *error, size_t error_size) {
     if (dit->use_f16_dit)
-        return h3_weight_load_lora_bf16_to_f16(dit->weights, dit->loras, dit->gpu, name, error, error_size);
-    return h3_weight_load_lora(dit->weights, dit->loras, dit->gpu, name, error, error_size);
+        return h3_weight_load_lora_bf16_to_f16(dit->weights, dit->loras, dit->lora_strengths, dit->gpu, name, error, error_size);
+    return h3_weight_load_lora(dit->weights, dit->loras, dit->lora_strengths, dit->gpu, name, error, error_size);
 }
 
 static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
@@ -815,6 +820,9 @@ static int read_stream_layer(h3_dit_stream_job *job) {
             const int LORA_MAX = 8;
             for (int i=0; i<LORA_MAX; i++) {
                 if (!source->lora_a[i].path || !source->lora_b[i].path) break;
+                /* A zero strength skips the LoRA (validated non-negative at
+                 * load, so h3_gpu_lora only ever sees scale > 0 here). */
+                if (dit->lora_strengths[i] == 0.0f) continue;
                 size_t rank = source->lora_a[i].rows;
                 size_t elements_lora_a = (size_t)rank * source->weight.cols;
                 size_t elements_lora_b = (size_t)source->weight.rows * rank;
@@ -834,7 +842,7 @@ static int read_stream_layer(h3_dit_stream_job *job) {
                 if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, tensor, (uint32_t)elements);
                 if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, lora_a, (uint32_t)elements_lora_a);
                 if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, lora_b, (uint32_t)elements_lora_b);
-                h3_gpu_lora(gpu, tensor, lora_b, lora_a, (uint32_t)source->weight.rows, (uint32_t)rank, (uint32_t)source->weight.cols);
+                h3_gpu_lora(gpu, tensor, lora_b, lora_a, (uint32_t)source->weight.rows, (uint32_t)rank, (uint32_t)source->weight.cols, dit->lora_strengths[i]);
                 h3_gpu_submit(gpu);
                 size_t lora_elements = elements_lora_a + elements_lora_b;
                 job->bytes += (uint64_t)lora_elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
@@ -2073,6 +2081,9 @@ static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
             h3_weight_store *tmp = dit->loras[i];
             dit->loras[i] = dit->lup_loras[i];
             dit->lup_loras[i] = tmp;
+            float strength = dit->lora_strengths[i];
+            dit->lora_strengths[i] = dit->lup_lora_strengths[i];
+            dit->lup_lora_strengths[i] = strength;
         }
         dit->lup_loras_active = 1;
     }
@@ -2109,7 +2120,7 @@ static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
     // Re-precompute schedule
     schedule_progress schedule_state = {progress, progress_opaque};
     dit->schedule = h3_dit_schedule_precompute(
-        dit->gpu, dit->weights, dit->loras, &dit->sigmas, dit->video_condition_rows != 0,
+        dit->gpu, dit->weights, dit->loras, dit->lora_strengths, &dit->sigmas, dit->video_condition_rows != 0,
         dit->audio_condition_rows != 0, schedule_report, &schedule_state,
         error, error_size);
     if (dit->schedule) {
@@ -2452,6 +2463,7 @@ h3_dit *h3_dit_load(h3_config *config,
             dit->loras[i] = h3_weight_store_open(config->loras[i].path, error, error_size); //lora_directory
             //free((void *)lora_directory);
             if (!dit->loras[i]) break;
+            dit->lora_strengths[i] = config->loras[i].strength;
             report(progress, progress_opaque, "load LoRA", i + 1, H3_MAX_LORAS);
         }
     } else {
@@ -2467,7 +2479,7 @@ h3_dit *h3_dit_load(h3_config *config,
     report(progress, progress_opaque, "refine text", 1, 1);
     schedule_progress schedule_state = {progress, progress_opaque};
     dit->schedule = h3_dit_schedule_precompute(
-        dit->gpu, dit->weights, dit->loras, sigmas, dit->video_condition_rows != 0,
+        dit->gpu, dit->weights, dit->loras, dit->lora_strengths, sigmas, dit->video_condition_rows != 0,
         dit->audio_condition_rows != 0, schedule_report, &schedule_state,
         error, error_size);
     if (dit->schedule) {
@@ -2514,12 +2526,14 @@ h3_dit *h3_dit_load(h3_config *config,
             dit->lup_loras[i] = h3_weight_store_open(
                 config->lup_loras[i].path, error, error_size);
             if (!dit->lup_loras[i]) break;
+            dit->lup_lora_strengths[i] = config->lup_loras[i].strength;
             report(progress, progress_opaque, "load lup LoRA", i + 1,
                    H3_MAX_LORAS);
         }
-        /* Transition LoRA policy: identical path sets mean the resident
-         * lo-res merged core survives the lup transition untouched.
-         * Strengths are dead config until P5 — include them then. */
+        /* Transition LoRA policy: identical path-and-strength sets mean the
+         * resident lo-res merged core survives the lup transition
+         * untouched; a differing set (or strength) reloads the core with
+         * the swapped-in merge. */
         dit->lup_loras_differ = config->lora_count != config->lup_lora_count;
         if (!dit->lup_loras_differ) {
             for (size_t i = 0; i < config->lora_count; i++) {
@@ -2527,7 +2541,8 @@ h3_dit *h3_dit_load(h3_config *config,
                     config->loras[i].path : "";
                 const char *b = config->lup_loras[i].path ?
                     config->lup_loras[i].path : "";
-                if (strcmp(a, b)) {
+                if (strcmp(a, b) ||
+                    config->loras[i].strength != config->lup_loras[i].strength) {
                     dit->lup_loras_differ = 1;
                     break;
                 }
@@ -3256,6 +3271,9 @@ static int restore_lores_state(h3_dit *dit, const h3_text_embedding *text,
             h3_weight_store *tmp = dit->loras[i];
             dit->loras[i] = dit->lup_loras[i];
             dit->lup_loras[i] = tmp;
+            float strength = dit->lora_strengths[i];
+            dit->lora_strengths[i] = dit->lup_lora_strengths[i];
+            dit->lup_lora_strengths[i] = strength;
         }
         dit->lup_loras_active = 0;
         reload_core = 1;
@@ -3287,7 +3305,7 @@ static int restore_lores_state(h3_dit *dit, const h3_text_embedding *text,
     }
     schedule_progress schedule_state = {NULL, NULL};
     dit->schedule = h3_dit_schedule_precompute(
-        dit->gpu, dit->weights, dit->loras, &dit->sigmas,
+        dit->gpu, dit->weights, dit->loras, dit->lora_strengths, &dit->sigmas,
         dit->video_condition_rows != 0, dit->audio_condition_rows != 0,
         schedule_report, &schedule_state, error, error_size);
     if (dit->schedule) {

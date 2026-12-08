@@ -584,9 +584,15 @@ int h3_gpu_mlp_f16_scale_256(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_te
                     const h3_gpu_tensor *fc1_weight, const h3_gpu_tensor *fc2_weight,
                     uint32_t rows, uint32_t input_dim, uint32_t hidden_dim, uint32_t output_dim);
 
+/* inout += scale * (lora_b @ lora_a), computed as one cached MPSGraph. The
+ * scale is the LoRA application strength (1.0 = full merge); it is baked
+ * into the cached graph (quantized into the cache key), so distinct scales
+ * get distinct graphs. A zero scale is a no-op that returns 1; a negative or
+ * NaN scale fails. */
 int h3_gpu_lora(h3_gpu *gpu, h3_gpu_tensor *inout,
                     const h3_gpu_tensor *lora_b, const h3_gpu_tensor *lora_a,
-                    uint32_t output_dim, uint32_t rank, uint32_t input_dim);
+                    uint32_t output_dim, uint32_t rank, uint32_t input_dim,
+                    float scale);
 
 int h3_gpu_interpolate(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     uint32_t c, uint32_t h, uint32_t w, uint32_t h_out, uint32_t w_out);
