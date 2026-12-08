@@ -218,6 +218,22 @@ h3> !ref-image person.png
 h3> Make the person shown in Picture 1 wave to the camera.
 ```
 
+Video and audio references work the same way:
+
+```text
+h3> !ref-video clip.mp4
+h3> !ref-video quiet.mp4 silent
+h3> !ref-video-audio clip.mp4 replacement.wav
+h3> !ref-audio music.wav
+```
+
+`!ref-video` appends a video reference and uses its embedded soundtrack by
+default; the trailing `silent` token ignores it. `!ref-video-audio` pairs a
+video with a replacement soundtrack. `!ref-audio` appends a standalone audio
+reference, which must accompany an image or video reference. All four
+commands follow the same ordering, count limits, and anchor exclusion as
+`!ref-image`.
+
 `!refs` lists the current order, `!ref-remove N` removes one entry, and
 `!refs free` removes them all. Ref2VA references cannot be mixed with
 `!first`/`!last` anchors.

@@ -173,12 +173,15 @@ static void print_help(void) {
     puts("  !first [PATH|free]       Set, show, or free first frame");
     puts("  !last [PATH|free]        Set, show, or free last frame");
     puts("  !ref-image PATH          Append an ordered Ref2VA image");
+    puts("  !ref-video PATH [silent] Append an ordered Ref2VA video reference");
+    puts("  !ref-video-audio V A     Append a video reference with replacement audio");
+    puts("  !ref-audio PATH          Append an ordered Ref2VA audio reference");
     puts("  !refs [free]             List or free ordered references");
     puts("  !ref-remove N            Remove ordered reference N");
     puts("  !text-enc [32b|8b|4b]    Set or show the text encoder size");
     puts("  !f16-dit [on|off]        Toggle F16 DiT");
     puts("  !lora [free|list]        List or free the LoRA set");
-    puts("  !lora-add PATH [STR]     Append a LoRA directory (strength, default 1)");
+    puts("  !lora-add PATH [STR]     Append a LoRA (shard dir or .safetensors file; strength, default 1)");
     puts("  !lora-remove N           Remove LoRA N");
     puts("  !lup [on|off]            Toggle the latent upscaler");
     puts("  !lup-scale N             Set or show the lup latent scale");
@@ -187,7 +190,7 @@ static void print_help(void) {
     puts("  !lup-shift N             Set or show the lup sigma shift");
     puts("  !lup-start-offset N      Set or show the lup schedule start offset");
     puts("  !lup-lora [free|list]    List or free the lup LoRA set");
-    puts("  !lup-lora-add PATH [STR] Append a lup LoRA directory");
+    puts("  !lup-lora-add PATH [STR] Append a lup LoRA (shard dir or file)");
     puts("  !lup-lora-remove N       Remove lup LoRA N");
     puts("  !show [on|off]           Toggle denoising previews");
     puts("  !zoom N                  Set terminal image zoom");
@@ -366,42 +369,171 @@ static void list_references(const h3_cli_state *state) {
     }
 }
 
+/* Counts ordered references the way h3_valid_config does: a video with an
+ * embedded soundtrack, or a video+audio pair, also consumes an audio slot.
+ * The ordinals mirror list_references' Picture/Video/Audio labels. */
+static void count_references(const h3_cli_state *state,
+                             size_t *pictures, size_t *videos, size_t *audios) {
+    *pictures = *videos = *audios = 0;
+    for (size_t index = 0; index < state->config->reference_count; index++) {
+        const h3_reference *reference = &state->references[index];
+        switch (reference->kind) {
+        case H3_REFERENCE_IMAGE:
+            (*pictures)++;
+            break;
+        case H3_REFERENCE_VIDEO:
+            (*videos)++;
+            if (reference->include_embedded_audio) (*audios)++;
+            break;
+        case H3_REFERENCE_AUDIO:
+            (*audios)++;
+            break;
+        case H3_REFERENCE_VIDEO_AUDIO:
+            (*videos)++;
+            (*audios)++;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+static int reference_is_audio_input(h3_reference_kind kind,
+                                    int include_embedded_audio) {
+    return kind == H3_REFERENCE_AUDIO || kind == H3_REFERENCE_VIDEO_AUDIO ||
+        (kind == H3_REFERENCE_VIDEO && include_embedded_audio);
+}
+
+/* Shared add path for !ref-image / !ref-video / !ref-video-audio /
+ * !ref-audio. Takes ownership of the strdup'd paths on success and frees
+ * them on any failure. */
+static void add_reference(h3_cli_state *state, const char *command,
+                          h3_reference_kind kind, char *path, char *audio_path,
+                          int include_embedded_audio) {
+    if (state->first_frame || state->last_frame) {
+        fprintf(stderr, "h3: Ref2VA references cannot be combined with frame anchors\n");
+        goto fail;
+    }
+    if (!h3_model(state->ctx)->ref2va_transformer.files) {
+        fprintf(stderr, "h3: !%s requires the Ref2VA checkpoint\n", command);
+        goto fail;
+    }
+    size_t pictures, videos, audios;
+    count_references(state, &pictures, &videos, &audios);
+    if (kind == H3_REFERENCE_IMAGE && pictures >= H3_MAX_IMAGE_REFERENCES) {
+        fprintf(stderr, "h3: Ref2VA supports at most %d image references\n",
+                H3_MAX_IMAGE_REFERENCES);
+        goto fail;
+    }
+    if ((kind == H3_REFERENCE_VIDEO || kind == H3_REFERENCE_VIDEO_AUDIO) &&
+        videos >= H3_MAX_VIDEO_REFERENCES) {
+        fprintf(stderr, "h3: Ref2VA supports at most %d video references\n",
+                H3_MAX_VIDEO_REFERENCES);
+        goto fail;
+    }
+    if (reference_is_audio_input(kind, include_embedded_audio) &&
+        audios >= H3_MAX_AUDIO_REFERENCES) {
+        fprintf(stderr, "h3: Ref2VA supports at most %d audio references\n",
+                H3_MAX_AUDIO_REFERENCES);
+        goto fail;
+    }
+    if (state->config->reference_count >= H3_MAX_REFERENCES) {
+        fprintf(stderr, "h3: Ref2VA supports at most %d ordered references\n",
+                H3_MAX_REFERENCES);
+        goto fail;
+    }
+    char *video_path = strdup(path);
+    char *sound_path = audio_path ? strdup(audio_path) : NULL;
+    if (!video_path || (audio_path && !sound_path)) {
+        fprintf(stderr, "h3: out of memory copying reference path\n");
+        free(video_path);
+        free(sound_path);
+        return;
+    }
+    size_t index = state->config->reference_count++;
+    state->references[index] =
+        (h3_reference){kind, video_path, sound_path, include_embedded_audio};
+    h3_cache_free(state->ctx);
+    if (kind == H3_REFERENCE_IMAGE)
+        printf("Added reference %zu as <Picture %zu>: %s\n",
+               index + 1, pictures + 1, video_path);
+    else if (kind == H3_REFERENCE_AUDIO)
+        printf("Added reference %zu as <Audio %zu>: %s\n",
+               index + 1, audios + 1, video_path);
+    else if (kind == H3_REFERENCE_VIDEO_AUDIO)
+        printf("Added reference %zu as <Video %zu>: %s (soundtrack: %s)\n",
+               index + 1, videos + 1, video_path, sound_path);
+    else
+        printf("Added reference %zu as <Video %zu>: %s%s\n",
+               index + 1, videos + 1, video_path,
+               include_embedded_audio ? "" : " (silent)");
+    return;
+fail:
+    free(path);
+    free(audio_path);
+}
+
 static void add_reference_image(h3_cli_state *state, char *argument) {
     argument = skip_spaces(argument);
     if (!*argument) {
         fprintf(stderr, "Usage: !ref-image PATH\n");
         return;
     }
-    if (state->first_frame || state->last_frame) {
-        fprintf(stderr, "h3: Ref2VA references cannot be combined with frame anchors\n");
+    if (!validate_anchor(argument)) return;
+    add_reference(state, "ref-image", H3_REFERENCE_IMAGE, strdup(argument),
+                  NULL, 0);
+}
+
+/* "PATH [silent]": a trailing token is only the silent flag when it is
+ * literally "silent"; anything else stays part of the path (paths may
+ * contain spaces). */
+static void add_reference_video(h3_cli_state *state, char *argument) {
+    argument = skip_spaces(argument);
+    if (!*argument) {
+        fprintf(stderr, "Usage: !ref-video PATH [silent]\n");
         return;
     }
-    if (!h3_model(state->ctx)->ref2va_transformer.files) {
-        fprintf(stderr, "h3: !ref-image requires the Ref2VA checkpoint\n");
+    int silent = 0;
+    char *space = strrchr(argument, ' ');
+    if (space) {
+        *space = '\0';
+        if (!strcasecmp(skip_spaces(space + 1), "silent") && *argument) {
+            silent = 1;
+        } else {
+            *space = ' ';
+        }
+    }
+    if (!validate_anchor(argument)) return;
+    add_reference(state, "ref-video", H3_REFERENCE_VIDEO, strdup(argument),
+                  NULL, silent ? 0 : 1);
+}
+
+static void add_reference_video_audio(h3_cli_state *state, char *argument) {
+    argument = skip_spaces(argument);
+    char *space = strrchr(argument, ' ');
+    if (!space) {
+        fprintf(stderr, "Usage: !ref-video-audio VIDEO AUDIO\n");
         return;
     }
-    size_t images = 0;
-    for (size_t index = 0; index < state->config->reference_count; index++)
-        if (state->references[index].kind == H3_REFERENCE_IMAGE) images++;
-    if (images >= 9) {
-        fprintf(stderr, "h3: Ref2VA supports at most 9 image references\n");
-        return;
-    }
-    if (state->config->reference_count >= 12) {
-        fprintf(stderr, "h3: Ref2VA supports at most 12 ordered references\n");
+    *space = '\0';
+    char *audio = skip_spaces(space + 1);
+    if (!*argument || !*audio) {
+        fprintf(stderr, "Usage: !ref-video-audio VIDEO AUDIO\n");
         return;
     }
     if (!validate_anchor(argument)) return;
-    char *path = strdup(argument);
-    if (!path) {
-        fprintf(stderr, "h3: out of memory copying reference path\n");
+    add_reference(state, "ref-video-audio", H3_REFERENCE_VIDEO_AUDIO,
+                  strdup(argument), strdup(audio), 0);
+}
+
+static void add_reference_audio(h3_cli_state *state, char *argument) {
+    argument = skip_spaces(argument);
+    if (!*argument) {
+        fprintf(stderr, "Usage: !ref-audio PATH\n");
         return;
     }
-    size_t index = state->config->reference_count++;
-    state->references[index] = (h3_reference){H3_REFERENCE_IMAGE, path, NULL, 0};
-    h3_cache_free(state->ctx);
-    printf("Added reference %zu as <Picture %zu>: %s\n",
-           index + 1, images + 1, path);
+    add_reference(state, "ref-audio", H3_REFERENCE_AUDIO, strdup(argument),
+                  NULL, 0);
 }
 
 static void remove_reference(h3_cli_state *state, char *argument) {
@@ -489,10 +621,15 @@ static int validate_lora_path(const char *path) {
         fprintf(stderr, "h3: LoRA path not found: %s\n", path);
         return 0;
     }
-    /* h3_weight_store_open only reads directories of safetensors shards. */
-    if (!S_ISDIR(status.st_mode)) {
+    /* h3_weight_store_open accepts a directory of safetensors shards or a
+     * single .safetensors file. */
+    size_t length = strlen(path);
+    static const char suffix[] = ".safetensors";
+    int is_shard = length > sizeof(suffix) - 1 &&
+        strcmp(path + length - (sizeof(suffix) - 1), suffix) == 0;
+    if (!S_ISDIR(status.st_mode) && !(S_ISREG(status.st_mode) && is_shard)) {
         fprintf(stderr, "h3: LoRA path must be a directory of safetensors "
-                        "shards: %s\n", path);
+                        "shards or a .safetensors file: %s\n", path);
         return 0;
     }
     return 1;
@@ -915,6 +1052,12 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
     else if (!strcasecmp(command, "last")) set_anchor(state, 0, argument);
     else if (!strcasecmp(command, "ref-image"))
         add_reference_image(state, argument);
+    else if (!strcasecmp(command, "ref-video"))
+        add_reference_video(state, argument);
+    else if (!strcasecmp(command, "ref-video-audio"))
+        add_reference_video_audio(state, argument);
+    else if (!strcasecmp(command, "ref-audio"))
+        add_reference_audio(state, argument);
     else if (!strcasecmp(command, "refs")) {
         if (!*argument) list_references(state);
         else if (!strcasecmp(argument, "free")) {
