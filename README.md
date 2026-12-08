@@ -412,8 +412,10 @@ curl -L -o MiniMax-H3/veda/minimax_h3_t2va_veda_8nfe_600step_preview_fp8.safeten
 
 `"veda-predictor"` points at another bundle when the default location is not
 used. The released predictor was trained for 8-step Turbo LoRA renders; other
-step counts warn but run. It cannot be combined with `"token-reduction"`, and
-the latent upscaler is not supported with it yet. `H3_DISABLE_VEDA=1` turns it
+step counts warn but run. It cannot be combined with `"token-reduction"`;
+the latent upscaler is supported — the Veda pass is rebuilt for the hi-res
+layout at the lup transition (using the nearest tile plan the predictor was
+trained for, which the render logs). `H3_DISABLE_VEDA=1` turns it
 off per process (handy for A/B renders); `H3_VEDA_SPARSITY` and
 `H3_VEDA_REFERENCE_SPARSITY` override the config. In the interactive session,
 use `!sparse veda` and `!veda-sparsity 0.9`.
@@ -429,8 +431,11 @@ deviations, default 1.3), `"sol-min-tokens"` (shorter sequences stay dense,
 default 12288), and `"sol-start-fraction"` (fraction of steps dense before
 sparse, default 0.2); the interactive session takes `!sol-tau`,
 `!sol-min-tokens`, and `!sol-start-fraction`. Like Veda it cannot be combined
-with `"token-reduction"`, and the latent upscaler is not supported with it
-yet. `H3_DISABLE_SOL=1` turns it off per process (handy for A/B renders);
+with `"token-reduction"`; the latent upscaler is supported — the Sol pass is
+rebuilt for the hi-res layout at the lup transition, and the dense gate is
+re-evaluated against the longer hi-res sequence (a lo-res-dense render may
+start routing at hi-res). `H3_DISABLE_SOL=1` turns it off per process (handy
+for A/B renders);
 `H3_SOL_TAU` overrides the threshold. `H3_PROFILE` reports the routed
 fraction. Note that typical h3c renders stay under the default
 `"sol-min-tokens"` (a 512-square 21-frame clip is about 1,700 tokens; a

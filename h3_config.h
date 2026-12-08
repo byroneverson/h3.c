@@ -169,13 +169,13 @@ typedef struct {
     .model_dir = NULL, \
     .output = NULL, \
     .prompt = NULL, \
-    .width = 512, \
-    .height = 512, \
+    .width = H3_DEFAULT_WIDTH, \
+    .height = H3_DEFAULT_HEIGHT, \
     .render_width = 0, \
     .render_height = 0, \
-    .frames = 1, \
+    .frames = H3_DEFAULT_FRAMES, \
     .seconds = 1.0f, \
-    .steps = 20, \
+    .steps = H3_DEFAULT_STEPS, \
     .reuse = 1, \
     .layers = H3_DEFAULT_DIT_LAYERS, \
     .core_reuse = 1, \

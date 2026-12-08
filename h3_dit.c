@@ -159,6 +159,14 @@ struct h3_dit {
     h3_veda_predictor *predictor;
     h3_sol_gpu_pass *sol;
     float sol_start_fraction;
+    /* Sparse state resolved once at load and kept for the DiT's lifetime so
+     * refresh_sparse_pass can rebuild a pass for any geometry: the lup
+     * transition swaps in the hi-res layout, a cached-DiT restore puts the
+     * lo-res one back, and both passes are fully layout-derived. */
+    uint32_t sparse_method;             /* config->sparse at load */
+    float ved_sparsity, ved_ref_sparsity;
+    uint32_t sol_min_tokens;
+    float sol_tau;                      /* env override already applied */
     h3_sigma_schedule sigmas;
     /* Canonical serving sigmas captured at load. A lup transition replaces
      * dit->sigmas with the upscaler schedule; restore_lores_state puts the
@@ -2064,6 +2072,80 @@ static int lup_transition_reloads_core(const h3_dit *dit) {
            (dit->lup_loras_differ && !dit->lup_loras_active);
 }
 
+/* (Re)build the sparse attention pass for the CURRENT dit->layout, replacing
+ * whatever pass is resident. Both passes are fully layout-derived — Veda
+ * tiles the packed video grid, Sol blocks the packed sequence — so the lup
+ * transition rebuilds one for the hi-res geometry and restore_lores_state
+ * rebuilds it back for lo-res before a cached DiT is reused. Every input is
+ * resolved state kept on the DiT: the Veda predictor's weights are
+ * layout-independent, and the sparsity/tau/min-tokens parameters were
+ * resolved (config + env overrides) once at load. Sol's dense gate is
+ * re-evaluated against the current geometry, so a lo-res-dense render may
+ * start routing at hi-res, where the sequence is longer. Failure fails the
+ * render: a silent dense fallback would change the requested attention. */
+static int refresh_sparse_pass(h3_dit *dit, char *error, size_t error_size) {
+    if (error && error_size) error[0] = '\0';
+    switch (dit->sparse_method) {
+    case H3_SPARSE_VEDA: {
+        h3_veda_gpu_pass_free(dit->veda);
+        dit->veda = NULL;
+        if (getenv("H3_DISABLE_VEDA"))
+            return 1;
+        dit->veda = h3_veda_gpu_pass_create(dit->gpu, dit->predictor,
+                                            dit->layout, dit->ved_sparsity,
+                                            dit->ved_ref_sparsity, error,
+                                            error_size);
+        if (!dit->veda)
+            return 0;
+        uint32_t grid[3];
+        h3_veda_gpu_pass_plan_grid(dit->veda, grid);
+        fprintf(stderr,
+                "h3: Veda tiles the %ux%ux%u video grid with plan %s, %s\n",
+                grid[0], grid[1], grid[2],
+                h3_veda_gpu_pass_plan_name(dit->veda),
+                h3_veda_gpu_pass_plan_exact(dit->veda)
+                    ? "which the predictor was trained for"
+                    : "the nearest the predictor was trained for");
+        fprintf(stderr, "h3: Veda attention runs %s\n",
+                h3_veda_gpu_pass_uses_mpp(dit->veda)
+                    ? "on the matrix units (FP16)"
+                    : "on the scalar FP32 kernel");
+        return 1;
+    }
+    case H3_SPARSE_SOL: {
+        h3_sol_gpu_pass_free(dit->sol);
+        dit->sol = NULL;
+        if (getenv("H3_DISABLE_SOL"))
+            return 1;
+        /* Below the gate the routing has little to route: short sequences
+         * stay dense, as the sol-min-tokens config item decides. */
+        if (dit->layout && dit->layout->seq_len < dit->sol_min_tokens) {
+            fprintf(stderr,
+                    "h3: Sol-Attn stays dense: the %zu token sequence is "
+                    "below the %u token sol-min-tokens gate\n",
+                    dit->layout ? dit->layout->seq_len : (size_t)0,
+                    dit->sol_min_tokens);
+            return 1;
+        }
+        dit->sol = h3_sol_gpu_pass_create(dit->gpu, dit->layout,
+                                          dit->sol_tau, HEADS, error,
+                                          error_size);
+        if (!dit->sol)
+            return 0;
+        size_t tokens = dit->layout ? dit->layout->seq_len : (size_t)0;
+        size_t blocks = (tokens + H3_SOL_BLOCK - 1) / H3_SOL_BLOCK;
+        fprintf(stderr,
+                "h3: Sol-Attn routes %zu token blocks of %d with tau %.2f, "
+                "dense for the first %.0f%% of steps\n",
+                blocks, H3_SOL_BLOCK, h3_sol_gpu_pass_tau(dit->sol),
+                100.0 * (double)dit->sol_start_fraction);
+        return 1;
+    }
+    default:
+        return 1;
+    }
+}
+
 static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
                           h3_gpu_tensor *video_latent, h3_gpu_tensor *audio_latent,
                           uint64_t seed,
@@ -2137,7 +2219,8 @@ static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
         !prepare_token_reduction_maps(dit, error, error_size) ||
         (reload_core &&
          !load_core(dit, progress, progress_opaque, error, error_size)) ||
-        !allocate_activations(dit, error, error_size)) {
+        !allocate_activations(dit, error, error_size) ||
+        !refresh_sparse_pass(dit, error, error_size)) {
         fail(error, error_size, "lup_update_dit prepare failed");
         return 0;
     }
@@ -2190,11 +2273,6 @@ static int prepare_veda(h3_dit *dit, const h3_config *config,
     if (dit->token_reduction) {
         fail(error, error_size,
              "Veda sparse attention does not go with token reduction");
-        return 0;
-    }
-    if (config->lup_config.enabled) {
-        fail(error, error_size,
-             "Veda sparse attention does not go with the latent upscaler yet");
         return 0;
     }
     char derived[1024];
@@ -2250,27 +2328,17 @@ static int prepare_veda(h3_dit *dit, const h3_config *config,
             return 0;
         }
     }
-    dit->veda = h3_veda_gpu_pass_create(dit->gpu, predictor, dit->layout,
-                                        sparsity, reference_sparsity, error,
-                                        error_size);
-    if (!dit->veda) {
+    /* Params resolved once (config + env overrides); refresh builds the
+     * pass for the current layout and re-builds it at every lup transition
+     * and lo-res restore. */
+    dit->ved_sparsity = (float)sparsity;
+    dit->ved_ref_sparsity = (float)reference_sparsity;
+    dit->predictor = predictor;
+    if (!refresh_sparse_pass(dit, error, error_size)) {
         h3_veda_free(predictor);
+        dit->predictor = NULL;
         return 0;
     }
-    dit->predictor = predictor;
-    uint32_t grid[3];
-    h3_veda_gpu_pass_plan_grid(dit->veda, grid);
-    fprintf(stderr,
-            "h3: Veda tiles the %ux%ux%u video grid with plan %s, %s\n",
-            grid[0], grid[1], grid[2],
-            h3_veda_gpu_pass_plan_name(dit->veda),
-            h3_veda_gpu_pass_plan_exact(dit->veda)
-                ? "which the predictor was trained for"
-                : "the nearest the predictor was trained for");
-    fprintf(stderr, "h3: Veda attention runs %s\n",
-            h3_veda_gpu_pass_uses_mpp(dit->veda)
-                ? "on the matrix units (FP16)"
-                : "on the scalar FP32 kernel");
     return 1;
 }
 
@@ -2283,23 +2351,8 @@ static int prepare_sol(h3_dit *dit, const h3_config *config,
              "Sol-Attn sparse attention does not go with token reduction");
         return 0;
     }
-    if (config->lup_config.enabled) {
-        fail(error, error_size,
-             "Sol-Attn sparse attention does not go with the latent "
-             "upscaler yet");
-        return 0;
-    }
     dit->sol_start_fraction = config->sol_start_fraction;
-    /* Below the gate the routing has little to route: short renders stay
-     * dense, as the sol-min-tokens config item decides. */
-    if (dit->layout && dit->layout->seq_len < config->sol_min_tokens) {
-        fprintf(stderr,
-                "h3: Sol-Attn stays dense: the %zu token sequence is below "
-                "the %u token sol-min-tokens gate\n",
-                dit->layout ? dit->layout->seq_len : (size_t)0,
-                config->sol_min_tokens);
-        return 1;
-    }
+    dit->sol_min_tokens = config->sol_min_tokens;
     float tau = config->sol_tau;
     const char *text = getenv("H3_SOL_TAU");
     if (text && *text) {
@@ -2310,17 +2363,10 @@ static int prepare_sol(h3_dit *dit, const h3_config *config,
             return 0;
         }
     }
-    dit->sol = h3_sol_gpu_pass_create(dit->gpu, dit->layout, tau, HEADS,
-                                      error, error_size);
-    if (!dit->sol) return 0;
-    size_t tokens = dit->layout ? dit->layout->seq_len : (size_t)0;
-    size_t blocks = (tokens + H3_SOL_BLOCK - 1) / H3_SOL_BLOCK;
-    fprintf(stderr,
-            "h3: Sol-Attn routes %zu token blocks of %d with tau %.2f, "
-            "dense for the first %.0f%% of steps\n",
-            blocks, H3_SOL_BLOCK, h3_sol_gpu_pass_tau(dit->sol),
-            100.0 * (double)config->sol_start_fraction);
-    return 1;
+    dit->sol_tau = tau;
+    /* The dense gate and the pass build live in refresh_sparse_pass so the
+     * lup transition re-gates and re-builds against the hi-res layout. */
+    return refresh_sparse_pass(dit, error, error_size);
 }
 
 /* Transfer a condition row tensor to the DiT's GPU, blit it into the
@@ -2451,6 +2497,7 @@ h3_dit *h3_dit_load(h3_config *config,
         (getenv("H3_INT8_KEEP_BF16_QKV") ||
          getenv("H3_BENCH_INT8_QKV_AB"));
     /* Before the weights load, so a bad predictor path fails fast. */
+    dit->sparse_method = config->sparse;
     if (!prepare_veda(dit, config, error, error_size)) goto failed;
     if (!prepare_sol(dit, config, error, error_size)) goto failed;
     dit->use_slower_grouped_quantizer = config->use_slower_grouped_quantizer;
@@ -3319,7 +3366,8 @@ static int restore_lores_state(h3_dit *dit, const h3_text_embedding *text,
         !prepare_projection_maps(dit, error, error_size) ||
         !prepare_token_reduction_maps(dit, error, error_size) ||
         (reload_core && !load_core(dit, NULL, NULL, error, error_size)) ||
-        !allocate_activations(dit, error, error_size)) {
+        !allocate_activations(dit, error, error_size) ||
+        !refresh_sparse_pass(dit, error, error_size)) {
         fail(error, error_size, "cannot restore the prepared DiT");
         return 0;
     }
