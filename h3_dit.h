@@ -65,8 +65,11 @@ int h3_dit_reset_run(h3_dit *dit,
 size_t h3_dit_video_elements(const h3_dit *dit);
 size_t h3_dit_audio_elements(const h3_dit *dit);
 
-/* Current serving sampler: independent video/audio shifted Euler grids. */
-/* Preview variant. The callback runs after every Euler transition with a
+/* Current serving sampler: independent video/audio shifted Euler grids.
+ * This is the single denoise path; all per-step math (noise, Euler update,
+ * preview reconstruction) runs on the GPU.
+ *
+ * Preview variant. The callback runs after every Euler transition with a
  * channel-major F32 video latent. It is deliberately opt-in because it
  * introduces a synchronization point after each step.
  *
@@ -76,7 +79,12 @@ size_t h3_dit_audio_elements(const h3_dit *dit);
  * clean sample x0 = x_t + sigma_t * v from the same step's velocity, which
  * trends toward the final image earlier. Either way, the actual sampling
  * trajectory (video_latent/audio_latent on return) is unaffected — this only
- * changes what gets shown to the preview callback. */
+ * changes what gets shown to the preview callback.
+ *
+ * NULL-preview bypass: passing preview == NULL is the zero-overhead path.
+ * No x0 scratch tensor is allocated, no per-step synchronization or callback
+ * is issued, and the step loop rides the command-window batching end to end.
+ * h3.c passes NULL whenever preview_denoise is off. */
 int h3_dit_denoise(h3_dit *dit, h3_config *config,
                    h3_gpu_tensor **video_out, h3_gpu_tensor **audio_out,
                    h3_dit_progress progress, void *progress_opaque,

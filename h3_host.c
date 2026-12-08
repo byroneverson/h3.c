@@ -697,13 +697,3 @@ int h3_res_step(float *output, const float *sample, const float *denoised,
     }
     return 1;
 }
-
-int h3_euler_velocity_step(float *sample, const float *velocity, size_t count,
-                           float sigma, float sigma_next) {
-    if (!sample || !velocity || !isfinite(sigma) || !isfinite(sigma_next) ||
-        !(sigma > sigma_next) || sigma_next < 0.0f) return 0;
-    float delta = sigma - sigma_next;
-    for (size_t index = 0; index < count; index++)
-        sample[index] += delta * velocity[index];
-    return 1;
-}

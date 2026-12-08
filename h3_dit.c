@@ -1864,9 +1864,9 @@ static int lup_renoise(h3_dit *dit,
 } while (0)
     OP(h3_gpu_begin(gpu),
         "renoise noise begin");
-    OP(h3_gpu_randn(gpu, video_latent, &rng, video_sigma, (uint32_t)video_count),
+    OP(h3_gpu_randn(gpu, video_latent, 0, &rng, video_sigma, (uint32_t)video_count),
         "renoise noise video");
-    OP(h3_gpu_randn(gpu, audio_latent, &rng, audio_sigma, (uint32_t)audio_count),
+    OP(h3_gpu_randn(gpu, audio_latent, 0, &rng, audio_sigma, (uint32_t)audio_count),
         "renoise noise audio");
     OP(h3_gpu_submit(gpu),
         "renoise input submit");
@@ -3531,8 +3531,6 @@ static int lup_ensure_shell(h3_dit *dit, h3_config *config,
     return 1;
 }
 
-// TODO: Integrate denoise_euler_gpu into h3_dit_denoise_euler. ...
-// ... Favor ping-ponging to reduce rampant allocating
 int h3_dit_denoise(h3_dit *dit, h3_config *config,
                    h3_gpu_tensor **video_out, h3_gpu_tensor **audio_out,
                    h3_dit_progress progress, void *progress_opaque,
@@ -3621,22 +3619,18 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
                 "%s\n", window ? "bounded" : "unbounded",
                 disable_command_split ? "disabled" : "enabled");
 
-    // Generate noise, patchify video and pack audio, then copy to input
-    // TODO: Generate directly into video and audio input via offset and count?
+    // Generate noise directly into the latent region of the input buffers
+    // (amount 1.0 overwrites in place); no intermediate copy needed.
     h3_rng rng;
     h3_rng_seed(&rng, config->seed);
     OP(h3_gpu_begin(gpu),
         "denoise input begin");
-    OP(h3_gpu_randn(gpu, video_latent, &rng, 1.0, (uint32_t)video_count),
+    OP(h3_gpu_randn(gpu, dit->video_input, video_offset, &rng, 1.0, (uint32_t)video_count),
         "denoise input noise video");
-    OP(h3_gpu_randn(gpu, audio_latent, &rng, 1.0, (uint32_t)audio_count),
+    OP(h3_gpu_randn(gpu, dit->audio_input, audio_offset, &rng, 1.0, (uint32_t)audio_count),
         "denoise input noise audio");
-    OP(h3_gpu_copy(gpu, dit->video_input, video_offset, video_latent, 0, video_count),
-        "denoise input copy video");
     //OP(h3_gpu_patchify(gpu, dit->video_input, video_offset, video_latent, dit->latent_t, dit->latent_h, dit->latent_w),
     //    "denoise input patchify");
-    OP(h3_gpu_copy(gpu, dit->audio_input, audio_offset, audio_latent, 0, audio_count),
-        "denoise input copy audio");
     //OP(h3_gpu_pack_audio(gpu, dit->audio_input, audio_offset, audio_latent, dit->audio_t),
     //    "denoise input pack audio");
     OP(h3_gpu_submit(gpu),
@@ -3723,9 +3717,8 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
         if (preview && config->preview_mode == H3_PREVIEW_ESTIMATE) {
             /* x0 = x_t + sigma_t * v, reusing the exact velocity composite
              * (last + ratio * (last - previous)) this step's real Euler
-             * update just applied — see h3_dit_denoise_euler's doc
-             * comment. Computed into a scratch tensor so the real sampling
-             * state (dit->video_input) is untouched. */
+             * update just applied. Computed into a scratch tensor so the
+             * real sampling state (dit->video_input) is untouched. */
             OP(h3_gpu_begin(gpu),
                 "denoise preview estimate begin");
             OP(h3_gpu_copy(gpu, x0_scratch, 0, dit->video_input, video_offset, video_count),
@@ -3957,230 +3950,6 @@ success:
     h3_gpu_profile_mark(dit->gpu, "denoise");
     return 1;
 }
-
-/*
-int h3_dit_denoise_euler(h3_dit *dit, h3_config *config,
-                         float **video_out, float **audio_out,
-                         h3_dit_progress progress, void *progress_opaque,
-                         h3_dit_preview preview, void *preview_opaque,
-                         char *error, size_t error_size) {
-    h3_gpu *gpu = dit->gpu;
-    if (error && error_size) error[0] = '\0';
-    if (!dit || config->reuse < 1 ||
-        config->reuse > 32 ||
-        dit->sigmas.steps != h3_dit_schedule_steps(dit->schedule)) {
-        fail(error, error_size, "invalid Euler denoising arguments");
-        return 0;
-    }
-    if (!lup_ensure_shell(dit, config, progress, progress_opaque,
-                          error, error_size))
-        return 0;
-    // Create video/audio float tensors
-    size_t video_count = h3_dit_video_elements(dit);
-    size_t audio_count = h3_dit_audio_elements(dit);
-    h3_gpu_tensor *video_latent_t = h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32);
-    h3_gpu_tensor *audio_latent_t = h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32);
-    if (!video_latent_t || !audio_latent_t) {
-        fail(error, error_size, "out of memory allocating latent tensors");
-        return 0;
-    }
-    // Generate noise
-
-    // TODO: Integrate "gpu" route
-    // .. Done!
-
-    uint8_t selected[H3_MAX_STEPS] = {0};
-    int selected_count = h3_dit_reuse_schedule(
-        dit->sigmas.steps, config->reuse, selected, sizeof(selected));
-    int custom_count = config->reuse > 1 ?
-        parse_reuse_steps(dit->sigmas.steps, selected) : 0;
-    if (selected_count < 0 || custom_count < 0) {
-        fail(error, error_size,
-             "H3_REUSE_STEPS must be increasing and include 0 and %d",
-             dit->sigmas.steps - 1);
-        return 0;
-    }
-    if (custom_count > 0) selected_count = custom_count;
-    if (config->reuse > 1 && getenv("H3_PROFILE"))
-        fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
-                custom_count > 0 ? "custom" : "selected", selected_count);
-
-    h3_gpu_tensor *video_velocity = h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32);
-    h3_gpu_tensor *audio_velocity = h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32);
-    h3_gpu_tensor *last_video = config->reuse > 1
-        ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
-    h3_gpu_tensor *previous_video = config->reuse > 1
-        ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
-    h3_gpu_tensor *last_audio = config->reuse > 1
-        ? h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32) : NULL;
-    h3_gpu_tensor *previous_audio = config->reuse > 1
-        ? h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32) : NULL;
-    if (!video_velocity || !audio_velocity ||
-        (config->reuse > 1 &&
-         (!last_video || !previous_video || !last_audio || !previous_audio))) {
-        fail(error, error_size, "out of memory allocating velocity tensors");
-        free_tensor(&video_velocity); free_tensor(&audio_velocity);
-        free_tensor(&last_video); free_tensor(&last_audio);
-        free_tensor(&previous_video); free_tensor(&previous_audio);
-        return 0;
-    }
-
-    int steps = dit->sigmas.steps;
-    if (dit->lup) {
-        h3_lup_context *context = h3_lup_get_context(dit->lup);
-        steps += context->config->steps;
-    }
-    int ok = 1;
-    int last_evaluated = -1;
-    int previous_evaluated = -1;
-    for (int step_i = 0, step = 0; step_i < steps && ok; step++, step_i++) {
-        report(progress, progress_opaque, "denoise", step_i, steps);
-        int evaluate = selected[step];
-        if (evaluate) {
-            ok = h3_dit_forward(dit, step, video_latent, audio_latent,
-                                video_velocity, audio_velocity,
-                                error, error_size);
-            if (ok && config->reuse > 1) {
-                h3_gpu_begin(gpu);
-                if (last_evaluated >= 0) {
-                    h3_gpu_copy(gpu, previous_video, 0, last_video, 0, video_count);
-                    h3_gpu_copy(gpu, previous_audio, 0, last_audio, 0, audio_count);
-                    previous_evaluated = last_evaluated;
-                }
-                h3_gpu_copy(gpu, last_video, 0, video_velocity, 0, video_count);
-                h3_gpu_copy(gpu, last_audio, 0, audio_velocity, 0, video_count);
-                last_evaluated = step;
-                h3_gpu_submit(gpu);
-            }
-        } else {
-            extrapolate_velocity(
-                video_velocity, last_video, previous_video, video_count,
-                dit->sigmas.video[step], dit->sigmas.video[last_evaluated],
-                previous_evaluated >= 0
-                    ? dit->sigmas.video[previous_evaluated] : 0.0f,
-                previous_evaluated >= 0);
-            extrapolate_velocity(
-                audio_velocity, last_audio, previous_audio, audio_count,
-                dit->sigmas.audio[step], dit->sigmas.audio[last_evaluated],
-                previous_evaluated >= 0
-                    ? dit->sigmas.audio[previous_evaluated] : 0.0f,
-                previous_evaluated >= 0);
-        }
-        if (ok) {
-            ok = h3_euler_velocity_step(
-                     video_latent, video_velocity, video_count,
-                     dit->sigmas.video[step], dit->sigmas.video[step + 1]) &&
-                 h3_euler_velocity_step(
-                     audio_latent, audio_velocity, audio_count,
-                     dit->sigmas.audio[step], dit->sigmas.audio[step + 1]);
-            if (!ok) fail(error, error_size,
-                          "Euler solver rejected step %d", step);
-        }
-        if (ok && preview) {
-            const float *preview_latent = *video_latent;
-            float *estimate = NULL;
-            if (config->preview_mode == H3_PREVIEW_ESTIMATE) {
-                // x0 = x_t + sigma_t * v: the estimated clean sample implied
-                // by this step's velocity, rather than the raw noisy sample
-                // itself. See h3_dit_denoise_euler_preview's doc comment.
-                estimate = malloc(video_count * sizeof(*estimate));
-                if (!estimate) {
-                    fail(error, error_size,
-                         "out of memory computing preview estimate");
-                    ok = 0;
-                } else {
-                    float sigma = dit->sigmas.video[step + 1];
-                    for (size_t i = 0; i < video_count; i++)
-                        estimate[i] = *video_latent[i] + sigma * video_velocity[i];
-                    preview_latent = estimate;
-                }
-            }
-            if (ok && preview(step + 1, dit->sigmas.steps, preview_latent,
-                              video_count, preview_opaque)) {
-                fail(error, error_size,
-                     "denoising preview stopped at step %d", step + 1);
-                ok = 0;
-            }
-            free(estimate);
-        }
-
-        // Latent upscaler, free after upscaling
-        if (dit->lup) {
-            h3_lup_context *context = h3_lup_get_context(dit->lup);
-            int steps_hires = context->config->steps;
-            int steps_lores = steps - steps_hires;
-            if ((step_i + 1) == steps_lores) {
-                report(progress, progress_opaque, "denoise", step_i + 1, steps);
-                // Free old DiT activations (core stays when the LoRA set
-                // is unchanged and streaming is off)
-                lup_free_dit(dit, !lup_transition_reloads_core(dit));
-                // LUP
-                lup_progress lup_state = {progress, progress_opaque};
-                // LUP Load
-                ok = h3_lup_load(dit->lup, dit->gpu,
-                                 lup_load_report, &lup_state, error, error_size);
-                if (!ok) {
-                    fail(error, error_size, "latent upscaler load failed");
-                    goto free_lup;
-                }
-                // LUP Forward
-                ok = h3_lup_forward(dit->lup, &video_latent,
-                                    &dit->latent_t, &dit->latent_h, &dit->latent_w,
-                                    lup_forward_report, &lup_state, error, error_size);
-                if (!ok) {
-                    fail(error, error_size, "latent upscaler forward failed");
-                    goto free_lup;
-                }
-                // Retain LUP context
-                h3_lup_context context_retained = *context;
-            free_lup:
-                // Free Latent Upscaler
-                h3_lup_free(dit->lup);
-                dit->lup = NULL;
-                // Break if hi-res pass is disabled
-                if (!ok || steps_hires <= 0) break;
-                // Update DiT
-                ok = lup_update_dit(dit, &context_retained, video_latent, audio_latent, progress, progress_opaque, error, error_size);
-                if (!ok) {
-                    fail(error, error_size, "latent upscaler update failed");
-                    break;
-                }
-                // Reset reuse policy
-                selected_count = h3_dit_reuse_schedule(
-                    dit->sigmas.steps, config->reuse, selected, sizeof(selected));
-                custom_count = config->reuse > 1 ?
-                    parse_reuse_steps(dit->sigmas.steps, selected) : 0;
-                if (selected_count < 0 || custom_count < 0) {
-                    fail(error, error_size,
-                         "H3_REUSE_STEPS must be increasing and include 0 and %d",
-                         dit->sigmas.steps - 1);
-                    return 0;
-                }
-                if (custom_count > 0) selected_count = custom_count;
-                if (config->reuse > 1 && getenv("H3_PROFILE"))
-                    fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
-                            custom_count > 0 ? "custom" : "selected", selected_count);
-                // Reset local function vars
-                video_count = h3_dit_video_elements(dit);
-                free(video_velocity);
-                free(last_video);
-                free(previous_video);
-                video_velocity = malloc(video_count * sizeof(*video_velocity));
-                last_video = config->reuse > 1 ? malloc(video_count * sizeof(*last_video)) : NULL;
-                previous_video = config->reuse > 1 ? malloc(video_count * sizeof(*previous_video)) : NULL;
-                // Reset step for hi-res pass
-                step = -1; // Will be 0 after this iter finishes
-            }
-        }
-    }
-    if (ok) report(progress, progress_opaque, "denoise", steps, steps);
-    free(video_velocity); free(audio_velocity);
-    free(last_video); free(last_audio);
-    free(previous_video); free(previous_audio);
-    h3_gpu_profile_mark(dit->gpu, "Euler denoise");
-    return ok;
-}
-*/
 
 void h3_dit_free(h3_dit *dit) {
     if (!dit) return;

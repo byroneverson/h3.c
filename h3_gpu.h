@@ -108,7 +108,7 @@ int h3_gpu_zero(h3_gpu *gpu, h3_gpu_tensor *inout, size_t elements, size_t item_
 int h3_gpu_cast(h3_gpu *gpu, h3_gpu_tensor *output,
                 const h3_gpu_tensor *input, uint32_t elements);
 int h3_gpu_cast_bf16_to_f16_inplace(h3_gpu *opaque, h3_gpu_tensor *inout, uint32_t elements);
-int h3_gpu_randn(h3_gpu *gpu, h3_gpu_tensor *inout,
+int h3_gpu_randn(h3_gpu *gpu, h3_gpu_tensor *inout, size_t offset,
                  h3_rng *rng, float amount, uint32_t elements);
 int h3_gpu_copy(h3_gpu *gpu, h3_gpu_tensor *output, size_t output_offset,
                 const h3_gpu_tensor *input, size_t input_offset,

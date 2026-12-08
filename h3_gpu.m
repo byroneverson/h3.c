@@ -1208,7 +1208,7 @@ int h3_gpu_cast_bf16_to_f16_inplace(h3_gpu *opaque, h3_gpu_tensor *inout, uint32
         });
 }
 
-int h3_gpu_randn(h3_gpu *opaque, h3_gpu_tensor *inout,
+int h3_gpu_randn(h3_gpu *opaque, h3_gpu_tensor *inout, size_t offset,
                  h3_rng *rng, float amount, uint32_t elements) {
     h3_gpu_dtype inout_dtype = TENSOR(inout).dtype;
     H3GPU *gpu = GPU(opaque);
@@ -1216,11 +1216,13 @@ int h3_gpu_randn(h3_gpu *opaque, h3_gpu_tensor *inout,
     uint32_t grid_elements = (elements + 3) / 4;
     uint64_t seed = rng->seed;
     uint64_t seed_offset = h3_rng_next(rng, (size_t)grid_elements);
-    if (!h3_gpu_require_elements(gpu, inout, elements, @"randn inout")) return 0;
+    if (!h3_gpu_require_elements(gpu, inout, offset + elements, @"randn inout"))
+        return 0;
     NSString *name = [NSString stringWithFormat:@"h3_randn_%@", gpu_dtypes[inout_dtype].str];
+    size_t element_size = gpu_dtypes[inout_dtype].size;
     return h3_gpu_dispatch_1d(gpu, name, grid_elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
-            [encoder setBuffer:TENSOR(inout).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(inout).buffer offset:offset * element_size atIndex:0];
             [encoder setBytes:&elements length:sizeof(elements) atIndex:1];
             [encoder setBytes:&seed length:sizeof(seed) atIndex:2];
             [encoder setBytes:&seed_offset length:sizeof(seed_offset) atIndex:3];

@@ -318,11 +318,6 @@ static void test_rng_and_solver(void) {
     CHECK(close_enough(output[0], 0.25, 1e-7));
     CHECK(h3_res_step(output, sample, denoised, old, 1, sigmas, 1, 3));
     CHECK(isfinite(output[0]));
-    float velocity[] = {2.0f, -4.0f};
-    float euler[] = {1.0f, 3.0f};
-    CHECK(h3_euler_velocity_step(euler, velocity, 2, 0.75f, 0.25f));
-    CHECK(euler[0] == 2.0f && euler[1] == 1.0f);
-    CHECK(!h3_euler_velocity_step(euler, velocity, 2, 0.25f, 0.25f));
 }
 
 static void test_rgb_resize(void) {

@@ -149,7 +149,5 @@ int h3_resize_rgb24_high_quality(const uint8_t *input, int frames,
 int h3_res_step(float *output, const float *sample, const float *denoised,
                 const float *old_denoised, size_t count,
                 const float *sigmas, int step, int total_steps);
-int h3_euler_velocity_step(float *sample, const float *velocity, size_t count,
-                           float sigma, float sigma_next);
 
 #endif

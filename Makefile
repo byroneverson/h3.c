@@ -114,22 +114,6 @@ $(TESTDIR)/h3_sol_gpu_tests: $(TOBJDIR)/test_sol_gpu.o $(LIB_OBJ) | $(TESTDIR)
 $(TESTDIR)/h3_veda_gpu_tests: $(TOBJDIR)/test_veda_gpu.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
-$(TESTDIR)/h3_real_dit_test: $(TOBJDIR)/test_real_dit.o $(LIB_OBJ) | $(TESTDIR)
-	$(CC) -o $@ $^ $(LDLIBS)
-
-$(TESTDIR)/h3_semantic_dit_test: $(TOBJDIR)/test_semantic_dit.o $(LIB_OBJ) | $(TESTDIR)
-	$(CC) -o $@ $^ $(LDLIBS)
-
-$(TESTDIR)/h3_dit_bench: $(TOBJDIR)/bench_dit.o $(LIB_OBJ) | $(TESTDIR)
-	$(CC) -o $@ $^ $(LDLIBS)
-
-$(TESTDIR)/h3_dit_bench_864: $(TOBJDIR)/bench_dit_864.o $(LIB_OBJ) | $(TESTDIR)
-	$(CC) -o $@ $^ $(LDLIBS)
-
-$(TOBJDIR)/bench_dit_864.o: tests/bench_dit.c
-	$(CC) $(CFLAGS) -I. -DH3_BENCH_LATENT_H=30 \
-		-DH3_BENCH_LATENT_W=54 -c $< -o $@
-
 $(TESTDIR)/h3_real_video_vae_test: $(TOBJDIR)/test_real_video_vae.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
