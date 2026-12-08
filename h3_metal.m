@@ -12,6 +12,23 @@ static void h3_copy_string(char *destination, size_t size, NSString *value) {
     snprintf(destination, size, "%s", source ? source : "unknown");
 }
 
+/* Apple GPU families are cumulative: a device supporting family N supports
+ * every family below it, and MTLGPUFamilyAppleN == 1000 + N. Walking
+ * newest-first therefore yields the device's exact family, and unknown raw
+ * values simply report unsupported. The ceiling sits far above any shipping
+ * generation so future silicon is detected without a code change. */
+#define H3_METAL_FAMILY_CEILING 32
+
+int h3_metal_device_family(void *opaque) {
+    id<MTLDevice> device = (__bridge id<MTLDevice>)opaque;
+    if (!device) return 0;
+    for (int family = H3_METAL_FAMILY_CEILING; family >= 1; family--) {
+        if ([device supportsFamily:(MTLGPUFamily)(1000 + family)])
+            return family;
+    }
+    return 0;
+}
+
 int h3_metal_probe(h3_device_info *info, char *error, size_t error_size) {
     if (!info) return 0;
     memset(info, 0, sizeof(*info));
@@ -32,13 +49,7 @@ int h3_metal_probe(h3_device_info *info, char *error, size_t error_size) {
         info->recommended_working_set = device.recommendedMaxWorkingSetSize;
         info->max_buffer_length = device.maxBufferLength;
         info->unified_memory = device.hasUnifiedMemory ? 1 : 0;
-        for (int family = 10; family >= 1; family--) {
-            MTLGPUFamily candidate = (MTLGPUFamily)(1000 + family);
-            if ([device supportsFamily:candidate]) {
-                info->apple_gpu_family = family;
-                break;
-            }
-        }
+        info->apple_gpu_family = h3_metal_device_family((__bridge void *)device);
         if (@available(macOS 26.0, *)) {
             info->metal4 = [device supportsFamily:MTLGPUFamilyMetal4] ? 1 : 0;
         }

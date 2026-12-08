@@ -279,7 +279,7 @@ static unsigned command_block_interval(const h3_dit *dit) {
         return end != value && !*end && parsed >= 0 &&
                parsed <= H3_DIT_BLOCKS ? (unsigned)parsed : 0;
     }
-    if (h3_gpu_is_m5(dit->gpu))
+    if (h3_gpu_has_tensor_ops(dit->gpu))
         return dit->active_block_count * 3 / 5;
     return dit->active_block_count == H3_DIT_BLOCKS ? 30u : 0u;
 }

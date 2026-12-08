@@ -5,6 +5,7 @@
 
 #include "h3_gpu.h"
 #include "h3_host.h"
+#include "h3_metal.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -202,6 +203,7 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, copy) NSString *profileLabel;
 @property(nonatomic) BOOL tensorOpsEnabled;
 @property(nonatomic) NSUInteger tensorOpsMode;
+@property(nonatomic) int gpuFamily;
 @property(nonatomic) BOOL headMajorSDPAInputs;
 @property(nonatomic) h3_gpu_stats profileStartStats;
 @property(nonatomic) h3_gpu_stats profileMarkStats;
@@ -443,6 +445,113 @@ static inline int h3_gpu_dispatch_custom(H3GPU *gpu, NSString *name, MTLSize gri
     return 1;
 }
 
+/* --------------------------------------------------------------------- */
+/* GPU family detection and the compile-once kernel library.               */
+/*                                                                         */
+/* Every h3_gpu shares the system default Metal device and the same shader */
+/* source, and compiling h3_shaders.metal costs seconds, so the first      */
+/* h3_gpu_create compiles it and every later instance reuses the result.   */
+/* Family detection runs before compilation so the source's family         */
+/* conditionals (H3_GPU_FAMILY, H3_METAL_HAS_TENSOR) see the real device   */
+/* instead of a device-name guess. The cache holds its own strong          */
+/* references for the process lifetime, so per-instance teardown           */
+/* (library = nil) never frees a library another instance still uses.      */
+
+/* First Apple GPU family with Metal tensor ops (Apple10 = M5). A monotonic */
+/* floor: every family at or above it has tensor ops, so future generations */
+/* are included without a code change. Also the generation floor for other  */
+/* new-generation defaults (transformer-weight mmap).                      */
+#define H3_GPU_TENSOR_OPS_MIN_FAMILY 10
+
+static NSLock *library_cache_lock(void) {
+    static NSLock *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [[NSLock alloc] init]; });
+    return lock;
+}
+
+static id<MTLDevice> s_library_device = nil;
+static NSString *s_library_path = nil;
+static id<MTLLibrary> s_library = nil;
+static int s_library_family = 0;
+static BOOL s_library_tensor_ops = NO;
+static NSUInteger s_library_tensor_mode = 0;
+
+/* Return the process-shared compiled kernel library for (device, path),
+ * compiling it exactly once. On failure with tensor ops requested, retry
+ * without them: an older runtime must retain the ordinary MPSGraph/direct
+ * Metal implementation. Returns nil with *error set on failure. */
+static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
+                                               NSString *path,
+                                               int *family,
+                                               BOOL *tensor_ops,
+                                               NSUInteger *tensor_mode,
+                                               NSError **error) {
+    NSLock *lock = library_cache_lock();
+    [lock lock];
+    if (s_library && s_library_device == device &&
+        [s_library_path isEqualToString:path]) {
+        *family = s_library_family;
+        *tensor_ops = s_library_tensor_ops;
+        *tensor_mode = s_library_tensor_mode;
+        [lock unlock];
+        return s_library;
+    }
+    *family = h3_metal_device_family((__bridge void *)device);
+    const char *nax = getenv("H3_NAX");
+    BOOL wantsTensorOps =
+        *family >= H3_GPU_TENSOR_OPS_MIN_FAMILY &&
+        (!nax || !*nax || strcmp(nax, "0") != 0);
+    NSString *source = [NSString stringWithContentsOfFile:path
+                                                 encoding:NSUTF8StringEncoding
+                                                    error:error];
+    id<MTLLibrary> library = nil;
+    if (source) {
+        MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+        options.mathMode = MTLMathModeSafe;
+        NSString *familyMacro = [NSString stringWithFormat:@"%d", *family];
+        NSMutableDictionary<NSString *, NSString *> *macros =
+            [@{ @"H3_GPU_FAMILY": familyMacro } mutableCopy];
+        if (wantsTensorOps)
+            macros[@"H3_METAL_HAS_TENSOR"] = @"1";
+        options.preprocessorMacros = macros;
+        library = [device newLibraryWithSource:source options:options error:error];
+        if (library && wantsTensorOps) {
+            *tensor_ops = YES;
+            const char *mode = nax && *nax ? nax : "qkv-attn";
+            *tensor_mode = !strcmp(mode, "attn") ? 2u :
+                           !strcmp(mode, "qkv-attn") ? 3u :
+                           !strcmp(mode, "qkv") ? 4u :
+                           !strcmp(mode, "mlp") ? 5u : 1u;
+        } else {
+            *tensor_ops = NO;
+            *tensor_mode = 0;
+        }
+        if (!library && wantsTensorOps) {
+            /* TensorOps is optional: an older runtime must retain the
+             * ordinary MPSGraph/direct Metal implementation. */
+            if (getenv("H3_NAX_DIAGNOSTIC"))
+                fprintf(stderr, "h3: TensorOps compile failed: %s\n",
+                        (*error).localizedDescription.UTF8String);
+            options.preprocessorMacros = @{ @"H3_GPU_FAMILY": familyMacro };
+            *error = nil;
+            library = [device newLibraryWithSource:source options:options error:error];
+            *tensor_ops = NO;
+            *tensor_mode = 0;
+        }
+    }
+    if (library) {
+        s_library_device = device;
+        s_library_path = path;
+        s_library = library;
+        s_library_family = *family;
+        s_library_tensor_ops = *tensor_ops;
+        s_library_tensor_mode = *tensor_mode;
+    }
+    [lock unlock];
+    return library;
+}
+
 h3_gpu *h3_gpu_create(const char *shader_source_path,
                       char *error, size_t error_size) {
     @autoreleasepool {
@@ -471,46 +580,18 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         const char *source_path = shader_source_path ? shader_source_path :
                                                        "h3_shaders.metal";
         NSString *path = [NSString stringWithUTF8String:source_path];
-        NSError *libraryError = nil;
-        NSString *source = [NSString stringWithContentsOfFile:path
-                                                     encoding:NSUTF8StringEncoding
-                                                        error:&libraryError];
-        if (source) {
-            MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
-            options.mathMode = MTLMathModeSafe;
-            const char *nax = getenv("H3_NAX");
-            BOOL m5 = [gpu.device.name rangeOfString:@"M5"].location !=
-                      NSNotFound;
-            BOOL wantsTensorOps =
-                m5 && (!nax || !*nax || strcmp(nax, "0") != 0);
-            if (wantsTensorOps)
-                options.preprocessorMacros = @{ @"H3_METAL_HAS_TENSOR": @"1" };
-            gpu.library = [gpu.device newLibraryWithSource:source
-                                                   options:options
-                                                     error:&libraryError];
-            gpu.tensorOpsEnabled = gpu.library && wantsTensorOps;
-            if (gpu.tensorOpsEnabled) {
-                const char *mode = nax && *nax ? nax : "qkv-attn";
-                gpu.tensorOpsMode = !strcmp(mode, "attn") ? 2u :
-                                    !strcmp(mode, "qkv-attn") ? 3u :
-                                    !strcmp(mode, "qkv") ? 4u :
-                                    !strcmp(mode, "mlp") ? 5u : 1u;
-            }
-            if (!gpu.library && wantsTensorOps) {
-                /* TensorOps is optional: an older runtime must retain the
-                 * ordinary MPSGraph/direct Metal implementation. */
-                if (getenv("H3_NAX_DIAGNOSTIC"))
-                    fprintf(stderr, "h3: TensorOps compile failed: %s\n",
-                            libraryError.localizedDescription.UTF8String);
-                options.preprocessorMacros = @{};
-                libraryError = nil;
-                gpu.library = [gpu.device newLibraryWithSource:source
-                                                       options:options
-                                                         error:&libraryError];
-                gpu.tensorOpsEnabled = NO;
-                gpu.tensorOpsMode = 0;
-            }
+        if (!path) {
+            if (error && error_size)
+                snprintf(error, error_size, "invalid shader source path");
+            return NULL;
         }
+        NSError *libraryError = nil;
+        int family = 0;
+        BOOL tensorOps = NO;
+        NSUInteger tensorMode = 0;
+        gpu.library = h3_library_cache_acquire(gpu.device, path, &family,
+                                               &tensorOps, &tensorMode,
+                                               &libraryError);
         if (!gpu.library) {
             if (error && error_size) {
                 const char *description = libraryError.localizedDescription.UTF8String;
@@ -519,6 +600,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             }
             return NULL;
         }
+        gpu.gpuFamily = family;
+        gpu.tensorOpsEnabled = tensorOps;
+        gpu.tensorOpsMode = tensorMode;
         NSMutableArray<NSString *> *names = [@[
             @"h3_linear_f32_tiled",
             @"h3_linear_f32_tiled_bf16",
@@ -662,10 +746,14 @@ void h3_gpu_free(h3_gpu *gpu) {
     }
 }
 
-int h3_gpu_is_m5(const h3_gpu *opaque) {
+int h3_gpu_family(const h3_gpu *opaque) {
     if (!opaque) return 0;
     H3GPU *gpu = GPU((h3_gpu *)(void *)opaque);
-    return [gpu.device.name rangeOfString:@"M5"].location != NSNotFound;
+    return gpu.gpuFamily;
+}
+
+int h3_gpu_has_tensor_ops(const h3_gpu *opaque) {
+    return h3_gpu_family(opaque) >= H3_GPU_TENSOR_OPS_MIN_FAMILY;
 }
 
 int h3_gpu_has_nax_mlp(const h3_gpu *opaque) {
@@ -784,12 +872,14 @@ h3_gpu_tensor *h3_gpu_tensor_load_file(h3_gpu *opaque, const char *path, uint64_
     if ((uint64_t)bytes > (uint64_t)INT64_MAX - file_offset) return NULL;
     const char *zero_copy = getenv("H3_ZERO_COPY_WEIGHTS");
     int transformer_weight = strstr(path, "/transformer/") != NULL;
-    int m5 = [gpu.device.name rangeOfString:@"M5"].location != NSNotFound;
+    /* Tensor-ops-class generation floor: M5 and later trust zero-copy mmap
+     * for transformer weights by default. */
+    int tensor_ops_class = gpu.gpuFamily >= H3_GPU_TENSOR_OPS_MIN_FAMILY;
     int map_weight = bytes &&
         ((zero_copy && !strcmp(zero_copy, "1")) ||
          (transformer_weight &&
           ((zero_copy && !strcmp(zero_copy, "transformer")) ||
-           (!zero_copy && m5))));
+           (!zero_copy && tensor_ops_class))));
     if (map_weight) {
         int descriptor = open(path, O_RDONLY | O_CLOEXEC);
         if (descriptor < 0) {

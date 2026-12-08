@@ -46,7 +46,14 @@ typedef struct {
 h3_gpu *h3_gpu_create(const char *shader_source_path,
                       char *error, size_t error_size);
 void h3_gpu_free(h3_gpu *gpu);
-int h3_gpu_is_m5(const h3_gpu *gpu);
+/* The device's Apple GPU family (1 = Apple1 ... 11 = Apple11 / M6; 0 when
+ * unknown), detected once per process through supportsFamily. */
+int h3_gpu_family(const h3_gpu *gpu);
+/* Whether the GPU is of a generation with Metal tensor ops (family >= 10,
+ * M5 and later). A hardware-class predicate for tuning defaults; whether
+ * tensor ops are actually enabled at runtime also depends on H3_NAX and a
+ * successful tensor-ops compile (see h3_gpu_has_int8_mlp). */
+int h3_gpu_has_tensor_ops(const h3_gpu *gpu);
 int h3_gpu_has_nax_mlp(const h3_gpu *gpu);
 int h3_gpu_has_int8_mlp(const h3_gpu *gpu);
 
