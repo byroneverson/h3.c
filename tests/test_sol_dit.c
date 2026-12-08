@@ -84,10 +84,11 @@ int main(int argc, char **argv) {
     spec.latent_w = LATENT_W;
     spec.audio_t = AUDIO_T;
     spec.frame_count = FRAME_COUNT;
-    h3_layout layout;
+    h3_layout *layout = calloc(1, sizeof(*layout));
     h3_sigma_schedule sigmas;
     char error[512];
-    if (!h3_layout_build(&spec, &layout, error, sizeof(error))) die(error);
+    if (!layout) die("out of memory");
+    if (!h3_layout_build(&spec, layout, error, sizeof(error))) die(error);
     if (!h3_serving_schedule_build(STEPS, &sigmas))
         die("cannot build the serving schedule");
 
@@ -100,12 +101,12 @@ int main(int argc, char **argv) {
     config.sparse = H3_SPARSE_SOL;
     /* This geometry routes even though it is far below the 12288-token
      * default gate, and sparse from the first step. */
-    config.sol_min_tokens = (uint32_t)layout.seq_len;
+    config.sol_min_tokens = (uint32_t)layout->seq_len;
     config.sol_start_fraction = 0.0f;
     config.preview_mode = H3_PREVIEW_RAW;
 
     h3_dit *dit = h3_dit_load(&config, weights, "h3_shaders.metal", &text,
-                              &layout, &sigmas, 1.0f, NULL, NULL, 0, NULL, 0,
+                              layout, &sigmas, 1.0f, NULL, NULL, NULL,
                               NULL, NULL, error, sizeof(error));
     if (!dit) die(error);
 
@@ -129,7 +130,7 @@ int main(int argc, char **argv) {
     h3_gpu_tensor_free(audio_out);
     unsetenv("H3_DISABLE_SOL");
 
-    if (!h3_dit_reset_run(dit, NULL, 0, NULL, 0, error, sizeof(error)))
+    if (!h3_dit_reset_run(dit, &text, NULL, NULL, error, sizeof(error)))
         die(error);
     if (!h3_dit_denoise(dit, &config, &video_out, &audio_out, NULL, NULL,
                         NULL, NULL, error, sizeof(error)))
@@ -152,8 +153,8 @@ int main(int argc, char **argv) {
     free(video_sol);
     free(audio_sol);
     free(text.values);
+    /* h3_dit_load consumed the heap layout; h3_dit_free releases it. */
     h3_dit_free(dit);
-    h3_layout_free(&layout);
     if (!(video_psnr >= minimum && audio_psnr >= minimum)) {
         fprintf(stderr, "h3_sol_dit_test: below the %.2f dB gate\n",
                 minimum);

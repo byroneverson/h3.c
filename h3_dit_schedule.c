@@ -401,7 +401,7 @@ int h3_dit_schedule_row_map(const h3_dit_schedule *schedule, int step,
                             uint32_t *rows, size_t row_count) {
     if (!schedule || step < 0 || step >= schedule->steps || !layout || !rows ||
         row_count != layout->seq_len || !layout->segments ||
-        (text_tags && text_tag_count != (size_t)layout->signature[0])) return 0;
+        (text_tags && text_tag_count != (size_t)layout->text_len)) return 0;
     size_t text_index = 0;
     for (size_t seg_index = 0; seg_index < layout->segment_count; seg_index++) {
         const h3_segment *segment = &layout->segments[seg_index];
@@ -445,5 +445,5 @@ int h3_dit_schedule_row_map(const h3_dit_schedule *schedule, int step,
         for (size_t row = segment->start; row < segment->stop; row++)
             rows[row] = modulation;
     }
-    return text_index == (size_t)layout->signature[0];
+    return text_index == (size_t)layout->text_len;
 }

@@ -129,6 +129,11 @@ typedef struct {
     // Latent Upscaler Parameters
     h3_lup_config lup_config;
 
+    // Optional LoRA set applied only to the hi-res (post-upscale) DiT pass.
+    // When empty, the hi-res pass reuses the lo-res set above.
+    h3_lora *lup_loras;
+    size_t lup_lora_count;
+
     // Optimization & Hardware Flags
     bool token_reduction;
     bool ssd_streaming;
@@ -190,7 +195,9 @@ typedef struct {
     .use_f16_dit = false, \
     .loras = NULL, \
     .lora_count = 0, \
-    .lup_config = { false, 1.0f, 1.0f, 0.0f, 0, H3_VIDEO_SIGMA_SHIFT }, \
+    .lup_config = { false, 1.0f, 0.75f, 0.5f, 3, 6 }, \
+    .lup_loras = NULL, \
+    .lup_lora_count = 0, \
     .token_reduction = false, \
     .ssd_streaming = false, \
     .use_int8_row_fc2 = false, \

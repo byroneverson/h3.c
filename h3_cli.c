@@ -175,6 +175,20 @@ static void print_help(void) {
     puts("  !ref-image PATH          Append an ordered Ref2VA image");
     puts("  !refs [free]             List or free ordered references");
     puts("  !ref-remove N            Remove ordered reference N");
+    puts("  !text-enc [32b|8b|4b]    Set or show the text encoder size");
+    puts("  !f16-dit [on|off]        Toggle F16 DiT");
+    puts("  !lora [free|list]        List or free the LoRA set");
+    puts("  !lora-add PATH [STR]     Append a LoRA directory (strength, default 1)");
+    puts("  !lora-remove N           Remove LoRA N");
+    puts("  !lup [on|off]            Toggle the latent upscaler");
+    puts("  !lup-scale N             Set or show the lup latent scale");
+    puts("  !lup-denoise N           Set or show the lup denoise fraction");
+    puts("  !lup-steps N             Set or show the lup hi-res steps");
+    puts("  !lup-shift N             Set or show the lup sigma shift");
+    puts("  !lup-start-offset N      Set or show the lup schedule start offset");
+    puts("  !lup-lora [free|list]    List or free the lup LoRA set");
+    puts("  !lup-lora-add PATH [STR] Append a lup LoRA directory");
+    puts("  !lup-lora-remove N       Remove lup LoRA N");
     puts("  !show [on|off]           Toggle denoising previews");
     puts("  !zoom N                  Set terminal image zoom");
     puts("  !preview-mode [raw|estimate]  Preview: raw sample or estimated clean sample");
@@ -198,6 +212,8 @@ static const char *sparse_method_name(uint32_t method) {
             return "off";
     }
 }
+
+static const char *text_enc_name(uint32_t size);
 
 static void print_status(const h3_cli_state *state) {
     int aligned = h3_align_frame_count(state->config->frames);
@@ -228,6 +244,23 @@ static void print_status(const h3_cli_state *state) {
                (double)state->config->sol_tau,
                state->config->sol_min_tokens,
                (double)state->config->sol_start_fraction);
+    printf("Text encoder: %s | f16 DiT: %s\n",
+           text_enc_name(state->config->text_enc_size),
+           state->config->use_f16_dit ? "on" : "off");
+    if (state->config->lup_config.enabled)
+        printf("Latent upscaler: on | scale %g | denoise %g | steps %u | "
+               "shift %u | start offset %g\n",
+               (double)state->config->lup_config.scale,
+               (double)state->config->lup_config.denoise,
+               state->config->lup_config.steps,
+               state->config->lup_config.shift,
+               (double)state->config->lup_config.start_offset);
+    else
+        puts("Latent upscaler: off");
+    printf("LoRAs: %zu | lup LoRAs: %zu%s\n",
+           state->config->lora_count, state->config->lup_lora_count,
+           state->config->lora_count || state->config->lup_lora_count ?
+           " (use !lora / !lup-lora to list)" : "");
     if (state->random_seed) puts("Seed: random");
     else printf("Seed: %" PRIu64 "\n", state->config->seed);
     printf("First: %s\n", state->first_frame ? state->first_frame : "none");
@@ -388,6 +421,165 @@ static void remove_reference(h3_cli_state *state, char *argument) {
     h3_cache_free(state->ctx);
     printf("Removed reference %d.\n", number);
     list_references(state);
+}
+
+/* ---- LoRA sets (config->loras / config->lup_loras) ---------------------
+ * The prepared cache key covers every LoRA path and strength, so these
+ * setters only mutate the config — no manual cache invalidation. */
+
+static const char *text_enc_name(uint32_t size) {
+    switch (size) {
+    case H3_TEXT_ENC_8B: return "8b adapter";
+    case H3_TEXT_ENC_4B: return "4b adapter";
+    default: return "32b";
+    }
+}
+
+static int parse_float(const char *text, double *value) {
+    char *end = NULL;
+    errno = 0;
+    double parsed = strtod(text, &end);
+    while (end && isspace((unsigned char)*end)) end++;
+    if (errno || end == text || !end || *end || !isfinite(parsed)) return 0;
+    *value = parsed;
+    return 1;
+}
+
+static int set_float(char *argument, const char *name, double minimum,
+                     double maximum, float *slot) {
+    argument = skip_spaces(argument);
+    if (!*argument) {
+        printf("%s: %g\n", name, (double)*slot);
+        return 1;
+    }
+    double value;
+    if (!parse_float(argument, &value) || value < minimum || value > maximum) {
+        fprintf(stderr, "h3: %s must be in [%g, %g]\n", name, minimum,
+                maximum);
+        return 0;
+    }
+    *slot = (float)value;
+    printf("%s: %g\n", name, (double)*slot);
+    return 1;
+}
+
+static void free_lora_set(h3_lora *loras, size_t *count) {
+    if (!loras) return;
+    for (size_t index = 0; index < *count; index++)
+        free(loras[index].path);
+    *count = 0;
+}
+
+static void list_lora_set(const char *name, const h3_lora *loras,
+                          size_t count) {
+    if (!count) {
+        printf("%s: none\n", name);
+        return;
+    }
+    printf("%s:\n", name);
+    for (size_t index = 0; index < count; index++)
+        printf("  %zu. %s (strength %g)\n", index + 1,
+               loras[index].path ? loras[index].path : "(missing)",
+               (double)loras[index].strength);
+}
+
+static int validate_lora_path(const char *path) {
+    struct stat status;
+    if (stat(path, &status) != 0) {
+        fprintf(stderr, "h3: LoRA path not found: %s\n", path);
+        return 0;
+    }
+    /* h3_weight_store_open only reads directories of safetensors shards. */
+    if (!S_ISDIR(status.st_mode)) {
+        fprintf(stderr, "h3: LoRA path must be a directory of safetensors "
+                        "shards: %s\n", path);
+        return 0;
+    }
+    return 1;
+}
+
+static void free_loras(h3_cli_state *state, int lup) {
+    free_lora_set(lup ? state->config->lup_loras : state->config->loras,
+                  lup ? &state->config->lup_lora_count
+                      : &state->config->lora_count);
+    printf("%s: none\n", lup ? "Lup loras" : "Loras");
+}
+
+static void list_loras(h3_cli_state *state, int lup) {
+    list_lora_set(lup ? "Lup loras" : "Loras",
+                  lup ? state->config->lup_loras : state->config->loras,
+                  lup ? state->config->lup_lora_count
+                      : state->config->lora_count);
+}
+
+/* !lora-add / !lup-lora-add: "PATH [STRENGTH]", strength defaults to 1. */
+static void add_lora(h3_cli_state *state, int lup, char *argument) {
+    const char *command = lup ? "!lup-lora-add" : "!lora-add";
+    h3_lora *loras = lup ? state->config->lup_loras : state->config->loras;
+    size_t *count = lup ? &state->config->lup_lora_count
+                        : &state->config->lora_count;
+    argument = skip_spaces(argument);
+    if (!*argument) {
+        fprintf(stderr, "Usage: %s PATH [STRENGTH]\n", command);
+        return;
+    }
+    if (*count >= H3_MAX_LORAS) {
+        fprintf(stderr, "h3: at most %d LoRAs per set\n", H3_MAX_LORAS);
+        return;
+    }
+    float strength = 1.0f;
+    char *space = argument;
+    while (*space && !isspace((unsigned char)*space)) space++;
+    if (*space) {
+        *space = '\0';
+        space = skip_spaces(space + 1);
+        double value;
+        if (!parse_float(space, &value) || value < 0.0 || value > 10.0) {
+            fprintf(stderr, "h3: LoRA strength must be in [0, 10]\n");
+            return;
+        }
+        strength = (float)value;
+    }
+    if (!validate_lora_path(argument)) return;
+    char *path = strdup(argument);
+    if (!path) {
+        fprintf(stderr, "h3: out of memory copying LoRA path\n");
+        return;
+    }
+    /* Grow to the full cap so later adds never reallocate. */
+    h3_lora *grown = realloc(loras, H3_MAX_LORAS * sizeof(*grown));
+    if (!grown) {
+        free(path);
+        fprintf(stderr, "h3: out of memory growing the LoRA set\n");
+        return;
+    }
+    if (lup) state->config->lup_loras = grown;
+    else state->config->loras = grown;
+    grown[*count] = (h3_lora){path, strength};
+    (*count)++;
+    printf("Added %s %zu: %s (strength %g)\n",
+           lup ? "lup LoRA" : "LoRA", *count, path, (double)strength);
+}
+
+static void remove_lora(h3_cli_state *state, int lup, char *argument) {
+    const char *command = lup ? "!lup-lora-remove" : "!lora-remove";
+    h3_lora *loras = lup ? state->config->lup_loras : state->config->loras;
+    size_t *count = lup ? &state->config->lup_lora_count
+                        : &state->config->lora_count;
+    uint32_t number;
+    if (!parse_u32(skip_spaces(argument), 1, H3_MAX_LORAS, &number) ||
+        (size_t)number > *count) {
+        fprintf(stderr, "Usage: %s N (see the list)\n", command);
+        return;
+    }
+    size_t index = (size_t)number - 1;
+    free(loras[index].path);
+    for (size_t next = index + 1; next < *count; next++)
+        loras[next - 1] = loras[next];
+    (*count)--;
+    memset(&loras[*count], 0, sizeof(loras[0]));
+    printf("Removed %s %d.\n", lup ? "lup LoRA" : "LoRA", number);
+    list_loras(state, lup);
 }
 
 static void set_anchor(h3_cli_state *state, int first, char *argument) {
@@ -731,6 +923,88 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         } else fprintf(stderr, "h3: use !refs or !refs free\n");
     } else if (!strcasecmp(command, "ref-remove"))
         remove_reference(state, argument);
+    else if (!strcasecmp(command, "text-enc")) {
+        if (!*argument)
+            printf("Text encoder: %s\n",
+                   text_enc_name(state->config->text_enc_size));
+        else if (!strcasecmp(argument, "32b")) {
+            state->config->text_enc_size = H3_TEXT_ENC_32B;
+            puts("Text encoder: 32b");
+        } else if (!strcasecmp(argument, "8b")) {
+            state->config->text_enc_size = H3_TEXT_ENC_8B;
+            puts("Text encoder: 8b adapter");
+        } else if (!strcasecmp(argument, "4b")) {
+            state->config->text_enc_size = H3_TEXT_ENC_4B;
+            puts("Text encoder: 4b adapter");
+        } else
+            fprintf(stderr, "h3: use 32b, 8b or 4b\n");
+    } else if (!strcasecmp(command, "f16-dit")) {
+        int value;
+        if (!parse_toggle(argument, state->config->use_f16_dit, &value))
+            fprintf(stderr, "h3: use on or off\n");
+        else {
+            state->config->use_f16_dit = value;
+            printf("F16 DiT: %s\n", value ? "on" : "off");
+        }
+    } else if (!strcasecmp(command, "lora")) {
+        if (!*argument || !strcasecmp(argument, "list")) list_loras(state, 0);
+        else if (!strcasecmp(argument, "free")) free_loras(state, 0);
+        else fprintf(stderr, "h3: use !lora, !lora list or !lora free\n");
+    } else if (!strcasecmp(command, "lora-add"))
+        add_lora(state, 0, argument);
+    else if (!strcasecmp(command, "lora-remove"))
+        remove_lora(state, 0, argument);
+    else if (!strcasecmp(command, "lup")) {
+        int value;
+        if (!parse_toggle(argument, state->config->lup_config.enabled, &value))
+            fprintf(stderr, "h3: use on or off\n");
+        else {
+            state->config->lup_config.enabled = value;
+            printf("Latent upscaler: %s\n", value ? "on" : "off");
+        }
+    } else if (!strcasecmp(command, "lup-scale"))
+        set_float(argument, "lup scale", 1.0, 4.0,
+                  &state->config->lup_config.scale);
+    else if (!strcasecmp(command, "lup-denoise")) {
+        if (!*argument)
+            printf("lup denoise: %g\n",
+                   (double)state->config->lup_config.denoise);
+        else {
+            double value;
+            if (parse_float(argument, &value) && value > 0.0 && value <= 1.0) {
+                state->config->lup_config.denoise = (float)value;
+                printf("lup denoise: %g\n", value);
+            } else
+                fprintf(stderr, "h3: lup denoise must be in (0, 1]\n");
+        }
+    } else if (!strcasecmp(command, "lup-steps"))
+        set_u32(argument, "lup steps", 2, H3_MAX_STEPS,
+                &state->config->lup_config.steps);
+    else if (!strcasecmp(command, "lup-shift"))
+        set_u32(argument, "lup shift", 1, 64,
+                &state->config->lup_config.shift);
+    else if (!strcasecmp(command, "lup-start-offset")) {
+        if (!*argument)
+            printf("lup start offset: %g\n",
+                   (double)state->config->lup_config.start_offset);
+        else {
+            double value;
+            if (parse_float(argument, &value) && value >= 0.0 && value < 1.0) {
+                state->config->lup_config.start_offset = (float)value;
+                printf("lup start offset: %g\n", value);
+            } else
+                fprintf(stderr,
+                        "h3: lup start offset must be in [0, 1)\n");
+        }
+    } else if (!strcasecmp(command, "lup-lora")) {
+        if (!*argument || !strcasecmp(argument, "list")) list_loras(state, 1);
+        else if (!strcasecmp(argument, "free")) free_loras(state, 1);
+        else fprintf(stderr, "h3: use !lup-lora, !lup-lora list or "
+                             "!lup-lora free\n");
+    } else if (!strcasecmp(command, "lup-lora-add"))
+        add_lora(state, 1, argument);
+    else if (!strcasecmp(command, "lup-lora-remove"))
+        remove_lora(state, 1, argument);
     else if (!strcasecmp(command, "show")) {
         int value;
         if (!parse_toggle(argument, state->show, &value))
@@ -900,6 +1174,8 @@ int h3_cli_run(h3_ctx *ctx, h3_config *initial, int show) {
     free(state.first_frame);
     free(state.last_frame);
     free(state.last_prompt);
+    free_lora_set(state.config->loras, &state.config->lora_count);
+    free_lora_set(state.config->lup_loras, &state.config->lup_lora_count);
     free_references(&state);
     puts("Goodbye.");
     return 0;

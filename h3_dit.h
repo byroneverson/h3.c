@@ -22,11 +22,19 @@ typedef int (*h3_dit_preview)(int completed_steps, int total_steps,
 /* Load a FL2VA/Ref2VA transformer. Text refinement and AdaLN precomputation
  * happen before the persistent core is loaded. SSD streaming retains only the
  * small block norms and two alternating BF16 matrix slots.
- * Text-only: Set condition_video_rows and condition_audio_rows to NULL and
- *     condition_video_elements/condition_audio_elements are set to zero.
- * Conditioning: Condition inputs are already patchified F32 row
- *     sources; visual rows have width 96 and audio rows width 32. Their element
- *     counts must exactly match layout.img_cond_rows/audio_cond_rows. */
+ * Layouts: `layout` (and `lup_layout`, required when lup is enabled) are heap
+ *     allocations the DiT CONSUMES on every exit path, success or failure —
+ *     including argument-validation errors. It frees their contents and the
+ *     structs themselves, so callers must NOT free or reuse them afterwards
+ *     (pass NULL lup_layout when the upscaler is off).
+ * Text-only: pass NULL for both condition tensors.
+ * Conditioning: condition rows are F32 GPU tensors — visual rows are
+ *     patchified 96-wide tokens, audio rows are packed [2*T, 32]. Their
+ *     element counts must exactly match layout.img_cond_rows/audio_cond_rows.
+ *     The DiT CONSUMES both tensors on every exit path: it transfers them to
+ *     its own GPU, blits them into video_input/audio_input, then frees them.
+ *     Callers must not free or reuse them afterwards (h3_dit_load also frees
+ *     them when the load fails). */
 h3_dit *h3_dit_load(h3_config *config,
                     const char *weight_directory,
                     const char *shader_source_path,
@@ -35,21 +43,23 @@ h3_dit *h3_dit_load(h3_config *config,
                     const h3_sigma_schedule *sigmas,
                     float spatial_rope_scale,
                     h3_layout *lup_layout,
-                    const float *condition_video_rows,
-                    size_t condition_video_elements,
-                    const float *condition_audio_rows,
-                    size_t condition_audio_elements,
+                    h3_gpu_tensor *condition_video_rows,
+                    h3_gpu_tensor *condition_audio_rows,
                     h3_dit_progress progress, void *progress_opaque,
                     char *error, size_t error_size);
 void h3_dit_free(h3_dit *dit);
 
 /* Reset mutable sampler state and replace seed-dependent condition rows before
- * reusing an otherwise identical prepared transformer. */
+ * reusing an otherwise identical prepared transformer. Same tensor contract
+ * as h3_dit_load: both condition tensors are consumed (freed) on every exit
+ * path, success or failure. `text` is this run's live text embedding; it is
+ * required when a previous lup transition mutated the DiT (the restore
+ * rebuilds the modulation row maps from its tags). A cache hit guarantees
+ * the text matches the one the DiT was prepared with. */
 int h3_dit_reset_run(h3_dit *dit,
-                     const float *condition_video_rows,
-                     size_t condition_video_elements,
-                     const float *condition_audio_rows,
-                     size_t condition_audio_elements,
+                     const h3_text_embedding *text,
+                     h3_gpu_tensor *condition_video_rows,
+                     h3_gpu_tensor *condition_audio_rows,
                      char *error, size_t error_size);
 
 size_t h3_dit_video_elements(const h3_dit *dit);

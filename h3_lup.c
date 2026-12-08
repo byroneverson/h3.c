@@ -544,8 +544,8 @@ int h3_lup_forward(h3_lup *lup, h3_gpu_tensor **video_latent,
     int c = IN_CHANNELS;
     float scale = config->scale;
     const h3_layout *layout = context->layout;
-    uint32_t h_out = layout->signature[2];
-    uint32_t w_out = layout->signature[3];
+    uint32_t h_out = (uint32_t)layout->latent_h;
+    uint32_t w_out = (uint32_t)layout->latent_w;
 
     // TODO: Global var to enable chunking
     int t_chunk_enabled = 1;
@@ -746,7 +746,9 @@ free_chunk:
     free_tensor(&x_out_res);
     if (!ok) goto free_output;
 
-    // Allocate output tensors
+    // Allocate output tensors (replacing the caller's lo-res latent,
+    // which this function consumes — free it first or it leaks)
+    free_tensor(video_latent);
     *video_latent = h3_gpu_tensor_new(gpu, output_elements, H3_GPU_F32);
     if (!*video_latent) { ok = 0; goto free_input; }
 

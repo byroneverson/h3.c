@@ -16,7 +16,7 @@ OBJDIR := $(BUILD)/obj
 TOBJDIR := $(OBJDIR)/tests
 TESTDIR := $(BUILD)/tests
 
-LIB_C := h3.c h3_cache.c h3_host.c h3_safetensors.c h3_weights.c h3_text_encoder.c \
+LIB_C := h3.c h3_cache.c h3_conditioning.c h3_references.c h3_host.c h3_safetensors.c h3_weights.c h3_text_encoder.c \
 	h3_dit_schedule.c h3_dit.c h3_lup.c h3_veda.c h3_sol.c
 
 LIB_C += h3_video_decoder.c h3_video_encoder.c h3_audio_vae.c h3_ffmpeg.c \
@@ -55,6 +55,12 @@ $(TESTDIR)/h3_audio_gpu_tests: $(TOBJDIR)/test_audio_gpu.o $(LIB_OBJ) | $(TESTDI
 	$(CC) -o $@ $^ $(LDLIBS)
 
 $(TESTDIR)/h3_gpu_layout_tests: $(TOBJDIR)/test_gpu_layout.o $(LIB_OBJ) | $(TESTDIR)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+$(TESTDIR)/h3_conditioning_tests: $(TOBJDIR)/test_conditioning.o $(LIB_OBJ) | $(TESTDIR)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+$(TESTDIR)/h3_references_tests: $(TOBJDIR)/test_references.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
 $(TESTDIR)/h3_real_audio_vae_test: $(TOBJDIR)/test_real_audio_vae.o $(LIB_OBJ) | $(TESTDIR)
@@ -131,7 +137,7 @@ $(TESTDIR)/h3_semantic_vae_test: $(TOBJDIR)/test_semantic_vae.o $(LIB_OBJ) | $(T
 	$(CC) -o $@ $^ $(LDLIBS)
 
 test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_tests $(TESTDIR)/h3_sol_gpu_tests $(TESTDIR)/h3_tests $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_tokenizer_tests $(TESTDIR)/h3_text_tests \
-	$(TESTDIR)/h3_audio_gpu_tests $(TESTDIR)/h3_gpu_layout_tests $(TESTDIR)/h3_real_audio_vae_test \
+	$(TESTDIR)/h3_audio_gpu_tests $(TESTDIR)/h3_gpu_layout_tests $(TESTDIR)/h3_conditioning_tests $(TESTDIR)/h3_references_tests $(TESTDIR)/h3_real_audio_vae_test \
 	$(TESTDIR)/h3_real_audio_encoder_test $(TESTDIR)/h3_av_mux_test \
 	$(TESTDIR)/h3_real_video_encoder_test $(TESTDIR)/h3_real_qwen_vision_test \
 	$(TESTDIR)/h3_real_multimodal_text_test $(TESTDIR)/h3_real_ref_video_text_test $(TESTDIR)/h3_real_veda_test \
@@ -161,6 +167,8 @@ test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_te
 	fi
 	./$(TESTDIR)/h3_audio_gpu_tests
 	./$(TESTDIR)/h3_gpu_layout_tests
+	./$(TESTDIR)/h3_conditioning_tests
+	./$(TESTDIR)/h3_references_tests
 	@if test -f MiniMax-H3/FL2VA/audio_vae/model.safetensors && \
 	         test -f misc/fixtures/h3_real_audio_vae_37.safetensors; then \
 		./$(TESTDIR)/h3_real_audio_vae_test; \

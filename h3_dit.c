@@ -136,11 +136,30 @@ struct h3_dit {
     unsigned active_block_count;
     uint8_t block_active[H3_DIT_BLOCKS];
     h3_layout *layout;
+    /* Owned layouts. lores_layout aliases layout until a lup transition
+     * swaps dit->layout to lup_layout (the hi-res geometry the upscaler
+     * was loaded with); h3_dit_free dedups by pointer. */
+    h3_layout *lores_layout;
+    h3_layout *lup_layout;
+    h3_text_embedding *lup_text;
+    /* Lup LoRA stores, opened at load when lup is configured; swapped into
+     * loras[] at the transition only when the set differs from the lo-res
+     * one (then the core reloads with the new merge). lup_path is the
+     * durable copy a cached DiT reuse re-inits the lup shell from. */
+    h3_weight_store *lup_loras[H3_MAX_LORAS];
+    char *lup_path;
+    int lup_loras_differ;
+    int lup_loras_active;
     h3_veda_gpu_pass *veda;
     h3_veda_predictor *predictor;
     h3_sol_gpu_pass *sol;
     float sol_start_fraction;
     h3_sigma_schedule sigmas;
+    /* Canonical serving sigmas captured at load. A lup transition replaces
+     * dit->sigmas with the upscaler schedule; restore_lores_state puts the
+     * canonical pair (layout + sigmas) back before a cached DiT is reused. */
+    h3_sigma_schedule lores_sigmas;
+    int needs_restore;
     int latent_t;
     int latent_h;
     int latent_w;
@@ -292,13 +311,13 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
                            char *error, size_t error_size) {
     const h3_layout *layout = dit->layout;
     if (!text || !text->values || text->width != TEXT_DIM || !text->tokens ||
-        layout->signature[0] != (int)text->tokens ||
+        layout->text_len != (int)text->tokens ||
         !layout->segments || layout->segment_count < 3 ||
         layout->segments[0].kind != H3_SEG_TEXT ||
         layout->segments[layout->segment_count - 1].kind != H3_SEG_VIDEO ||
-        layout->signature[1] < 1 || layout->signature[2] < 2 ||
-        layout->signature[3] < 2 || layout->signature[4] < 1 ||
-        layout->signature[2] % 2 || layout->signature[3] % 2 ||
+        layout->latent_t < 1 || layout->latent_h < 2 ||
+        layout->latent_w < 2 || layout->audio_t < 1 ||
+        layout->latent_h % 2 || layout->latent_w % 2 ||
         layout->seq_len > UINT32_MAX || text->tokens > UINT32_MAX ||
         layout->img_cond_rows > UINT32_MAX ||
         layout->audio_cond_rows > UINT32_MAX ||
@@ -358,10 +377,10 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
             }
         }
     }
-    dit->latent_t = layout->signature[1];
-    dit->latent_h = layout->signature[2];
-    dit->latent_w = layout->signature[3];
-    dit->audio_t = layout->signature[4];
+    dit->latent_t = layout->latent_t;
+    dit->latent_h = layout->latent_h;
+    dit->latent_w = layout->latent_w;
+    dit->audio_t = layout->audio_t;
     dit->text_rows = (uint32_t)text->tokens;
     dit->video_condition_rows = (uint32_t)video_condition;
     dit->audio_condition_rows = (uint32_t)audio_condition;
@@ -1815,16 +1834,15 @@ static void lup_forward_report(int completed, int total, void *opaque) {
 
 static int lup_renoise(h3_dit *dit,
                        h3_gpu_tensor *video_latent, h3_gpu_tensor *audio_latent,
-                       h3_sigma_schedule *sigmas,
+                       h3_sigma_schedule *sigmas, uint64_t seed,
                        char *error, size_t error_size) {
     h3_gpu *gpu = dit->gpu;
     size_t video_count = h3_dit_video_elements(dit);
     size_t audio_count = h3_dit_audio_elements(dit);
     float video_sigma = sigmas->video[0];
     float audio_sigma = sigmas->audio[0];
-    uint64_t seed = 42; // + 1;
     h3_rng rng;
-    h3_rng_seed(&rng, seed); //config->seed);
+    h3_rng_seed(&rng, seed);
 #define OP(call, label) do {                                                    \
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
@@ -1840,15 +1858,224 @@ static int lup_renoise(h3_dit *dit,
     return 1;
 }
 
+/* Save the condition rows (the leading region of video_input/audio_input)
+ * into caller-owned scratch tensors before a lup transition frees the
+ * activations. The hi-res layout can have different condition row counts —
+ * FL2VA keyframe anchors scale with the spatial geometry — so lup_update_dit
+ * cannot rebuild them from the lo-res buffers afterwards. */
+static int lup_save_condition_rows(h3_dit *dit,
+                                   h3_gpu_tensor **saved_video,
+                                   h3_gpu_tensor **saved_audio,
+                                   char *error, size_t error_size) {
+    if (dit->video_condition_rows == 0 && dit->audio_condition_rows == 0)
+        return 1;
+    if (dit->video_condition_rows) {
+        size_t elements = (size_t)dit->video_condition_rows * VIDEO_PATCH;
+        *saved_video = h3_gpu_tensor_new(dit->gpu, elements, H3_GPU_F32);
+        if (!*saved_video) {
+            fail(error, error_size,
+                 "out of memory saving video condition rows");
+            return 0;
+        }
+        if (!h3_gpu_begin(dit->gpu)) {
+            fail(error, error_size, "cannot begin the condition row save");
+            return 0;
+        }
+        if (!h3_gpu_copy(dit->gpu, *saved_video, 0,
+                         dit->video_input, 0, elements) ||
+            !h3_gpu_submit(dit->gpu)) {
+            fail(error, error_size, "cannot save video condition rows");
+            return 0;
+        }
+    }
+    if (dit->audio_condition_rows) {
+        size_t elements = (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+        *saved_audio = h3_gpu_tensor_new(dit->gpu, elements, H3_GPU_F32);
+        if (!*saved_audio) {
+            fail(error, error_size,
+                 "out of memory saving audio condition rows");
+            return 0;
+        }
+        if (!h3_gpu_begin(dit->gpu)) {
+            fail(error, error_size, "cannot begin the condition row save");
+            return 0;
+        }
+        if (!h3_gpu_copy(dit->gpu, *saved_audio, 0,
+                         dit->audio_input, 0, elements) ||
+            !h3_gpu_submit(dit->gpu)) {
+            fail(error, error_size, "cannot save audio condition rows");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Migrate the saved condition rows into the fresh hi-res input buffers,
+ * after lup_update_dit swapped in the hi-res layout and re-sized the
+ * activations:
+ *  - H3_SEG_COND (FL2VA keyframe anchors) scale with the spatial geometry:
+ *    unpatchify at the lo-res dims (t=1), bilinear-interpolate to the hi-res
+ *    dims, re-patchify into the new segment position.
+ *  - H3_SEG_REF_IMAGE rows (Ref2VA reference images and reference-video
+ *    visuals) carry their own invariant geometry: direct copy to the new
+ *    position (row counts match; positions shift when anchors scale).
+ *  - The audio condition region (REF_AUDIO) is geometry-invariant: direct
+ *    copy of the whole region.
+ * Both layouts describe the same segment structure (same spec, different
+ * latent dimensions), so segments correspond by index; kinds must match. */
+static int lup_migrate_condition_rows(h3_dit *dit,
+                                      const h3_gpu_tensor *saved_video,
+                                      const h3_gpu_tensor *saved_audio,
+                                      char *error, size_t error_size) {
+    if (!saved_video && !saved_audio) return 1;
+    const h3_layout *lores = dit->lores_layout;
+    const h3_layout *hi = dit->layout;
+    if (!lores || !hi || hi->segment_count != lores->segment_count) {
+        fail(error, error_size,
+             "cannot migrate condition rows: layout mismatch");
+        return 0;
+    }
+    int lo_h = lores->latent_h, lo_w = lores->latent_w;
+    int hi_h = hi->latent_h, hi_w = hi->latent_w;
+    /* Segment start/stop index the full packed sequence (text rows come
+     * first); the saved cond tensors are compact copies of the cond region
+     * only, so segment offsets within it are start - text_len. */
+    h3_gpu_tensor *plain = NULL;   /* unpatchified lo-res anchor */
+    h3_gpu_tensor *interp = NULL;  /* interpolated hi-res anchor */
+    int ok = 1;
+    for (size_t index = 0; index < hi->segment_count && ok; index++) {
+        const h3_segment *hs = &hi->segments[index];
+        const h3_segment *ls = &lores->segments[index];
+        if (hs->kind != ls->kind) {
+            fail(error, error_size,
+                 "cannot migrate condition rows: segment mismatch");
+            ok = 0;
+            break;
+        }
+        size_t rows = hs->stop - hs->start;
+        size_t lo_rows = ls->stop - ls->start;
+        if (hs->kind == H3_SEG_COND) {
+            /* Single-frame anchor: patchified rows are exactly one patch
+             * grid, unpatchified VIDEO_CHANNELS * lo_h * lo_w values. */
+            size_t plain_elements = (size_t)VIDEO_CHANNELS * lo_h * lo_w;
+            size_t interp_elements = (size_t)VIDEO_CHANNELS * hi_h * hi_w;
+            if (lo_rows * VIDEO_PATCH != plain_elements ||
+                rows * VIDEO_PATCH != interp_elements) {
+                fail(error, error_size,
+                     "cannot migrate condition rows: anchor row counts do "
+                     "not match the latent geometry");
+                ok = 0;
+                break;
+            }
+            if (!plain)
+                plain = h3_gpu_tensor_new(dit->gpu, plain_elements,
+                                          H3_GPU_F32);
+            if (!interp)
+                interp = h3_gpu_tensor_new(dit->gpu, interp_elements,
+                                           H3_GPU_F32);
+            if (!plain || !interp) {
+                fail(error, error_size,
+                     "out of memory migrating condition rows");
+                ok = 0;
+                break;
+            }
+            if (!h3_gpu_begin(dit->gpu)) {
+                fail(error, error_size,
+                     "cannot begin the condition row migration");
+                ok = 0;
+                break;
+            }
+            if (!h3_gpu_unpatchify(dit->gpu, plain, saved_video,
+                                   (ls->start - lores->text_len) * VIDEO_PATCH,
+                                   1, lo_h, lo_w) ||
+                !h3_gpu_interpolate(dit->gpu, interp, plain,
+                                    VIDEO_CHANNELS, lo_h, lo_w, hi_h, hi_w) ||
+                !h3_gpu_patchify(dit->gpu, dit->video_input,
+                                 (hs->start - hi->text_len) * VIDEO_PATCH,
+                                 interp, 1, hi_h, hi_w) ||
+                !h3_gpu_submit(dit->gpu)) {
+                fail(error, error_size, "cannot migrate keyframe rows");
+                ok = 0;
+                break;
+            }
+        } else if (hs->kind == H3_SEG_REF_IMAGE) {
+            if (rows != lo_rows) {
+                fail(error, error_size,
+                     "cannot migrate condition rows: reference row counts "
+                     "changed across the lup transition");
+                ok = 0;
+                break;
+            }
+            if (!rows) continue;
+            if (!h3_gpu_begin(dit->gpu)) {
+                fail(error, error_size,
+                     "cannot begin the condition row migration");
+                ok = 0;
+                break;
+            }
+            if (!h3_gpu_copy(dit->gpu, dit->video_input,
+                             (hs->start - hi->text_len) * VIDEO_PATCH,
+                             saved_video,
+                             (ls->start - lores->text_len) * VIDEO_PATCH,
+                             rows * VIDEO_PATCH) ||
+                !h3_gpu_submit(dit->gpu)) {
+                fail(error, error_size, "cannot migrate reference rows");
+                ok = 0;
+                break;
+            }
+        }
+    }
+    free_tensor(&plain);
+    free_tensor(&interp);
+    if (!ok) return 0;
+    if (saved_audio) {
+        size_t elements =
+            (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+        if (!h3_gpu_begin(dit->gpu)) {
+            fail(error, error_size,
+                 "cannot begin the condition row migration");
+            return 0;
+        }
+        if (!h3_gpu_copy(dit->gpu, dit->audio_input, 0, saved_audio, 0,
+                         elements) ||
+            !h3_gpu_submit(dit->gpu)) {
+            fail(error, error_size, "cannot migrate audio condition rows");
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* True when a lup transition must reload the transformer core: the LoRA
+ * set is about to be swapped in (the merge changes) or SSD streaming
+ * re-primes its stream slots. Otherwise the layout-independent core —
+ * already merged with the lo-res set — stays resident across the
+ * transition. Computed before the swap flips lup_loras_active. */
+static int lup_transition_reloads_core(const h3_dit *dit) {
+    return dit->ssd_streaming ||
+           (dit->lup_loras_differ && !dit->lup_loras_active);
+}
+
 static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
                           h3_gpu_tensor *video_latent, h3_gpu_tensor *audio_latent,
+                          uint64_t seed,
                           h3_dit_progress progress, void *progress_opaque,
                           char *error, size_t error_size) {
     h3_lup_config *config = context->config;
-    // TODO: Implement a way to set one lora for lo-res (if needed) and another for hi-res (also if needed)
-    // Free lora weights store and set to null to flag lora disabled
-    //h3_weight_store_free(dit->lora_weights);
-    //dit->lora_weights = NULL;
+    /* LoRA sets: swap the hi-res lup stores in only when they differ from
+     * the lo-res set; the swapped-in core then reloads with the new merge.
+     * Identical sets keep the resident core (layout-independent). The swap
+     * must precede the AdaLN precompute, which merges dit->loras.
+     * reload_core is computed before the swap flips lup_loras_active. */
+    int reload_core = lup_transition_reloads_core(dit);
+    if (dit->lup_loras_differ && !dit->lup_loras_active) {
+        for (int i = 0; i < H3_MAX_LORAS; i++) {
+            h3_weight_store *tmp = dit->loras[i];
+            dit->loras[i] = dit->lup_loras[i];
+            dit->lup_loras[i] = tmp;
+        }
+        dit->lup_loras_active = 1;
+    }
     // Replace layout
     int token_reduction = dit->token_reduction;
     dit->layout = context->layout;
@@ -1874,7 +2101,7 @@ static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
     */
     // Hi-res pass sigmas
     //h3_sigma_schedule sigmas;
-    if (!h3_upscaler_schedule_build(config->steps, config->denoise, config->shift, (77.0f/155.0f), &dit->sigmas)) {
+    if (!h3_upscaler_schedule_build(config->steps, config->denoise, config->shift, config->start_offset, &dit->sigmas)) {
         fail(error, error_size, "lup_update_dit h3_serving_schedule_build failed");
         return 0;
     }
@@ -1890,14 +2117,15 @@ static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
         h3_dit_schedule_prune(dit->schedule, dit->block_active, H3_DIT_BLOCKS);
     }
     // Re-noise latent
-    if (!lup_renoise(dit, video_latent, audio_latent, &dit->sigmas, error, error_size)) return 0;
+    if (!lup_renoise(dit, video_latent, audio_latent, &dit->sigmas, seed, error, error_size)) return 0;
     // Reload tensors
     if (!dit->schedule ||
         !prepare_rope(dit, error, error_size) ||
         !prepare_maps(dit, context->text, error, error_size) ||
         !prepare_projection_maps(dit, error, error_size) ||
         !prepare_token_reduction_maps(dit, error, error_size) ||
-        !load_core(dit, progress, progress_opaque, error, error_size) ||
+        (reload_core &&
+         !load_core(dit, progress, progress_opaque, error, error_size)) ||
         !allocate_activations(dit, error, error_size)) {
         fail(error, error_size, "lup_update_dit prepare failed");
         return 0;
@@ -1913,16 +2141,18 @@ static int lup_update_dit(h3_dit *dit, h3_lup_context *context,
         return 0;
     }
     */
-    // Free lup context
-    h3_text_embedding_free(context->text);
-    free(context->text);
-    context->text = NULL;
+    /* dit->lup_text stays resident: prepare_maps above read it and a
+     * cached-DiT re-init re-inits the lup shell with it; h3_dit_free
+     * releases it exactly once. */
+    /* The DiT now serves the hi-res lup geometry with the upscaler
+     * schedule; a cached reuse must restore canonical lo-res state first. */
+    dit->needs_restore = 1;
     return 1;
 }
 
-static void lup_free_dit(h3_dit *dit) {
+static void lup_free_dit(h3_dit *dit, int keep_core) {
     // Free old tensors
-    free_core(dit);
+    if (!keep_core) free_core(dit);
     free_rope(dit);
     free_maps(dit);
     free_projection_maps(dit);
@@ -1930,7 +2160,9 @@ static void lup_free_dit(h3_dit *dit) {
     free_previous_velocities(dit);
     free_activations(dit);
     h3_dit_schedule_free(&dit->schedule);
-    h3_layout_free(dit->layout);
+    /* The layout is owned by the DiT and stays resident: lup_update_dit
+     * swaps dit->layout to the hi-res lup layout and h3_dit_free releases
+     * every layout alias exactly once. */
 }
 
 /* Veda sparse attention turns on with the "sparse" config key set to
@@ -2080,6 +2312,32 @@ static int prepare_sol(h3_dit *dit, const h3_config *config,
     return 1;
 }
 
+/* Transfer a condition row tensor to the DiT's GPU, blit it into the
+ * persistent input buffer at offset 0, then free it. The DiT consumes the
+ * tensor on every exit path of the entry points below; NULL is a no-op
+ * success (no conditioning). The command buffer is always closed, even if
+ * the blit fails, so a failed handoff cannot poison later GPU work. */
+static int consume_condition_rows(h3_dit *dit, h3_gpu_tensor *input,
+                                  h3_gpu_tensor *rows, size_t elements) {
+    if (!rows) return 1;
+    if (!h3_gpu_begin(dit->gpu)) {
+        h3_gpu_tensor_free(rows);
+        return 0;
+    }
+    int ok = h3_gpu_copy(dit->gpu, input, 0, rows, 0, elements);
+    if (!h3_gpu_submit(dit->gpu)) ok = 0;
+    h3_gpu_tensor_free(rows);
+    return ok;
+}
+
+/* Free a heap layout the DiT was handed ownership of: h3_layout_free clears
+ * the contents, then the struct itself is released. NULL is a no-op. */
+static void consume_layout(h3_layout *layout) {
+    if (!layout) return;
+    h3_layout_free(layout);
+    free(layout);
+}
+
 h3_dit *h3_dit_load(h3_config *config,
                     const char *weight_directory,
                     const char *shader_source_path,
@@ -2088,24 +2346,31 @@ h3_dit *h3_dit_load(h3_config *config,
                     const h3_sigma_schedule *sigmas,
                     float spatial_rope_scale,
                     h3_layout *lup_layout,
-                    const float *condition_video_rows,
-                    size_t condition_video_elements,
-                    const float *condition_audio_rows,
-                    size_t condition_audio_elements,
+                    h3_gpu_tensor *condition_video_rows,
+                    h3_gpu_tensor *condition_audio_rows,
                     h3_dit_progress progress, void *progress_opaque,
                     char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!weight_directory || !shader_source_path || !layout || !sigmas ||
+        (config->lup_config.enabled && !lup_layout) ||
         (config->ssd_streaming != 0 && config->ssd_streaming != 1) ||
         !isfinite(spatial_rope_scale) || spatial_rope_scale <= 0.0f ||
         config->layers < H3_DIT_BLOCKS / 2 ||
         config->layers > H3_DIT_BLOCKS || config->core_reuse < 1 ||
         config->core_reuse > 6) {
+        h3_gpu_tensor_free(condition_video_rows);
+        h3_gpu_tensor_free(condition_audio_rows);
+        consume_layout(layout);
+        consume_layout(lup_layout);
         fail(error, error_size, "invalid DiT load arguments");
         return NULL;
     }
     h3_dit *dit = calloc(1, sizeof(*dit));
     if (!dit) {
+        h3_gpu_tensor_free(condition_video_rows);
+        h3_gpu_tensor_free(condition_audio_rows);
+        consume_layout(layout);
+        consume_layout(lup_layout);
         fail(error, error_size, "out of memory creating DiT model");
         return NULL;
     }
@@ -2119,7 +2384,11 @@ h3_dit *h3_dit_load(h3_config *config,
     dit->ssd_streaming = config->ssd_streaming;
     dit->spatial_rope_scale = spatial_rope_scale;
     configure_active_blocks(dit, config->layers);
+    /* The DiT owns both layouts from here on: h3_dit_free releases them on
+     * every exit path, success or failure. */
     dit->layout = layout;
+    dit->lores_layout = layout;
+    dit->lup_layout = lup_layout;
     if (!dit->layout || !validate_layout(dit, text, error, error_size) ||
         !configure_token_reduction(dit, config->token_reduction, error, error_size))
         goto failed;
@@ -2127,14 +2396,22 @@ h3_dit *h3_dit_load(h3_config *config,
         (size_t)dit->video_condition_rows * VIDEO_PATCH;
     size_t wanted_audio_condition =
         (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
-    if (condition_video_elements != wanted_video_condition ||
-        condition_audio_elements != wanted_audio_condition ||
-        (wanted_video_condition && !condition_video_rows) ||
-        (wanted_audio_condition && !condition_audio_rows)) {
-        fail(error, error_size, "condition row elements do not match the packed layout");
+    if ((wanted_video_condition == 0) != (condition_video_rows == NULL) ||
+        (wanted_audio_condition == 0) != (condition_audio_rows == NULL) ||
+        (condition_video_rows &&
+         (h3_gpu_tensor_elements(condition_video_rows) !=
+              wanted_video_condition ||
+          h3_gpu_tensor_dtype(condition_video_rows) != H3_GPU_F32)) ||
+        (condition_audio_rows &&
+         (h3_gpu_tensor_elements(condition_audio_rows) !=
+              wanted_audio_condition ||
+          h3_gpu_tensor_dtype(condition_audio_rows) != H3_GPU_F32))) {
+        fail(error, error_size,
+             "condition row tensors do not match the packed layout");
         goto failed;
     }
     dit->sigmas = *sigmas;
+    dit->lores_sigmas = *sigmas;
     dit->weights = h3_weight_store_open(weight_directory, error, error_size);
     if (!dit->weights) goto failed;
     dit->gpu = h3_gpu_create(shader_source_path, error, error_size);
@@ -2207,32 +2484,86 @@ h3_dit *h3_dit_load(h3_config *config,
 
     dit->lup = NULL;
     if (config->lup_config.enabled) {
-        const char *lup_path = h3_path_join(weight_directory, "../latent_upscaler");
-        h3_text_embedding *lup_text = malloc(sizeof(h3_text_embedding));
-        if (!lup_text || !h3_text_embedding_copy(lup_text, text)) {
+        /* The DiT owns the lup text copy; the lup context only borrows it.
+         * A copy failure used to `return 0`, leaking the dit, both layouts
+         * and the condition tensors — it now goes through the failed path.
+         * The copy stays resident for the DiT's lifetime: lup_update_dit's
+         * prepare_maps reads it and a cached-DiT re-init reuses it. */
+        dit->lup_text = malloc(sizeof(h3_text_embedding));
+        if (!dit->lup_text ||
+            !h3_text_embedding_copy(dit->lup_text, text)) {
             fail(error, error_size, "failed to copy text for latent upscaler");
-            return 0;
+            goto failed;
+        }
+        /* Durable path copy: the lup transition frees the lup object, and
+         * a cached DiT reuse re-inits the (cheap) shell from this. */
+        const char *lup_joined = h3_path_join(weight_directory,
+                                              "../latent_upscaler");
+        dit->lup_path = lup_joined ? strdup(lup_joined) : NULL;
+        if (!dit->lup_path) {
+            fail(error, error_size,
+                 "out of memory copying the latent upscaler path");
+            free((void *)lup_joined);
+            goto failed;
+        }
+        /* The hi-res LoRA set, opened when configured. A failed open
+         * degrades exactly like the lo-res loop above (break, NULL slot). */
+        for (int i = 0; i < (int)config->lup_lora_count; i++) {
+            report(progress, progress_opaque, "load lup LoRA", i,
+                   H3_MAX_LORAS);
+            dit->lup_loras[i] = h3_weight_store_open(
+                config->lup_loras[i].path, error, error_size);
+            if (!dit->lup_loras[i]) break;
+            report(progress, progress_opaque, "load lup LoRA", i + 1,
+                   H3_MAX_LORAS);
+        }
+        /* Transition LoRA policy: identical path sets mean the resident
+         * lo-res merged core survives the lup transition untouched.
+         * Strengths are dead config until P5 — include them then. */
+        dit->lup_loras_differ = config->lora_count != config->lup_lora_count;
+        if (!dit->lup_loras_differ) {
+            for (size_t i = 0; i < config->lora_count; i++) {
+                const char *a = config->loras[i].path ?
+                    config->loras[i].path : "";
+                const char *b = config->lup_loras[i].path ?
+                    config->lup_loras[i].path : "";
+                if (strcmp(a, b)) {
+                    dit->lup_loras_differ = 1;
+                    break;
+                }
+            }
         }
         lup_progress lup_state = {progress, progress_opaque};
-        dit->lup = h3_lup_init(lup_path,
-                               &config->lup_config, lup_layout, lup_text,
+        /* h3_lup_init takes ownership of the joined path; the DiT keeps
+         * its own copy for re-inits. */
+        dit->lup = h3_lup_init(lup_joined,
+                               &config->lup_config, lup_layout, dit->lup_text,
                                lup_init_report, &lup_state,
                                error, error_size);
-        if (!dit->lup) goto failed;
+        if (!dit->lup) {
+            /* Init failed: nobody took ownership of the joined path. */
+            free((void *)lup_joined);
+            goto failed;
+        }
     }
 
-    if ((wanted_video_condition && !h3_gpu_tensor_write_range(
-             dit->video_input, 0, condition_video_rows,
-             wanted_video_condition)) ||
-        (wanted_audio_condition && !h3_gpu_tensor_write_range(
-             dit->audio_input, 0, condition_audio_rows,
-             wanted_audio_condition))) {
+    int video_handoff = consume_condition_rows(
+        dit, dit->video_input, condition_video_rows, wanted_video_condition);
+    condition_video_rows = NULL;
+    int audio_handoff = consume_condition_rows(
+        dit, dit->audio_input, condition_audio_rows, wanted_audio_condition);
+    condition_audio_rows = NULL;
+    if (!video_handoff || !audio_handoff) {
         fail(error, error_size, "cannot write persistent DiT condition rows");
         goto failed;
     }
     h3_gpu_profile_mark(dit->gpu, "load");
     return dit;
 failed:
+    /* Condition tensors are consumed on every exit path; the handoff block
+     * NULLs them as soon as consume_condition_rows has freed them. */
+    h3_gpu_tensor_free(condition_video_rows);
+    h3_gpu_tensor_free(condition_audio_rows);
     h3_dit_free(dit);
     return NULL;
 }
@@ -2895,32 +3226,132 @@ size_t h3_dit_audio_elements(const h3_dit *dit) {
 }
 
 // TODO: dit cache is currently not compatible with lup, dit will need to be reloaded before/after each hi-res pass
+/* Restore canonical lo-res serving state after a lup transition mutated the
+ * prepared DiT (hi-res layout, upscaler sigmas, hi-res schedule/rope/maps/
+ * activations). Mirrors h3_dit_load's prepare sequence minus weights, GPU,
+ * core and text refinement: core weights are layout-independent and stay
+ * resident unless the transition swapped the LoRA stores in (swapped back +
+ * reloaded here) or SSD streaming demands a re-prime, and refined_text
+ * belongs to the same conditioning as the prepared cache key, so it stays
+ * valid. The caller must pass this run's live text embedding —
+ * prepare_maps rebuilds the modulation row maps from its tags — and a cache
+ * hit guarantees its tokens match the load-time text.
+ * video_input/audio_input and the final-head buffers are re-sized by
+ * allocate_activations for the restored geometry; the caller hands fresh
+ * condition rows over afterwards. */
+static int restore_lores_state(h3_dit *dit, const h3_text_embedding *text,
+                               char *error, size_t error_size) {
+    if (!text || !text->values) {
+        fail(error, error_size,
+             "cannot restore the prepared DiT without its text embedding");
+        return 0;
+    }
+    /* If the lup transition swapped the hi-res LoRA stores in, swap them
+     * back and reload the core with the lo-res set — the one case that
+     * needs a core reload on restore (SSD streaming re-primes too). The
+     * swap must precede the precompute, which merges dit->loras. */
+    int reload_core = dit->ssd_streaming;
+    if (dit->lup_loras_active) {
+        for (int i = 0; i < H3_MAX_LORAS; i++) {
+            h3_weight_store *tmp = dit->loras[i];
+            dit->loras[i] = dit->lup_loras[i];
+            dit->lup_loras[i] = tmp;
+        }
+        dit->lup_loras_active = 0;
+        reload_core = 1;
+    } else if (dit->lup_loras_differ) {
+        /* An upscale-only abort freed the core before any swap could
+         * happen (lup_update_dit never ran), so active is still 0: reload
+         * with the untouched lo-res set. A completed differing transition
+         * always leaves active set, so this cannot double-load. */
+        reload_core = 1;
+    }
+    /* Free the hi-res derived state. Core stays resident unless the swap
+     * above or SSD streaming demands a reload; previous velocities are
+     * re-prepared at denoise entry when reuse > 1. */
+    free_rope(dit);
+    free_maps(dit);
+    free_projection_maps(dit);
+    free_token_reduction_maps(dit);
+    free_previous_velocities(dit);
+    free_activations(dit);
+    h3_dit_schedule_free(&dit->schedule);
+    dit->layout = dit->lores_layout;
+    dit->sigmas = dit->lores_sigmas;
+    if (!dit->layout ||
+        !validate_layout(dit, text, error, error_size) ||
+        !configure_token_reduction(dit, dit->token_reduction,
+                                   error, error_size)) {
+        fail(error, error_size, "cannot restore the prepared DiT layout");
+        return 0;
+    }
+    schedule_progress schedule_state = {NULL, NULL};
+    dit->schedule = h3_dit_schedule_precompute(
+        dit->gpu, dit->weights, dit->loras, &dit->sigmas,
+        dit->video_condition_rows != 0, dit->audio_condition_rows != 0,
+        schedule_report, &schedule_state, error, error_size);
+    if (dit->schedule) {
+        configure_gate_ranked_blocks(dit);
+        h3_dit_schedule_prune(dit->schedule, dit->block_active, H3_DIT_BLOCKS);
+    }
+    if (reload_core) free_core(dit);
+    if (!dit->schedule ||
+        !prepare_rope(dit, error, error_size) ||
+        !prepare_maps(dit, text, error, error_size) ||
+        !prepare_projection_maps(dit, error, error_size) ||
+        !prepare_token_reduction_maps(dit, error, error_size) ||
+        (reload_core && !load_core(dit, NULL, NULL, error, error_size)) ||
+        !allocate_activations(dit, error, error_size)) {
+        fail(error, error_size, "cannot restore the prepared DiT");
+        return 0;
+    }
+    dit->needs_restore = 0;
+    return 1;
+}
+
 int h3_dit_reset_run(h3_dit *dit,
-                     const float *condition_video_rows,
-                     size_t condition_video_elements,
-                     const float *condition_audio_rows,
-                     size_t condition_audio_elements,
+                     const h3_text_embedding *text,
+                     h3_gpu_tensor *condition_video_rows,
+                     h3_gpu_tensor *condition_audio_rows,
                      char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
     if (!dit) {
+        h3_gpu_tensor_free(condition_video_rows);
+        h3_gpu_tensor_free(condition_audio_rows);
         fail(error, error_size, "prepared DiT is absent");
+        return 0;
+    }
+    /* A lup transition left the DiT in hi-res state; restore canonical
+     * lo-res serving state before validating fresh condition rows against
+     * it (the row counts come from the layout). */
+    if (dit->needs_restore &&
+        !restore_lores_state(dit, text, error, error_size)) {
+        h3_gpu_tensor_free(condition_video_rows);
+        h3_gpu_tensor_free(condition_audio_rows);
         return 0;
     }
     size_t wanted_video =
         (size_t)dit->video_condition_rows * VIDEO_PATCH;
     size_t wanted_audio =
         (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
-    if (condition_video_elements != wanted_video ||
-        condition_audio_elements != wanted_audio ||
-        (wanted_video && !condition_video_rows) ||
-        (wanted_audio && !condition_audio_rows)) {
+    if ((wanted_video == 0) != (condition_video_rows == NULL) ||
+        (wanted_audio == 0) != (condition_audio_rows == NULL) ||
+        (condition_video_rows &&
+         (h3_gpu_tensor_elements(condition_video_rows) != wanted_video ||
+          h3_gpu_tensor_dtype(condition_video_rows) != H3_GPU_F32)) ||
+        (condition_audio_rows &&
+         (h3_gpu_tensor_elements(condition_audio_rows) != wanted_audio ||
+          h3_gpu_tensor_dtype(condition_audio_rows) != H3_GPU_F32))) {
+        h3_gpu_tensor_free(condition_video_rows);
+        h3_gpu_tensor_free(condition_audio_rows);
         fail(error, error_size, "prepared DiT condition rows do not match");
         return 0;
     }
-    if ((wanted_video && !h3_gpu_tensor_write_range(
-             dit->video_input, 0, condition_video_rows, wanted_video)) ||
-        (wanted_audio && !h3_gpu_tensor_write_range(
-             dit->audio_input, 0, condition_audio_rows, wanted_audio))) {
+    int video_handoff = consume_condition_rows(
+        dit, dit->video_input, condition_video_rows, wanted_video);
+    int audio_handoff = consume_condition_rows(
+        dit, dit->audio_input, condition_audio_rows, wanted_audio);
+    if (!video_handoff || !audio_handoff) {
         fail(error, error_size, "cannot refresh prepared DiT conditions");
         return 0;
     }
@@ -2996,6 +3427,44 @@ static unsigned gpu_sampler_window(void) {
         ? (unsigned)parsed : 1;
 }
 
+/* Re-creates the cheap lup shell on a cached DiT reused after a lup
+ * transition (the transition frees the lup object). The weights themselves
+ * load at the transition. The context points at THIS run's config and the
+ * DiT-owned layout/text; a config borrowed from the run that loaded this
+ * DiT may be long gone, so re-point it when the shell exists. */
+static int lup_ensure_shell(h3_dit *dit, h3_config *config,
+                            h3_dit_progress progress, void *progress_opaque,
+                            char *error, size_t error_size) {
+    if (!config->lup_config.enabled) return 1;
+    if (dit->lup) {
+        h3_lup_get_context(dit->lup)->config = &config->lup_config;
+        return 1;
+    }
+    if (!dit->lup_path) {
+        fail(error, error_size,
+             "latent upscaler unavailable: missing upscaler path");
+        return 0;
+    }
+    char *lup_init_path = strdup(dit->lup_path);
+    if (!lup_init_path) {
+        fail(error, error_size,
+             "out of memory copying the latent upscaler path");
+        return 0;
+    }
+    lup_progress lup_state = {progress, progress_opaque};
+    /* h3_lup_init only fails on allocation and does not take ownership
+     * of the path on failure. */
+    dit->lup = h3_lup_init(lup_init_path, &config->lup_config,
+                           dit->lup_layout, dit->lup_text,
+                           lup_init_report, &lup_state,
+                           error, error_size);
+    if (!dit->lup) {
+        free(lup_init_path);
+        return 0;
+    }
+    return 1;
+}
+
 // TODO: Integrate denoise_euler_gpu into h3_dit_denoise_euler. ...
 // ... Favor ping-ponging to reduce rampant allocating
 int h3_dit_denoise(h3_dit *dit, h3_config *config,
@@ -3015,6 +3484,9 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
         fail(error, error_size, "invalid denoise parameters");
         return 0;
     }
+    if (!lup_ensure_shell(dit, config, progress, progress_opaque,
+                          error, error_size))
+        return 0;
 
 #define OP(call, label) do {                                                    \
     if (!gpu_op(dit, (call), error, error_size, label)) { ok = 0; goto end; }   \
@@ -3043,6 +3515,8 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     h3_gpu_tensor *audio_latent = h3_gpu_tensor_new(dit->gpu, audio_count, H3_GPU_F32);
     h3_gpu_tensor *x0_scratch = preview && config->preview_mode == H3_PREVIEW_ESTIMATE
         ? h3_gpu_tensor_new(dit->gpu, video_count, H3_GPU_F32) : NULL;
+    /* Saved lo-res condition rows for the lup transition (P4d). */
+    h3_gpu_tensor *saved_video = NULL, *saved_audio = NULL;
     if (!video_latent || !audio_latent ||
         (preview && config->preview_mode == H3_PREVIEW_ESTIMATE && !x0_scratch)) {
         fail(error, error_size, "out of memory allocating latent/row tensors");
@@ -3111,6 +3585,8 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     int previous_evaluated = -1;
     unsigned pending_evaluations = 0;
     int command_active = 0;
+    int upscale_only_done = 0;
+    int hiress_skipped = 0;
     for (int step_i = 0, step = 0; step_i < steps && ok; step++, step_i++) {
         report(progress, progress_opaque, "denoise", step_i, steps);
 
@@ -3221,6 +3697,11 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
             h3_lup_context *context = h3_lup_get_context(dit->lup);
             int steps_hires = context->config->steps;
             int steps_lores = steps - steps_hires;
+            /* denoise<=0 or no hi-res steps: the upscaled latent is the
+             * final output — skip the hi-res pass entirely (upscale-only).
+             * Computed here because the lup context dies below. */
+            int upscale_only = steps_hires <= 0 ||
+                               context->config->denoise <= 0.0f;
             if ((step_i + 1) == steps_lores) {
                 // TODO: Figure out all this command splitting, I'm thinking one command per step, one per lup
                 if (command_active) {
@@ -3229,6 +3710,17 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
                     command_active = 0;
                 }
                 report(progress, progress_opaque, "denoise", step_i + 1, steps);
+                /* Save the condition rows before lup_free_dit releases the
+                 * input buffers: FL2VA anchor rows scale with the spatial
+                 * geometry and must be migrated into the hi-res buffers
+                 * after the layout swap (P4d). Upscale-only runs never
+                 * migrate, so skip the copies there. */
+                if (!upscale_only) {
+                    ok = lup_save_condition_rows(dit, &saved_video,
+                                                 &saved_audio,
+                                                 error, error_size);
+                    if (!ok) goto end;
+                }
                 // Unpatchify
                 OP(h3_gpu_begin(gpu),
                     "denoise lup input begin");
@@ -3240,8 +3732,9 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
                 //    "denoise lup input unpack audio");
                 OP(h3_gpu_submit(gpu),
                     "denoise lup input submit");
-                // Free old DiT activations
-                lup_free_dit(dit);
+                // Free old DiT activations (core stays when the LoRA set
+                // is unchanged and streaming is off)
+                lup_free_dit(dit, !lup_transition_reloads_core(dit));
                 // LUP
                 lup_progress lup_state = {progress, progress_opaque};
                 // LUP Load
@@ -3267,14 +3760,44 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
                 // Free Latent Upscaler
                 h3_lup_free(dit->lup);
                 dit->lup = NULL;
-                // Break if hi-res pass is disabled
-                if (!ok || steps_hires <= 0) break;
+                if (!ok) break;
+                if (upscale_only) {
+                    /* lup_free_dit already released the derived state and
+                     * the lup object is gone; flag the lazy restore so a
+                     * cached reuse rebuilds canonical lo-res state. */
+                    dit->needs_restore = 1;
+                    upscale_only_done = 1;
+                    hiress_skipped = steps_hires;
+                    break;
+                }
                 // Update DiT
-                ok = lup_update_dit(dit, &context_retained, video_latent, audio_latent, progress, progress_opaque, error, error_size);
+                ok = lup_update_dit(dit, &context_retained, video_latent, audio_latent, (uint64_t)config->seed, progress, progress_opaque, error, error_size);
                 if (!ok) {
                     fail(error, error_size, "latent upscaler update failed");
                     break;
                 }
+                /* Migrate the saved condition rows into the fresh hi-res
+                 * input buffers, then recompute the row offsets from the
+                 * updated condition-row counts (R5). */
+                ok = lup_migrate_condition_rows(dit, saved_video, saved_audio,
+                                                error, error_size);
+                free_tensor(&saved_video);
+                free_tensor(&saved_audio);
+                if (!ok) break;
+                size_t new_video_offset =
+                    (size_t)dit->video_condition_rows * VIDEO_PATCH;
+                size_t new_video_count =
+                    (size_t)dit->video_rows * VIDEO_PATCH;
+                size_t new_audio_offset =
+                    (size_t)dit->audio_condition_rows * AUDIO_CHANNELS;
+                if (new_video_offset > UINT32_MAX - new_video_count ||
+                    new_audio_offset > UINT32_MAX - audio_count) {
+                    fail(error, error_size,
+                         "hi-res latent size too large or offset out of bounds");
+                    break;
+                }
+                video_offset = new_video_offset;
+                audio_offset = new_audio_offset;
                 //printf("\nvideo_offset %d\n", video_offset);
                 //printf("\naudio_offset %d\n", audio_offset);
                 //fflush(stdout);
@@ -3324,20 +3847,27 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     if (command_active)
         OP(h3_gpu_submit(gpu),
             "denoise step submit");
-    report(progress, progress_opaque, "denoise", steps, steps);
+    int done_steps = steps - hiress_skipped;
+    report(progress, progress_opaque, "denoise", done_steps, done_steps);
 
-    // Unpatchify video and unpack audio
-    OP(h3_gpu_begin(gpu),
-        "denoise output begin");
-    OP(h3_gpu_unpatchify(gpu, video_latent, dit->video_input, video_offset, dit->latent_t, dit->latent_h, dit->latent_w),
-        "denoise output unpatchify");
-    // Leave audio packed for audio vae
-    OP(h3_gpu_copy(gpu, audio_latent, 0, dit->audio_input, audio_offset, audio_count),
-        "denoise output copy audio");
-    //OP(h3_gpu_unpack_audio(gpu, audio_latent, dit->audio_input, audio_offset, dit->audio_t),
-    //    "denoise output unpack audio");
-    OP(h3_gpu_submit(gpu),
-        "denoise output submit");
+    /* Upscale-only runs stop right after the lup pass: video_latent already
+     * holds the final hi-res tensor and audio_latent the packed audio state
+     * copied in at the transition. The output re-sync below would read
+     * dit->video_input, which lup_free_dit released. */
+    if (!upscale_only_done) {
+        // Unpatchify video and unpack audio
+        OP(h3_gpu_begin(gpu),
+            "denoise output begin");
+        OP(h3_gpu_unpatchify(gpu, video_latent, dit->video_input, video_offset, dit->latent_t, dit->latent_h, dit->latent_w),
+            "denoise output unpatchify");
+        // Leave audio packed for audio vae
+        OP(h3_gpu_copy(gpu, audio_latent, 0, dit->audio_input, audio_offset, audio_count),
+            "denoise output copy audio");
+        //OP(h3_gpu_unpack_audio(gpu, audio_latent, dit->audio_input, audio_offset, dit->audio_t),
+        //    "denoise output unpack audio");
+        OP(h3_gpu_submit(gpu),
+            "denoise output submit");
+    }
 
     // Output latents
     *video_out = video_latent;
@@ -3353,6 +3883,8 @@ end:
 success:
 #undef OP
     free_tensor(&x0_scratch);
+    free_tensor(&saved_video);
+    free_tensor(&saved_audio);
     if (!ok) return 0;
 
     report(progress, progress_opaque, "denoise", dit->sigmas.steps, dit->sigmas.steps);
@@ -3374,6 +3906,9 @@ int h3_dit_denoise_euler(h3_dit *dit, h3_config *config,
         fail(error, error_size, "invalid Euler denoising arguments");
         return 0;
     }
+    if (!lup_ensure_shell(dit, config, progress, progress_opaque,
+                          error, error_size))
+        return 0;
     // Create video/audio float tensors
     size_t video_count = h3_dit_video_elements(dit);
     size_t audio_count = h3_dit_audio_elements(dit);
@@ -3510,8 +4045,9 @@ int h3_dit_denoise_euler(h3_dit *dit, h3_config *config,
             int steps_lores = steps - steps_hires;
             if ((step_i + 1) == steps_lores) {
                 report(progress, progress_opaque, "denoise", step_i + 1, steps);
-                // Free old DiT activations
-                lup_free_dit(dit);
+                // Free old DiT activations (core stays when the LoRA set
+                // is unchanged and streaming is off)
+                lup_free_dit(dit, !lup_transition_reloads_core(dit));
                 // LUP
                 lup_progress lup_state = {progress, progress_opaque};
                 // LUP Load
@@ -3612,6 +4148,29 @@ void h3_dit_free(h3_dit *dit) {
                     100.0 * (double)routed / (double)slots);
     }
     h3_sol_gpu_pass_free(dit->sol);
+    /* Lup lifecycle: the upscaler borrows the owned layout/text pointers,
+     * so free it before those copies. Layouts are owned: lores_layout
+     * aliases layout until a lup transition swaps dit->layout to
+     * lup_layout; dedup by pointer so each layout frees exactly once. */
+    h3_lup_free(dit->lup);
+    dit->lup = NULL;
+    if (dit->lup_text) {
+        h3_text_embedding_free(dit->lup_text);
+        free(dit->lup_text);
+        dit->lup_text = NULL;
+    }
+    free(dit->lup_path);
+    /* The transition swap exchanges pointers between loras[] and
+     * lup_loras[]; freeing both arrays releases every store once. */
+    for (int index = 0; index < H3_MAX_LORAS; index++) {
+        h3_weight_store_free(dit->loras[index]);
+        h3_weight_store_free(dit->lup_loras[index]);
+    }
+    consume_layout(dit->layout);
+    if (dit->lores_layout != dit->layout) consume_layout(dit->lores_layout);
+    if (dit->lup_layout != dit->layout &&
+        dit->lup_layout != dit->lores_layout)
+        consume_layout(dit->lup_layout);
     free_tensor(&dit->refined_text);
     if (dit->ssd_streaming && getenv("H3_PROFILE")) {
         double gib = (double)dit->stream_bytes / (1024.0 * 1024.0 * 1024.0);

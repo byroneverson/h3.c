@@ -478,11 +478,11 @@ int h3_layout_build(const h3_layout_spec *spec, h3_layout *layout,
 
     layout->img_target_rows = video_rows;
     layout->audio_target_rows = audio_rows;
-    layout->signature[0] = spec->text_len;
-    layout->signature[1] = spec->latent_t;
-    layout->signature[2] = spec->latent_h;
-    layout->signature[3] = spec->latent_w;
-    layout->signature[4] = spec->audio_t;
+    layout->text_len = spec->text_len;
+    layout->latent_t = spec->latent_t;
+    layout->latent_h = spec->latent_h;
+    layout->latent_w = spec->latent_w;
+    layout->audio_t = spec->audio_t;
     free(frame);
     free(w_axis);
     return 1;

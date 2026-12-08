@@ -54,7 +54,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"first-frame", @"last-frame", @"ref-image-size", @"frames-dir",
             @"references",
             @"show", @"zoom", @"preview-frames", @"preview-mode", @"preview-denoise",
-            @"text-enc-size", @"use-f16-dit", @"loras",
+            @"text-enc-size", @"use-f16-dit", @"loras", @"lup-loras",
             @"lup-enabled", @"lup-scale", @"lup-denoise", @"lup-steps",
             @"lup-shift", @"lup-start-offset",
             @"token-reduction", @"ssd-streaming", @"use-int8-row-fc2", @"use-reference-rope",
@@ -308,6 +308,45 @@ h3_config *h3_config_load(const char *filepath) {
             }
         }
 
+        // Parse the optional hi-res-only LoRA set ("lup-loras")
+        NSArray *lupLoraArray = dict[@"lup-loras"];
+        if (lupLoraArray) {
+            if (![lupLoraArray isKindOfClass:[NSArray class]]) {
+                fprintf(stderr, "Config Error: 'lup-loras' must be an array.\n");
+                hasError = YES;
+            } else {
+                NSUInteger count = lupLoraArray.count;
+                if (count > H3_MAX_LORAS) {
+                    fprintf(stderr, "Config Error: Too many lup loras (%lu). Maximum allowed is %d.\n", (unsigned long)count, H3_MAX_LORAS);
+                    count = H3_MAX_LORAS;
+                }
+                if (count > 0) {
+                    config->lup_loras = (h3_lora *)calloc(count, sizeof(h3_lora));
+                    config->lup_lora_count = count;
+                    for (size_t i = 0; i < count; i++) {
+                        NSDictionary *loraDict = lupLoraArray[i];
+                        if (![loraDict isKindOfClass:[NSDictionary class]]) {
+                            fprintf(stderr, "Config Error: Lup lora item at index %zu must be an object.\n", i);
+                            hasError = YES;
+                            continue;
+                        }
+                        NSString *pathStr = loraDict[@"path"];
+                        if (![pathStr isKindOfClass:[NSString class]]) {
+                            fprintf(stderr, "Config Error: Lup lora at index %zu requires string 'path'.\n", i);
+                            hasError = YES;
+                            continue;
+                        }
+                        config->lup_loras[i].path = strdup([pathStr UTF8String]);
+                        config->lup_loras[i].strength = 1.0f;
+                        id strengthVal = loraDict[@"strength"];
+                        if ([strengthVal isKindOfClass:[NSNumber class]]) {
+                            config->lup_loras[i].strength = [strengthVal floatValue];
+                        }
+                    }
+                }
+            }
+        }
+
         PARSE_BOOL(@"lup-enabled", config->lup_config.enabled);
         PARSE_FLOAT(@"lup-scale", config->lup_config.scale);
         PARSE_FLOAT(@"lup-denoise", config->lup_config.denoise);
@@ -392,6 +431,13 @@ void h3_config_free(h3_config *config) {
             free(config->loras[i].path);
         }
         free(config->loras);
+    }
+
+    if (config->lup_loras) {
+        for (size_t i = 0; i < config->lup_lora_count; i++) {
+            free(config->lup_loras[i].path);
+        }
+        free(config->lup_loras);
     }
 
     free(config);

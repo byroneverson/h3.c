@@ -8,6 +8,7 @@
 #include "h3_ffmpeg.h"
 #include "h3_metal.h"
 #include "h3_multimodal.h"
+#include "h3_references.h"
 #include "h3_safetensors.h"
 #include "h3_text_encoder.h"
 #include "h3_tokenizer.h"
@@ -184,8 +185,20 @@ h3_ctx *h3_load_dir(const char *model_dir) {
 void h3_free(h3_ctx *ctx) {
     if (!ctx) return;
     h3_cache_free(ctx);
+    h3_gpu_free(ctx->gpu);
     free(ctx->model_dir);
     free(ctx);
+}
+
+/* The context's host-glue GPU, created on first use. Every h3_gpu shares
+ * the system default Metal device, so tensors wrapped here can be
+ * transferred to any other module's GPU (see h3_gpu_tensor_transfer). */
+static h3_gpu *h3_ctx_gpu(h3_ctx *ctx, char *error, size_t error_size) {
+    if (!ctx->gpu) {
+        ctx->gpu = h3_gpu_create("h3_shaders.metal", error, error_size);
+        if (!ctx->gpu) return NULL;
+    }
+    return ctx->gpu;
 }
 
 const char *h3_last_error(const h3_ctx *ctx) {
@@ -484,16 +497,6 @@ static void h3_audio_vae_progress_bridge(int completed, int total,
     h3_progress_emit(opaque, "audio vae", completed, total);
 }
 
-static void h3_audio_encoder_progress_bridge(int completed, int total,
-                                             void *opaque) {
-    h3_progress_emit(opaque, "audio vae encoder", completed, total);
-}
-
-static void h3_video_encoder_progress_bridge(int completed, int total,
-                                             void *opaque) {
-    h3_progress_emit(opaque, "video vae encoder", completed, total);
-}
-
 static h3_video_vae_decoder *acquire_video_decoder(
         h3_ctx *ctx, const char *key,
         const char *weight_directory,
@@ -529,8 +532,13 @@ static h3_video_vae_decoder *acquire_video_decoder(
     return decoder;
 }
 
-static void h3_vision_progress_bridge(int completed, int total, void *opaque) {
-    h3_progress_emit(opaque, "Qwen vision", completed, total);
+/* Reference-intake progress: mirrors the phase names the h3_references
+ * module emits and reports the cancellation state back to it. */
+static int h3_references_progress_bridge(const char *phase, int completed,
+                                         int total, void *opaque) {
+    h3_generation_progress *state = opaque;
+    h3_progress_emit(state, phase, completed, total);
+    return state->cancelled;
 }
 
 static uint8_t *h3_rgb_f32_to_u8(const float *rgb, size_t count) {
@@ -645,30 +653,6 @@ static int deliver_denoise_preview(int completed_steps, int total_steps,
     return 0;
 }
 
-/* Qwen consumes reference video as time-major two-frame blocks, while the
- * visual VAE and media boundary retain channel-major [3,T,H,W]. */
-static float *h3_extract_vision_pair(const float *pixels, int frames,
-                                     int height, int width,
-                                     int first, int second) {
-    if (!pixels || frames < 1 || height < 1 || width < 1 || first < 0 ||
-        second < 0 || first >= frames || second >= frames) return NULL;
-    size_t area = (size_t)height * (size_t)width;
-    if (area > SIZE_MAX / 6 || 6 * area > SIZE_MAX / sizeof(float)) return NULL;
-    float *pair = malloc(6 * area * sizeof(*pair));
-    if (!pair) return NULL;
-    const int times[2] = {first, second};
-    for (int time = 0; time < 2; time++)
-        for (int channel = 0; channel < 3; channel++) {
-            size_t source = ((size_t)channel * (size_t)frames +
-                             (size_t)times[time]) * area;
-            size_t destination = ((size_t)time * 3 +
-                                  (size_t)channel) * area;
-            memcpy(pair + destination, pixels + source,
-                   area * sizeof(*pair));
-        }
-    return pair;
-}
-
 h3_result *h3_generate(h3_ctx *ctx,
                        h3_config *config,
                        h3_frame_callback on_frame,
@@ -705,20 +689,8 @@ h3_result *h3_generate(h3_ctx *ctx,
     h3_tokenizer *tokenizer = NULL;
     uint32_t *ids = NULL;
     size_t token_count = 0;
-    size_t visual_capacity = ref2va ? config->reference_count :
-        (size_t)(config->first_frame != NULL) +
-        (size_t)(config->last_frame != NULL);
-    size_t visual_count = 0;
-    float **condition_pixels = NULL;
-    int *condition_widths = NULL;
-    int *condition_heights = NULL;
-    int *condition_frames = NULL;
-    size_t *visual_reference_indices = NULL;
-    size_t *reference_visual_indices = NULL;
-    h3_vision_output *vision_outputs = NULL;
-    size_t vision_output_count = 0;
-    h3_reference_presentation *presentations = NULL;
-    double **presentation_timestamps = NULL;
+    h3_references_result refs = {0};
+    int layout_references_owned = 0;
     h3_layout_ref *layout_references = NULL;
     int keyframes[2] = {0, 0};
     size_t keyframe_count = 0;
@@ -730,12 +702,20 @@ h3_result *h3_generate(h3_ctx *ctx,
     memset(&text, 0, sizeof(text));
     h3_layout *layout = NULL;
     h3_layout *lup_layout = NULL;
+    /* Hi-res geometry after a lup pass. Captured while lup_layout is still
+     * alive: the DiT-load miss path consumes that layout, and the
+     * post-denoise decoder key needs the geometry it describes. */
+    int lup_latent_h = 0;
+    int lup_latent_w = 0;
     h3_dit *dit = NULL;
     h3_video_vae_decoder *video_vae_decoder = NULL;
     h3_live_preview live_preview;
     memset(&live_preview, 0, sizeof(live_preview));
     h3_gpu_tensor *video_latent = NULL;
     h3_gpu_tensor *audio_latent = NULL;
+    /* Condition-row tensors for the DiT handoff; see the DiT Load section. */
+    h3_gpu_tensor *handoff_video = NULL;
+    h3_gpu_tensor *handoff_audio = NULL;
     h3_video_frames frames;
     memset(&frames, 0, sizeof(frames));
     h3_audio_waveform waveform;
@@ -745,6 +725,7 @@ h3_result *h3_generate(h3_ctx *ctx,
     char *conditioning_key = NULL;
     char *prepared_key = NULL;
     char *decoder_key = NULL;
+    char *final_decoder_key = NULL;
     int conditioning_hit = 0;
     int conditioned = 0;
     int dit_is_cached = 0;
@@ -789,13 +770,9 @@ h3_result *h3_generate(h3_ctx *ctx,
         goto cleanup;
     }
     decoder_key = decoder_cache_key.text;
-    if (ctx->cache_enabled && ctx->video_decoder &&
-        (!ctx->video_decoder_key || strcmp(ctx->video_decoder_key, decoder_key))) {
-        h3_video_vae_decoder_free(ctx->video_decoder);
-        ctx->video_decoder = NULL;
-        free(ctx->video_decoder_key);
-        ctx->video_decoder_key = NULL;
-    }
+    // NOTE: no early decoder eviction here. The decoder that ends up resident
+    // is keyed by the geometry actually decoded (hi-res after a lup pass), so
+    // acquire_video_decoder() performs the only correct mismatch eviction.
     if (ctx->cache_enabled && ctx->dit &&
         (!ctx->dit_key || strcmp(ctx->dit_key, prepared_key))) {
         h3_dit_free(ctx->dit);
@@ -816,6 +793,9 @@ h3_result *h3_generate(h3_ctx *ctx,
             h3_set_error(ctx, "cannot restore cached conditioning");
             goto cleanup;
         }
+        /* The conditioning cache hands back its own heap copy of the
+         * references; h3_generate owns and frees it on this path. */
+        layout_references_owned = 1;
         if (!ref2va) {
             if (config->first_frame) keyframes[keyframe_count++] = 0;
             if (config->last_frame)
@@ -823,35 +803,6 @@ h3_result *h3_generate(h3_ctx *ctx,
         }
         fprintf(stderr, "h3: conditioning cache hit\n");
     } else {
-        if (visual_capacity) {
-            condition_pixels = calloc(visual_capacity, sizeof(*condition_pixels));
-            condition_widths = calloc(visual_capacity, sizeof(*condition_widths));
-            condition_heights = calloc(visual_capacity, sizeof(*condition_heights));
-            condition_frames = calloc(visual_capacity, sizeof(*condition_frames));
-            visual_reference_indices = calloc(
-                visual_capacity, sizeof(*visual_reference_indices));
-            reference_visual_indices = malloc(
-                config->reference_count * sizeof(*reference_visual_indices));
-            if (reference_visual_indices)
-                for (size_t index = 0; index < config->reference_count; index++)
-                    reference_visual_indices[index] = SIZE_MAX;
-            if (ref2va) {
-                layout_references = calloc(visual_capacity,
-                                           sizeof(*layout_references));
-                presentations = calloc(config->reference_count,
-                                       sizeof(*presentations));
-                presentation_timestamps = calloc(
-                    config->reference_count, sizeof(*presentation_timestamps));
-            }
-            if (!condition_pixels || !condition_widths || !condition_heights ||
-                !condition_frames || !visual_reference_indices ||
-                !reference_visual_indices ||
-                (ref2va && (!layout_references || !presentations ||
-                            !presentation_timestamps))) {
-                h3_set_error(ctx, "out of memory preparing visual references");
-                goto cleanup;
-            }
-        }
         h3_progress_emit(&progress, "tokenizer", 0, 1);
         tokenizer = h3_tokenizer_load(tokenizer_path, detail, sizeof(detail));
         if (!tokenizer) {
@@ -860,388 +811,68 @@ h3_result *h3_generate(h3_ctx *ctx,
         }
         h3_progress_emit(&progress, "tokenizer", 1, 1);
         if (progress.cancelled) goto cleanup;
-        if (ref2va) {
-            for (size_t index = 0; index < config->reference_count; index++) {
-                const h3_reference *reference = &config->references[index];
-                if (reference->kind == H3_REFERENCE_AUDIO) {
-                    presentations[index].kind = H3_PRESENTATION_AUDIO;
-                    layout_references[index] = (h3_layout_ref){
-                        H3_LAYOUT_REF_AUDIO, 0, 0, 0, 0};
-                    continue;
-                }
-                int source_width, source_height, media_width, media_height;
-                if (!h3_ffprobe_visual_size(reference->path,
-                                            &source_width, &source_height,
-                                            detail, sizeof(detail))) {
-                    h3_set_error(ctx, "%s", detail);
-                    goto cleanup;
-                }
-                if (reference->kind == H3_REFERENCE_IMAGE) {
-                    if (!h3_reference_image_canvas(
-                            source_width, source_height,
-                            render_width, render_height,
-                            config->reference_image_size == H3_REFERENCE_IMAGE_MAX ?
-                            2048 : 0, &media_width, &media_height)) {
-                        h3_set_error(ctx,
-                            "cannot resolve reference image %zu canvas", index + 1);
-                        goto cleanup;
-                    }
-                    if (!h3_ffmpeg_read_image_f32(
-                            reference->path, media_width, media_height,
-                            H3_IMAGE_FIT_STRETCH, &condition_pixels[visual_count],
-                            detail, sizeof(detail))) {
-                        h3_set_error(ctx, "%s", detail);
-                        goto cleanup;
-                    }
-                    condition_frames[visual_count] = 1;
-                    presentations[index].kind = H3_PRESENTATION_IMAGE;
-                    presentations[index].vision_count = 1;
-                    vision_output_count++;
-                } else {
-                    if (!h3_reference_video_canvas(
-                            source_width, source_height,
-                            &media_width, &media_height)) {
-                        h3_set_error(ctx,
-                            "cannot resolve reference video %zu canvas", index + 1);
-                        goto cleanup;
-                    }
-                    if (!h3_ffmpeg_read_video_f32(
-                            reference->path, media_width, media_height,
-                            temporal.frame_count, &condition_pixels[visual_count],
-                            &condition_frames[visual_count],
-                            detail, sizeof(detail))) {
-                        h3_set_error(ctx, "%s", detail);
-                        goto cleanup;
-                    }
-                    size_t samples = ((size_t)condition_frames[visual_count] + 11) / 12;
-                    size_t blocks = (samples + 1) / 2;
-                    if (vision_output_count > SIZE_MAX - blocks) {
-                        h3_set_error(ctx, "reference video vision count overflows");
-                        goto cleanup;
-                    }
-                    presentation_timestamps[index] = malloc(
-                        blocks * sizeof(*presentation_timestamps[index]));
-                    if (!presentation_timestamps[index]) {
-                        h3_set_error(ctx,
-                            "out of memory allocating reference video timestamps");
-                        goto cleanup;
-                    }
-                    for (size_t block = 0; block < blocks; block++) {
-                        size_t first = 2 * block;
-                        size_t second = first + 1 < samples ? first + 1 : first;
-                        presentation_timestamps[index][block] =
-                            ((double)first + (double)second) / 4.0;
-                    }
-                    presentations[index].kind = H3_PRESENTATION_VIDEO;
-                    presentations[index].vision_count = blocks;
-                    presentations[index].timestamps = presentation_timestamps[index];
-                    vision_output_count += blocks;
-                }
-                condition_widths[visual_count] = media_width;
-                condition_heights[visual_count] = media_height;
-                visual_reference_indices[visual_count] = index;
-                reference_visual_indices[index] = visual_count;
-                int ref_latent_w, ref_latent_h;
-                h3_latent_canvas(media_width, media_height,
-                                 &ref_latent_w, &ref_latent_h);
-                layout_references[index] = (h3_layout_ref){
-                    reference->kind == H3_REFERENCE_IMAGE ?
-                        H3_LAYOUT_REF_IMAGE : H3_LAYOUT_REF_VIDEO,
-                    h3_video_encoder_latent_t(condition_frames[visual_count]),
-                    ref_latent_h, ref_latent_w, 0};
-                visual_count++;
-            }
-
-            size_t total_audio_samples = 0;
-            for (size_t index = 0; index < config->reference_count; index++) {
-                const h3_reference *reference = &config->references[index];
-                const char *audio_path = NULL;
-                int truncate = 0;
-                int max_samples = 32000 * 15;
-                if (reference->kind == H3_REFERENCE_AUDIO) {
-                    audio_path = reference->path;
-                } else if (reference->kind == H3_REFERENCE_VIDEO_AUDIO) {
-                    audio_path = reference->audio_path;
-                    truncate = 1;
-                } else if (reference->kind == H3_REFERENCE_VIDEO &&
-                           reference->include_embedded_audio) {
-                    audio_path = reference->path;
-                    truncate = 1;
-                }
-                if (!audio_path) continue;
-                if (truncate) {
-                    size_t visual = reference_visual_indices[index];
-                    if (visual == SIZE_MAX) {
-                        h3_set_error(ctx,
-                            "video soundtrack %zu has no decoded video", index + 1);
-                        goto cleanup;
-                    }
-                    max_samples = (int)llround(
-                        (double)condition_frames[visual] * 32000.0 / H3_FPS);
-                    if (max_samples < 64000) {
-                        h3_set_error(ctx,
-                            "video soundtrack %zu requires at least 2 seconds; "
-                            "request at least 56 output frames", index + 1);
-                        goto cleanup;
-                    }
-                }
-                float *pcm = NULL;
-                int samples = 0;
-                if (!h3_ffmpeg_read_audio_f32(
-                        audio_path, max_samples, truncate, &pcm, &samples,
-                        detail, sizeof(detail))) {
-                    free(pcm);
-                    h3_set_error(ctx, "%s", detail);
-                    goto cleanup;
-                }
-                if ((size_t)samples > (size_t)32000 * 15 - total_audio_samples) {
-                    free(pcm);
-                    h3_set_error(ctx,
-                        "ordered reference audio exceeds 15 seconds in total");
-                    goto cleanup;
-                }
-                h3_audio_latent latent;
-                memset(&latent, 0, sizeof(latent));
-                if (!h3_audio_vae_encode(
-                        audio_vae_path, "h3_shaders.metal", pcm, samples,
-                        h3_audio_encoder_progress_bridge, &progress, &latent,
-                        detail, sizeof(detail))) {
-                    free(pcm);
-                    h3_audio_latent_free(&latent);
-                    h3_set_error(ctx, "%s", detail);
-                    goto cleanup;
-                }
-                free(pcm);
-                if (latent.channels != 32 || latent.stereo != 2 ||
-                    latent.length < 1 ||
-                    (size_t)latent.length > SIZE_MAX / 2 / 32) {
-                    h3_audio_latent_free(&latent);
-                    h3_set_error(ctx,
-                        "reference audio encoder produced invalid geometry");
-                    goto cleanup;
-                }
-                size_t elements = (size_t)latent.length * 2 * 32;
-                if (condition_audio_elements > SIZE_MAX - elements ||
-                    condition_audio_elements + elements >
-                        SIZE_MAX / sizeof(*condition_audio_rows)) {
-                    h3_audio_latent_free(&latent);
-                    h3_set_error(ctx, "reference audio row count overflows");
-                    goto cleanup;
-                }
-                float *grown = realloc(
-                    condition_audio_rows,
-                    (condition_audio_elements + elements) * sizeof(*grown));
-                if (!grown) {
-                    h3_audio_latent_free(&latent);
-                    h3_set_error(ctx,
-                        "out of memory packing reference audio conditions");
-                    goto cleanup;
-                }
-                condition_audio_rows = grown;
-                float *rows = condition_audio_rows + condition_audio_elements;
-                for (int stereo = 0; stereo < 2; stereo++)
-                    for (int time = 0; time < latent.length; time++)
-                        for (int channel = 0; channel < 32; channel++) {
-                            size_t source = ((size_t)channel * 2 +
-                                             (size_t)stereo) * latent.length +
-                                            (size_t)time;
-                            size_t destination = ((size_t)stereo * latent.length +
-                                                  (size_t)time) * 32 +
-                                                 (size_t)channel;
-                            rows[destination] = latent.values[source];
-                        }
-                condition_audio_elements += elements;
-                total_audio_samples += (size_t)samples;
-                layout_references[index].audio_t = latent.length;
-                presentations[index].has_audio = 1;
-                h3_audio_latent_free(&latent);
-                if (progress.cancelled) goto cleanup;
-            }
-        } else {
-            if (config->first_frame) {
-                keyframes[keyframe_count++] = 0;
-                if (!h3_ffmpeg_read_image_f32(
-                        config->first_frame, render_width, render_height,
-                        H3_IMAGE_FIT_STRETCH, &condition_pixels[visual_count],
-                        detail, sizeof(detail))) {
-                    h3_set_error(ctx, "%s", detail);
-                    goto cleanup;
-                }
-                condition_widths[visual_count] = render_width;
-                condition_heights[visual_count] = render_height;
-                condition_frames[visual_count] = 1;
-                visual_count++;
-            }
-            if (config->last_frame) {
-                keyframes[keyframe_count++] = temporal.frame_count - 1;
-                if (!h3_ffmpeg_read_image_f32(
-                        config->last_frame, render_width, render_height,
-                        H3_IMAGE_FIT_COVER, &condition_pixels[visual_count],
-                        detail, sizeof(detail))) {
-                    h3_set_error(ctx, "%s", detail);
-                    goto cleanup;
-                }
-                condition_widths[visual_count] = render_width;
-                condition_heights[visual_count] = render_height;
-                condition_frames[visual_count] = 1;
-                visual_count++;
-            }
-            vision_output_count = visual_count;
+        h3_references_params refs_params = {
+            .ref2va = ref2va,
+            .render_width = render_width,
+            .render_height = render_height,
+            .frame_count = temporal.frame_count,
+            .video_vae_path = video_vae_path,
+            .audio_vae_path = audio_vae_path,
+            .text_path = text_path,
+            .shader_source_path = "h3_shaders.metal",
+            .progress = h3_references_progress_bridge,
+            .progress_opaque = &progress,
+        };
+        if (!h3_references_prepare(config, &refs_params, &refs,
+                                   detail, sizeof(detail))) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
         }
-        if (vision_output_count) {
-            vision_outputs = calloc(vision_output_count, sizeof(*vision_outputs));
-            if (!vision_outputs) {
-                h3_set_error(ctx, "out of memory allocating Qwen vision outputs");
-                goto cleanup;
+        /* The conditioning cache stores host floats. Read the packed rows
+         * back only when the cache is enabled — otherwise the GPU tensors
+         * go straight to the DiT with no host copy at all. */
+        if (ctx->cache_enabled) {
+            if (refs.video_rows) {
+                condition_video_rows = malloc(
+                    refs.video_elements * sizeof(*condition_video_rows));
+                if (!condition_video_rows ||
+                    !h3_gpu_tensor_read(refs.video_rows,
+                                        condition_video_rows,
+                                        refs.video_elements)) {
+                    h3_set_error(ctx, "cannot read back video condition rows");
+                    goto cleanup;
+                }
+                condition_video_elements = refs.video_elements;
+            }
+            if (refs.audio_rows) {
+                condition_audio_rows = malloc(
+                    refs.audio_elements * sizeof(*condition_audio_rows));
+                if (!condition_audio_rows ||
+                    !h3_gpu_tensor_read(refs.audio_rows,
+                                        condition_audio_rows,
+                                        refs.audio_elements)) {
+                    h3_set_error(ctx, "cannot read back audio condition rows");
+                    goto cleanup;
+                }
+                condition_audio_elements = refs.audio_elements;
             }
         }
-
-        if (visual_count) {
-            for (size_t image = 0; image < visual_count; image++) {
-                int image_latent_w, image_latent_h;
-                h3_latent_canvas(condition_widths[image], condition_heights[image],
-                                 &image_latent_w, &image_latent_h);
-                int image_latent_t = h3_video_encoder_latent_t(
-                    condition_frames[image]);
-                size_t rows = (size_t)image_latent_t *
-                              (size_t)image_latent_h * (size_t)image_latent_w / 4;
-                if (rows > SIZE_MAX / 96 ||
-                    condition_video_elements > SIZE_MAX - rows * 96) {
-                    h3_set_error(ctx, "condition row count overflows");
-                    goto cleanup;
-                }
-                condition_video_elements += rows * 96;
-            }
-            if (condition_video_elements > SIZE_MAX /
-                                           sizeof(*condition_video_rows)) {
-                h3_set_error(ctx, "condition storage size overflows");
-                goto cleanup;
-            }
-            condition_video_rows = malloc(condition_video_elements *
-                                          sizeof(*condition_video_rows));
-            if (!condition_video_rows) {
-                h3_set_error(ctx, "out of memory allocating visual condition rows");
-                goto cleanup;
-            }
-            size_t condition_offset = 0;
-            for (size_t image = 0; image < visual_count; image++) {
-                int image_latent_w, image_latent_h;
-                h3_latent_canvas(condition_widths[image], condition_heights[image],
-                                 &image_latent_w, &image_latent_h);
-                int image_latent_t = h3_video_encoder_latent_t(
-                    condition_frames[image]);
-                size_t row_elements = (size_t)image_latent_t *
-                                      (size_t)image_latent_h *
-                                      (size_t)image_latent_w / 4 * 96;
-                h3_video_latent latent;
-                memset(&latent, 0, sizeof(latent));
-                if (!h3_video_vae_encode(
-                        video_vae_path, "h3_shaders.metal", condition_pixels[image],
-                        condition_frames[image], condition_heights[image],
-                        condition_widths[image],
-                        h3_video_encoder_progress_bridge, &progress,
-                        &latent, detail, sizeof(detail))) {
-                    h3_video_latent_free(&latent);
-                    h3_set_error(ctx, "%s", detail);
-                    goto cleanup;
-                }
-                if (latent.time != image_latent_t ||
-                    latent.height != image_latent_h ||
-                    latent.width != image_latent_w) {
-                    h3_video_latent_free(&latent);
-                    h3_set_error(ctx,
-                        "visual condition vae produced unexpected latent geometry");
-                    goto cleanup;
-                }
-                // TODO: Migrate to GPU
-                /*
-                float *rows = condition_video_rows + condition_offset;
-                if (!h3_dit_patchify_video(
-                        latent.values, 24, image_latent_t,
-                        image_latent_h, image_latent_w,
-                        rows, row_elements)) {
-                    h3_video_latent_free(&latent);
-                    h3_set_error(ctx, "cannot patchify visual condition latent");
-                    goto cleanup;
-                }
-                */
-                h3_video_latent_free(&latent);
-                condition_offset += row_elements;
-                if (progress.cancelled) goto cleanup;
-            }
-            if (condition_offset != condition_video_elements) {
-                h3_set_error(ctx, "visual condition packing size mismatch");
-                goto cleanup;
-            }
-            size_t vision_cursor = 0;
-            for (size_t image = 0; image < visual_count; image++) {
-                size_t reference_index = visual_reference_indices[image];
-                if (!ref2va ||
-                    config->references[reference_index].kind == H3_REFERENCE_IMAGE) {
-                    if (!h3_vision_encode_bf16(
-                            text_path, "h3_shaders.metal", condition_pixels[image],
-                            1, condition_heights[image], condition_widths[image],
-                            h3_vision_progress_bridge, &progress,
-                            &vision_outputs[vision_cursor], detail, sizeof(detail))) {
-                        h3_set_error(ctx, "%s", detail);
-                        goto cleanup;
-                    }
-                    if (ref2va)
-                        presentations[reference_index].vision =
-                            &vision_outputs[vision_cursor];
-                    vision_cursor++;
-                } else {
-                    size_t blocks = presentations[reference_index].vision_count;
-                    presentations[reference_index].vision =
-                        &vision_outputs[vision_cursor];
-                    size_t samples = ((size_t)condition_frames[image] + 11) / 12;
-                    for (size_t block = 0; block < blocks; block++) {
-                        size_t first_sample = 2 * block;
-                        size_t second_sample = first_sample + 1 < samples ?
-                                               first_sample + 1 : first_sample;
-                        int first = (int)(first_sample * 12);
-                        int second = (int)(second_sample * 12);
-                        float *pair = h3_extract_vision_pair(
-                            condition_pixels[image], condition_frames[image],
-                            condition_heights[image], condition_widths[image],
-                            first, second);
-                        if (!pair) {
-                            h3_set_error(ctx,
-                                "out of memory extracting Qwen video pair");
-                            goto cleanup;
-                        }
-                        int ok = h3_vision_encode_bf16(
-                            text_path, "h3_shaders.metal", pair, 2,
-                            condition_heights[image], condition_widths[image],
-                            h3_vision_progress_bridge, &progress,
-                            &vision_outputs[vision_cursor], detail, sizeof(detail));
-                        free(pair);
-                        if (!ok) {
-                            h3_set_error(ctx, "%s", detail);
-                            goto cleanup;
-                        }
-                        vision_cursor++;
-                        if (progress.cancelled) goto cleanup;
-                    }
-                }
-                free(condition_pixels[image]);
-                condition_pixels[image] = NULL;
-                if (progress.cancelled) goto cleanup;
-            }
-            if (vision_cursor != vision_output_count) {
-                h3_set_error(ctx, "qwen reference vision count mismatch");
-                goto cleanup;
-            }
+        layout_references = refs.layout_references;
+        keyframe_count = refs.keyframe_count;
+        if (keyframe_count)
+            memcpy(keyframes, refs.keyframes,
+                   keyframe_count * sizeof(keyframes[0]));
+        if (refs.visual_count) {
             h3_progress_emit(&progress, "text encoder", 0, 50);
             int text_ok = ref2va ? h3_multimodal_encode_ref2va_bf16(
                     tokenizer, text_path, "h3_shaders.metal", config->prompt,
-                    presentations, config->reference_count,
+                    refs.presentations, config->reference_count,
                     h3_text_progress_bridge, &progress, &text,
                     config->text_enc_size,
                     detail, sizeof(detail)) :
                 h3_multimodal_encode_fl2va_bf16(
                     tokenizer, text_path, "h3_shaders.metal", config->prompt,
-                    vision_outputs, visual_count,
+                    refs.vision_outputs, refs.visual_count,
                     h3_text_progress_bridge, &progress, &text,
                     config->text_enc_size,
                     detail, sizeof(detail));
@@ -1249,11 +880,9 @@ h3_result *h3_generate(h3_ctx *ctx,
                 h3_set_error(ctx, "%s", detail);
                 goto cleanup;
             }
-            for (size_t image = 0; image < vision_output_count; image++)
-                h3_vision_output_free(&vision_outputs[image]);
         } else {
-            if (!h3_tokenizer_encode(tokenizer, config->prompt, 1, &ids, &token_count,
-                                     detail, sizeof(detail))) {
+            if (!h3_tokenizer_encode(tokenizer, config->prompt, 1, &ids,
+                                     &token_count, detail, sizeof(detail))) {
                 h3_set_error(ctx, "%s", detail);
                 goto cleanup;
             }
@@ -1267,7 +896,7 @@ h3_result *h3_generate(h3_ctx *ctx,
                 goto cleanup;
             }
         }
-        conditioned = visual_count != 0 || condition_audio_elements != 0;
+        conditioned = refs.visual_count != 0 || refs.audio_elements != 0;
         if (ctx->cache_enabled) {
             if (!h3_cache_conditioned_store(
                     ctx, conditioning_key, &text,
@@ -1275,9 +904,11 @@ h3_result *h3_generate(h3_ctx *ctx,
                     condition_audio_rows, condition_audio_elements,
                     layout_references, ref2va ? config->reference_count : 0,
                     conditioned))
-                fprintf(stderr, "h3: warning: could not retain conditioning cache\n");
+                fprintf(stderr,
+                        "h3: warning: could not retain conditioning cache\n");
             else
-                fprintf(stderr, "h3: conditioning cache miss; stored exact BF16\n");
+                fprintf(stderr,
+                        "h3: conditioning cache miss; stored exact BF16\n");
         }
     }
     // TODO: Is this part of the original repo?
@@ -1309,8 +940,8 @@ h3_result *h3_generate(h3_ctx *ctx,
     if (lup_config->enabled) {
         lup_layout = malloc(sizeof(h3_layout));
         if (!lup_layout) goto cleanup;
-        int lup_latent_h = h3_lup_scale_latent(latent_h, lup_config->scale);
-        int lup_latent_w = h3_lup_scale_latent(latent_w, lup_config->scale);
+        lup_latent_h = h3_lup_scale_latent(latent_h, lup_config->scale);
+        lup_latent_w = h3_lup_scale_latent(latent_w, lup_config->scale);
         h3_layout_spec lup_spec = {(int)text.tokens, temporal.video_t, lup_latent_h,
                                lup_latent_w, temporal.audio_t, temporal.frame_count,
                                keyframes, keyframe_count,
@@ -1320,6 +951,10 @@ h3_result *h3_generate(h3_ctx *ctx,
             h3_set_error(ctx, "%s", detail);
             goto cleanup;
         }
+        /* Capture the authoritative hi-res geometry from the built layout
+         * before the DiT-load miss path consumes it. */
+        lup_latent_h = lup_layout->latent_h;
+        lup_latent_w = lup_layout->latent_w;
     }
     // DiT Schedule
     h3_sigma_schedule sigmas;
@@ -1330,14 +965,58 @@ h3_result *h3_generate(h3_ctx *ctx,
     // DiT Load
     float spatial_rope_scale = !config->use_reference_rope &&
         render_width == 256 && render_height == 256 ? 0.5f : 1.0f;
+    /* Condition rows reach the DiT as GPU tensors it consumes (transfer to
+     * its GPU + blit + free). The refs miss path hands over the packed
+     * tensors directly; the conditioning cache hit path zero-copy wraps the
+     * cached host floats on the context GPU. Both DiT entry points consume
+     * the tensors on every exit path, so the handoff pointers are NULLed
+     * immediately after the call; cleanup frees anything left over from a
+     * failed wrap. */
+    if (conditioning_hit) {
+        h3_gpu *rows_gpu = h3_ctx_gpu(ctx, detail, sizeof(detail));
+        if (!rows_gpu) {
+            h3_set_error(ctx, "%s", detail);
+            goto cleanup;
+        }
+        if (condition_video_elements) {
+            handoff_video = h3_gpu_tensor_from_f32_nocopy(
+                rows_gpu, condition_video_rows, condition_video_elements);
+            if (!handoff_video) {
+                h3_set_error(ctx, "cannot wrap cached video condition rows");
+                goto cleanup;
+            }
+        }
+        if (condition_audio_elements) {
+            handoff_audio = h3_gpu_tensor_from_f32_nocopy(
+                rows_gpu, condition_audio_rows, condition_audio_elements);
+            if (!handoff_audio) {
+                h3_set_error(ctx, "cannot wrap cached audio condition rows");
+                goto cleanup;
+            }
+        }
+    } else {
+        handoff_video = refs.video_rows;
+        handoff_audio = refs.audio_rows;
+        refs.video_rows = NULL;
+        refs.audio_rows = NULL;
+    }
     if (ctx->cache_enabled && ctx->dit && ctx->dit_key &&
         !strcmp(ctx->dit_key, prepared_key)) {
         dit = ctx->dit;
         dit_is_cached = 1;
-        if (!h3_dit_reset_run(
-                dit, condition_video_rows, condition_video_elements,
-                condition_audio_rows, condition_audio_elements,
-                detail, sizeof(detail))) {
+        int reset_ok = h3_dit_reset_run(
+            dit, &text, handoff_video, handoff_audio, detail, sizeof(detail));
+        handoff_video = NULL;
+        handoff_audio = NULL;
+        if (!reset_ok) {
+            /* A failed restore leaves the cached DiT unusable; drop it so
+             * cleanup frees it and the next run reloads from scratch. */
+            if (dit_is_cached) {
+                ctx->dit = NULL;
+                free(ctx->dit_key);
+                ctx->dit_key = NULL;
+                dit_is_cached = 0;
+            }
             h3_set_error(ctx, "%s", detail);
             goto cleanup;
         }
@@ -1347,10 +1026,16 @@ h3_result *h3_generate(h3_ctx *ctx,
                           &text, layout, &sigmas,
                           spatial_rope_scale,
                           lup_layout,
-                          condition_video_rows, condition_video_elements,
-                          condition_audio_rows, condition_audio_elements,
+                          handoff_video, handoff_audio,
                           h3_dit_progress_bridge, &progress,
                           detail, sizeof(detail));
+        handoff_video = NULL;
+        handoff_audio = NULL;
+        /* h3_dit_load consumes both layouts on every exit path (including
+         * argument-validation failures), so the locals must not be freed
+         * again at cleanup. */
+        layout = NULL;
+        lup_layout = NULL;
     }
     if (!dit) {
         h3_set_error(ctx, "%s", detail);
@@ -1422,10 +1107,23 @@ h3_result *h3_generate(h3_ctx *ctx,
     if (live_preview.failed)
         h3_set_error(ctx, "%s", detail);
     if (lup_config->enabled) {
-        latent_h = lup_layout->signature[2];
-        latent_w = lup_layout->signature[3];
+        /* Captured at lup_layout build time; the layout itself may already
+         * be owned by the DiT (miss path) or freed with it. */
+        latent_h = lup_latent_h;
+        latent_w = lup_latent_w;
         final_height = latent_h * H3_VAE_SPATIAL_RATIO;
         final_width = latent_w * H3_VAE_SPATIAL_RATIO;
+    }
+    // Key the resident decoder by the latent geometry we will actually decode
+    // (hi-res after a lup pass), never by the pre-lup key.
+    {
+        h3_cache_key final_key = {0};
+        if (!h3_cache_key_append(&final_key, "%s|%dx%d", video_vae_path,
+                                 latent_h, latent_w)) {
+            h3_set_error(ctx, "out of memory constructing decoder cache key");
+            goto cleanup;
+        }
+        final_decoder_key = final_key.text;
     }
     if (!dit_is_cached) h3_dit_free(dit);
     dit = NULL;
@@ -1447,7 +1145,7 @@ h3_result *h3_generate(h3_ctx *ctx,
     if (!video_vae_decoder) {
         h3_progress_emit(&progress, "video vae load", 0, 36);
         video_vae_decoder = acquire_video_decoder(
-            ctx, decoder_key, video_vae_path, latent_h, latent_w,
+            ctx, final_decoder_key, video_vae_path, latent_h, latent_w,
             h3_vae_progress_bridge, &progress,
             &decoder_is_cached, detail, sizeof(detail));
         if (video_vae_decoder && ctx->video_decoder == video_vae_decoder)
@@ -1536,30 +1234,23 @@ cleanup:
     free(conditioning_key);
     free(prepared_key);
     free(decoder_key);
+    free(final_decoder_key);
     free(tokenizer_path); free(text_path); free(dit_path);
     free(video_vae_path); free(audio_vae_path);
     h3_tokenizer_free(tokenizer);
     h3_tokenizer_ids_free(ids);
-    for (size_t image = 0; image < visual_capacity; image++) {
-        if (condition_pixels) free(condition_pixels[image]);
-    }
-    for (size_t image = 0; image < vision_output_count; image++)
-        if (vision_outputs) h3_vision_output_free(&vision_outputs[image]);
-    for (size_t index = 0; index < config->reference_count; index++)
-        if (presentation_timestamps) free(presentation_timestamps[index]);
-    free(condition_pixels);
-    free(condition_widths);
-    free(condition_heights);
-    free(condition_frames);
-    free(visual_reference_indices);
-    free(reference_visual_indices);
-    free(vision_outputs);
-    free(presentations);
-    free(presentation_timestamps);
-    free(layout_references);
+    /* The DiT consumes handoff tensors on every exit path; anything still
+     * held here failed before the handoff (e.g. a failed cache-hit wrap). */
+    h3_gpu_tensor_free(handoff_video);
+    h3_gpu_tensor_free(handoff_audio);
+    h3_references_result_free(&refs);
+    if (layout_references_owned) free(layout_references);
     free(condition_video_rows);
     free(condition_audio_rows);
     h3_text_embedding_free(&text);
+    /* Layouts are only non-NULL when the DiT came from the prepared cache:
+     * the load-miss path hands both to h3_dit_load, which consumes them on
+     * every exit path. */
     if (layout) { h3_layout_free(layout); free(layout); }
     if (lup_layout) { h3_layout_free(lup_layout); free(lup_layout); }
     if (!dit_is_cached) h3_dit_free(dit);

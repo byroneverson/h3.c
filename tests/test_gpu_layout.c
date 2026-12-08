@@ -1,11 +1,14 @@
 /* GPU layout and host-transfer round-trip tests: video patchify/unpatchify,
- * audio pack/unpack, and tensor read/write for every supported dtype. These
- * re-home the CPU row-conversion coverage deleted from test_h3.c during the
- * refactor. The kernels hard-code 24 video channels and 32-channel/2-stream
- * audio, and the transfers only move bytes without arithmetic, so every
- * comparison below is exact. */
+ * audio pack/unpack, spatial interpolation, and tensor read/write for every
+ * supported dtype. These re-home the CPU row-conversion coverage deleted
+ * from test_h3.c during the refactor. The kernels hard-code 24 video
+ * channels and 32-channel/2-stream audio, and the transfers only move bytes
+ * without arithmetic, so every comparison below is exact — except the
+ * bilinear interpolation checks, which are tolerance-based because the exact
+ * resampling weights are an MPSGraph implementation detail. */
 #include "h3_gpu.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -47,6 +50,16 @@ static void expect_exact(h3_gpu_tensor *tensor, const float *expected,
     if (!got || !h3_gpu_tensor_read(tensor, got, count))
         die("cannot read result");
     if (memcmp(got, expected, count * sizeof(*got)) != 0) die(label);
+    free(got);
+}
+
+static void expect_uniform(h3_gpu_tensor *tensor, float value, size_t count,
+                           const char *label) {
+    float *got = malloc(count * sizeof(*got));
+    if (!got || !h3_gpu_tensor_read(tensor, got, count))
+        die("cannot read result");
+    for (size_t index = 0; index < count; index++)
+        if (fabsf(got[index] - value) > 1e-6f) die(label);
     free(got);
 }
 
@@ -286,6 +299,97 @@ static void test_tensor_read_write(test_context *test) {
             "typed f32 round-trip differs");
 }
 
+/* Spatial interpolation used by the lup condition migration: identity
+ * copies exactly, bilinear resampling of a ramp stays within the source
+ * range and remains monotonic along the width, and a uniform latent
+ * survives the patchify -> unpatchify -> interpolate -> patchify pipeline
+ * as a uniform hi-res latent. */
+static void test_interpolate(test_context *test) {
+    enum { C = 2, H = 4, W = 6, HO = 8, WO = 12 };
+    size_t count = (size_t)C * H * W;
+    size_t out_count = (size_t)C * HO * WO;
+    float *input = malloc(count * sizeof(*input));
+    float *readback = malloc(out_count * sizeof(*readback));
+    if (!input || !readback) die("host allocation failed");
+    for (size_t index = 0; index < count; index++)
+        input[index] = (float)(int)index * 0.03125f;
+    float lowest = input[0], highest = input[0];
+    for (size_t index = 1; index < count; index++) {
+        if (input[index] < lowest) lowest = input[index];
+        if (input[index] > highest) highest = input[index];
+    }
+
+    h3_gpu_tensor *gpu_input = own(test, h3_gpu_tensor_load(
+        test->gpu, input, count, H3_GPU_F32));
+
+    /* Identity geometry copies exactly. */
+    h3_gpu_tensor *identity = own(test, h3_gpu_tensor_new(
+        test->gpu, count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin interpolate identity");
+    gpu_ok(test, h3_gpu_interpolate(test->gpu, identity, gpu_input, C, H, W,
+                                    H, W), "interpolate identity");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit interpolate identity");
+    expect_exact(identity, input, count, "identity interpolation differs");
+
+    /* A ramp stays within its value range and remains monotonic along W:
+     * bilinear resampling is a convex combination of source pixels. */
+    h3_gpu_tensor *upscaled = own(test, h3_gpu_tensor_new(
+        test->gpu, out_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin interpolate ramp");
+    gpu_ok(test, h3_gpu_interpolate(test->gpu, upscaled, gpu_input, C, H, W,
+                                    HO, WO), "interpolate ramp");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit interpolate ramp");
+    if (!h3_gpu_tensor_read(upscaled, readback, out_count))
+        die("cannot read interpolated result");
+    for (size_t index = 0; index < out_count; index++)
+        require(readback[index] >= lowest && readback[index] <= highest,
+                "interpolated value left the source range");
+    for (uint32_t c = 0; c < C; c++)
+        for (uint32_t hh = 0; hh < HO; hh++)
+            for (uint32_t ww = 1; ww < WO; ww++) {
+                size_t base = (size_t)c * HO * WO + (size_t)hh * WO;
+                require(readback[base + ww] >= readback[base + ww - 1],
+                        "interpolated ramp is not monotonic");
+            }
+    free(readback);
+
+    /* Uniform latents survive the lup anchor migration pipeline: a constant
+     * lo-res latent patchifies/unpatchifies exactly and interpolates to a
+     * constant hi-res latent. */
+    const float constant = 0.375f;
+    size_t lo_elements = (size_t)H3_VIDEO_CHANNELS * 1 * H * W;
+    size_t hi_elements = (size_t)H3_VIDEO_CHANNELS * 1 * HO * WO;
+    float *flat = malloc(lo_elements * sizeof(*flat));
+    if (!flat) die("host allocation failed");
+    for (size_t index = 0; index < lo_elements; index++) flat[index] = constant;
+    h3_gpu_tensor *flat_input = own(test, h3_gpu_tensor_load(
+        test->gpu, flat, lo_elements, H3_GPU_F32));
+    free(flat);
+    h3_gpu_tensor *patched_lo = own(test, h3_gpu_tensor_new(
+        test->gpu, lo_elements, H3_GPU_F32));
+    h3_gpu_tensor *plain = own(test, h3_gpu_tensor_new(
+        test->gpu, lo_elements, H3_GPU_F32));
+    h3_gpu_tensor *interp = own(test, h3_gpu_tensor_new(
+        test->gpu, hi_elements, H3_GPU_F32));
+    h3_gpu_tensor *patched_hi = own(test, h3_gpu_tensor_new(
+        test->gpu, hi_elements, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin migration pipeline");
+    gpu_ok(test, h3_gpu_patchify(test->gpu, patched_lo, 0, flat_input,
+                                 1, H, W), "migration patchify");
+    gpu_ok(test, h3_gpu_unpatchify(test->gpu, plain, patched_lo, 0,
+                                   1, H, W), "migration unpatchify");
+    gpu_ok(test, h3_gpu_interpolate(test->gpu, interp, plain,
+                                    H3_VIDEO_CHANNELS, H, W, HO, WO),
+           "migration interpolate");
+    gpu_ok(test, h3_gpu_patchify(test->gpu, patched_hi, 0, interp,
+                                 1, HO, WO), "migration patchify hi-res");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit migration pipeline");
+    expect_uniform(plain, constant, lo_elements,
+                   "migration round-trip lost the uniform latent");
+    expect_uniform(patched_hi, constant, hi_elements,
+                   "uniform hi-res latent differs");
+}
+
 int main(void) {
     test_context test = {0};
     char error[512];
@@ -294,9 +398,10 @@ int main(void) {
     test_video_patchify(&test);
     test_audio_pack(&test);
     test_tensor_read_write(&test);
+    test_interpolate(&test);
     for (size_t index = 0; index < test.count; index++)
         h3_gpu_tensor_free(test.owned[index]);
     h3_gpu_free(test.gpu);
-    puts("ok: GPU layout round-trips and host transfers match references");
+    puts("ok: GPU layout round-trips, interpolation, and host transfers match references");
     return 0;
 }

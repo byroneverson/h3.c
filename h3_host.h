@@ -76,7 +76,11 @@ typedef struct {
     size_t img_target_rows;
     size_t audio_cond_rows;
     size_t audio_target_rows;
-    int signature[5];
+    int text_len;
+    int latent_t;
+    int latent_h;
+    int latent_w;
+    int audio_t;
 } h3_layout;
 
 typedef struct {

@@ -7,6 +7,7 @@
 #include <stdarg.h>
 
 struct h3_dit;
+struct h3_gpu;
 struct h3_video_vae_decoder;
 
 struct h3_ctx {
@@ -15,6 +16,11 @@ struct h3_ctx {
     h3_device_info device;
     h3_model_info model;
     int cache_enabled;
+    /* Lazily created host-glue GPU: wraps cached conditioning floats as
+     * tensors for the DiT handoff. Stays NULL for generations that never
+     * restore a conditioning cache hit, so text-only runs never compile
+     * the Metal library a second time. */
+    struct h3_gpu *gpu;
     char *conditioning_key;
     size_t conditioning_tokens;
     size_t conditioning_width;

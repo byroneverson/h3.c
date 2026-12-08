@@ -100,8 +100,9 @@ char *h3_cache_conditioned_key(h3_config *config,
                                  int render_width, int render_height,
                                  int ref2va) {
     h3_cache_key key = {0};
-    if (!h3_cache_key_append(&key, "mode=%d|prompt=%zu:%s", ref2va,
-                       strlen(config->prompt), config->prompt)) goto failed;
+    if (!h3_cache_key_append(&key, "mode=%d|prompt=%zu:%s|text-enc=%u", ref2va,
+                       strlen(config->prompt), config->prompt,
+                       config->text_enc_size)) goto failed;
     if (!ref2va && !config->first_frame && !config->last_frame) return key.text;
     if (!h3_cache_key_append(&key, "|render=%dx%d|frames=%d|image-size=%d",
                        render_width, render_height, config->frames,
@@ -130,7 +131,8 @@ char *h3_cache_prepared_key(const char *conditioning,
             "%s|shape=%dx%dx%d|steps=%d|layers=%d|reuse-core=%d|reduce=%d"
             "|row-fc2=%d|reference-rope=%d|ssd-streaming=%d"
             "|sparse=%d|sol-tau=%g|sol-min-tokens=%u|sol-start=%g"
-            "|veda-sp=%g|veda-ref-sp=%g"
+            "|veda-sp=%g|veda-ref-sp=%g|f16=%d"
+            "|lup=%d,%g,%g,%u,%u,%g"
             "|slow=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, config->frames,
             config->steps, config->layers, config->core_reuse,
@@ -141,6 +143,10 @@ char *h3_cache_prepared_key(const char *conditioning,
             config->sol_min_tokens, (double)config->sol_start_fraction,
             (double)config->veda_sparsity,
             (double)config->veda_reference_sparsity,
+            config->use_f16_dit,
+            config->lup_config.enabled, (double)config->lup_config.scale,
+            (double)config->lup_config.denoise, config->lup_config.steps,
+            config->lup_config.shift, (double)config->lup_config.start_offset,
             config->use_slower_bf16_mlp,
             config->use_slower_bf16_qkv,
             config->use_slower_bf16_attention_output,
@@ -154,7 +160,26 @@ char *h3_cache_prepared_key(const char *conditioning,
         free(key.text);
         return NULL;
     }
+    /* The prepared DiT bakes in the LoRA merge, the dtype, and the lup
+     * geometry, so every one of those must key the cache. */
+    for (size_t index = 0; index < config->lora_count; index++) {
+        const char *path = config->loras[index].path ?
+            config->loras[index].path : "";
+        if (!h3_cache_key_append(&key, "|lora-%zu=%s:%g", index, path,
+                                 (double)config->loras[index].strength))
+            goto failed;
+    }
+    for (size_t index = 0; index < config->lup_lora_count; index++) {
+        const char *path = config->lup_loras[index].path ?
+            config->lup_loras[index].path : "";
+        if (!h3_cache_key_append(&key, "|lup-lora-%zu=%s:%g", index, path,
+                                 (double)config->lup_loras[index].strength))
+            goto failed;
+    }
     return key.text;
+failed:
+    free(key.text);
+    return NULL;
 }
 
 int h3_cache_conditioned_store(
