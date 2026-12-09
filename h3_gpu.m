@@ -713,10 +713,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 increment 4: register-MMA flash attention for the DiT
             // full (non-causal) SDPA, adapted from splash-m1's Apple7/8
             // register-matrix paged attention; dispatched from
-            // h3_gpu_sdpa_flash_bf16 (gate: bf16, head_dim 128, family
-            // 7-9, H3_DISABLE_SDPA_FLASH opts out).
+            // h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_f16 (gate:
+            // head_dim 128, family 7-9, H3_DISABLE_SDPA_FLASH opts out).
             [names addObject:@"h3_sdpa_flash_bf16"];
-            [names addObject:@"h3_sdpa_vt_bf16"];
+            [names addObject:@"h3_sdpa_flash_f16"];
+            [names addObject:@"h3_sdpa_vt_u16"];
         }
         if (gpu.tensorOpsEnabled) {
             [names addObject:@"h3_attention_sparse_128_mpp"];
@@ -1283,8 +1284,8 @@ void h3_gpu_profile_mark(h3_gpu *opaque, const char *phase) {
 
 typedef struct { uint32_t rows, input_dim, output_dim, has_bias; } linear_args;
 // K7 increment 4: register-MMA flash attention (h3_sdpa_flash_bf16 /
-// h3_sdpa_vt_bf16 in h3_shaders.metal; dispatched from
-// h3_gpu_sdpa_flash_bf16).
+// h3_sdpa_flash_f16 / h3_sdpa_vt_u16 in h3_shaders.metal; dispatched
+// from h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_f16).
 typedef struct {
     uint32_t sequence, q_row_stride, q_head_stride, k_row_stride,
         k_head_stride, vt_dim_stride, o_row_stride, o_head_stride;
@@ -2452,9 +2453,10 @@ int h3_gpu_sdpa_head_major_output(
 }
 
 // K7 increment 4 gate: the register-MMA flash attention covers bf16
-// full (non-causal) SDPA at head_dim 128 on family 7-9 — the same MMA
-// territory as the bf16 linear tiles. H3_DISABLE_SDPA_FLASH opts out
-// for A/B against the MPSGraph path.
+// and f16 full (non-causal) SDPA at head_dim 128 on family 7-9 — the
+// same MMA territory as the linear tiles (both dtypes widen to exact
+// fp32 and run fp32 MMAs). H3_DISABLE_SDPA_FLASH opts out for A/B
+// against the MPSGraph path.
 static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
                                 uint32_t heads, uint32_t head_dim) {
     if (getenv("H3_DISABLE_SDPA_FLASH") != NULL) return 0;
@@ -2464,14 +2466,19 @@ static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
     return 1;
 }
 
-int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
-                           const h3_gpu_tensor *query,
-                           const h3_gpu_tensor *key,
-                           const h3_gpu_tensor *value, uint32_t sequence,
-                           uint32_t heads, uint32_t head_dim, float scale,
-                           int output_head_major) {
-    h3_gpu_dtype dtype = TENSOR(output).dtype;
-    if (dtype != H3_GPU_BF16 || TENSOR(query).dtype != dtype ||
+// Shared flash dispatch: everything except the dtype check, the
+// scratch tag and the flash kernel name is identical between the bf16
+// and f16 entries (the V^T staging kernel is dtype-neutral).
+static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
+                                  const h3_gpu_tensor *query,
+                                  const h3_gpu_tensor *key,
+                                  const h3_gpu_tensor *value,
+                                  uint32_t sequence, uint32_t heads,
+                                  uint32_t head_dim, float scale,
+                                  int output_head_major,
+                                  h3_gpu_dtype dtype,
+                                  NSString *kernel_name) {
+    if (TENSOR(output).dtype != dtype || TENSOR(query).dtype != dtype ||
         TENSOR(key).dtype != dtype || TENSOR(value).dtype != dtype) return 0;
     H3GPU *gpu = GPU(opaque);
     if (!h3_gpu_sdpa_flash_ok(gpu, sequence, heads, head_dim)) return 0;
@@ -2483,10 +2490,11 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_elements(gpu, output, count, @"flash SDPA output"))
         return 0;
     // V^T staging buffer ([head, dim, token], tokens padded to 32),
-    // cached per (sequence, heads) so every block and step reuses it.
+    // cached per (sequence, heads, dtype) so every block and step
+    // reuses it.
     const uint32_t vt_stride = (sequence + 31) & ~31u;
-    NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u",
-                                              sequence, heads];
+    NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u:%d",
+                                               sequence, heads, (int)dtype];
     H3SDPAFlash *scratch = gpu.sdpaFlashCache[cacheKey];
     if (!scratch) {
         scratch = [[H3SDPAFlash alloc] init];
@@ -2495,7 +2503,7 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         scratch.vt = CFBridgingRelease(
             h3_gpu_tensor_new(opaque,
                               (size_t)heads * head_dim * vt_stride,
-                              H3_GPU_BF16));
+                              dtype));
         if (!scratch.vt) {
             h3_gpu_set_error(gpu,
                              @"cannot allocate flash SDPA V^T scratch");
@@ -2505,9 +2513,9 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     }
     h3_gpu_tensor *t_vt = (h3_gpu_tensor *)(__bridge void *)scratch.vt;
     id<MTLComputePipelineState> vt_pipeline =
-        h3_gpu_pipeline(gpu, @"h3_sdpa_vt_bf16");
+        h3_gpu_pipeline(gpu, @"h3_sdpa_vt_u16");
     id<MTLComputePipelineState> pipeline =
-        h3_gpu_pipeline(gpu, @"h3_sdpa_flash_bf16");
+        h3_gpu_pipeline(gpu, kernel_name);
     if (!vt_pipeline || !pipeline) return 0;
     // Input layout: head-major [1, heads, sequence, head_dim] when a
     // fused producer set the flag, else row-major
@@ -2559,6 +2567,32 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     stats.direct_dispatches += 2;
     gpu.stats = stats;
     return 1;
+}
+
+int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t sequence,
+                           uint32_t heads, uint32_t head_dim, float scale,
+                           int output_head_major) {
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  sequence, heads, head_dim, scale,
+                                  output_head_major, H3_GPU_BF16,
+                                  @"h3_sdpa_flash_bf16");
+}
+
+// f16 twin (the --use-f16-dit path): identical gate and staging, fp16
+// storage with exact half -> fp32 widening and fp32 MMAs.
+int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
+                          const h3_gpu_tensor *query,
+                          const h3_gpu_tensor *key,
+                          const h3_gpu_tensor *value, uint32_t sequence,
+                          uint32_t heads, uint32_t head_dim, float scale,
+                          int output_head_major) {
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  sequence, heads, head_dim, scale,
+                                  output_head_major, H3_GPU_F16,
+                                  @"h3_sdpa_flash_f16");
 }
 
 int h3_gpu_patch_linear_offset_bf16(
