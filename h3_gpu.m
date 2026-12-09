@@ -99,6 +99,20 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3MLP
 @end
 
+// Cached scratch for the un-fused f16 MLP (FC1 / SwiGLU / FC2 as
+// separate dispatches): one entry per shape, kept for the GPU lifetime
+// so the big intermediates are allocated once. Released with the cache
+// at teardown; the diagnostic live-bytes stat is not decremented per
+// tensor (teardown-only).
+@interface H3MLPSplit : NSObject
+@property(nonatomic, strong) H3Tensor *input; // rows * input_dim, f16
+@property(nonatomic, strong) H3Tensor *fc1;   // rows * hidden_dim * 2, f16
+@property(nonatomic, strong) H3Tensor *act;   // rows * hidden_dim, f16
+@property(nonatomic, strong) H3Tensor *fc2;   // rows * output_dim, f16
+@end
+@implementation H3MLPSplit
+@end
+
 @interface H3Conv : NSObject
 @property(nonatomic, strong) MPSGraph *graph;
 @property(nonatomic, strong) MPSGraphTensor *input;
@@ -189,6 +203,7 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3GQA *> *gqaCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Linear *> *linearCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLP *> *mlpCache;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Norm *> *normCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Embed *> *embedCache;
@@ -569,6 +584,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.gqaCache = [NSMutableDictionary dictionary];
         gpu.linearCache = [NSMutableDictionary dictionary];
         gpu.mlpCache = [NSMutableDictionary dictionary];
+        gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.convCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
@@ -626,6 +642,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_video_qkv_rope_f32",
             @"h3_adaln_f32", @"h3_gate_f32", @"h3_qkv_rope_f32",
             @"h3_swiglu_f32",
+            @"h3_swiglu_scaled_f16", @"h3_scale_cast_f16_bf16",
             @"h3_adaln_bf16", @"h3_gate_bf16",
             @"h3_rms_inverse_bf16", @"h3_adaln_linear_bf16",
             @"h3_gate_adaln_bf16", @"h3_gate_adaln_bf16_exact_simd",
@@ -748,6 +765,7 @@ void h3_gpu_free(h3_gpu *gpu) {
         object.inflightCommands = nil;
         object.sdpaCache = nil;
         object.linearCache = nil;
+        object.mlpSplitCache = nil;
         object.pipelines = nil;
         object.library = nil;
         object.queue = nil;
@@ -1261,6 +1279,8 @@ typedef struct {
     float epsilon;
 } vae_encoder_norm_args;
 typedef struct { uint32_t rows, width; } swiglu_args;
+typedef struct { uint32_t rows, width; float scale; } swiglu_scale_args;
+typedef struct { uint32_t count; float scale; } scale_cast_args;
 typedef struct { uint32_t elements, approximate; } gelu_bf16_args;
 typedef struct { uint32_t tokens, vocab_size, width; } embedding_args;
 typedef struct { uint32_t sequence, heads, head_dim; float epsilon; } head_norm_args;
@@ -1642,6 +1662,40 @@ static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
     return 1;
 }
 
+// Pure predicate for the register-streaming MMA linear gate: would
+// h3_gpu_linear dispatch the MMA kernel for this shape, and which tile?
+// F16: family 7-8. BF16: family 8-9. rows >= 4096 (the measured regime)
+// and rows % 64 == 0 (keeps every load inside the input buffer), K % 32
+// == 0, N % TileN == 0; tile pick m32n256 for K >= 4096 with N % 256
+// == 0, else m64n128. H3_DISABLE_MMA_LINEAR opts out. Shared with the
+// un-fused MLP path so both routes agree on what "MMA territory" means.
+static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
+                                  uint32_t rows, uint32_t k, uint32_t n,
+                                  const char **tile, uint32_t *tile_m,
+                                  uint32_t *tile_n) {
+    if (getenv("H3_DISABLE_MMA_LINEAR") != NULL) return 0;
+    const int f16 = dtype == H3_GPU_F16;
+    const int bf16 = dtype == H3_GPU_BF16;
+    if (!f16 && !bf16) return 0;
+    const int family = gpu.gpuFamily;
+    if (f16 ? (family < 7 || family > 8) : (family < 8 || family > 9))
+        return 0;
+    if (rows < 4096 || (rows % 64) != 0 || (k % 32) != 0) return 0;
+    if (k >= 4096 && (n % 256) == 0) {
+        *tile = f16 ? "h3_linear_m32n256_f16" : "h3_linear_m32n256_bf16";
+        *tile_m = 32;
+        *tile_n = 256;
+        return 1;
+    }
+    if ((n % 128) == 0) {
+        *tile = f16 ? "h3_linear_m64n128_f16" : "h3_linear_m64n128_bf16";
+        *tile_m = 64;
+        *tile_n = 128;
+        return 1;
+    }
+    return 0;
+}
+
 int h3_gpu_linear(h3_gpu *opaque,
                     h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
@@ -1764,81 +1818,18 @@ skip_tensor_ops:
         return 1;
     }
 skip_tiled:
-    // Register-streaming simdgroup MMA dense linear for F16 on
-    // Apple7/8. On M1 Max: +41-43% over MPSGraph on the deep-K FC2
-    // shape, ahead on every production shape including the f16 cliff
-    // shape, deterministic (no cliff, no slow pick); -2.3 to -2.6%
-    // behind MPSGraph on QKV/FC1. Gate: family 7-8, rows >= 4096 (the
-    // measured regime), rows % 64 == 0 (keeps every load inside the
-    // input buffer — no padding), K % 32 == 0, N % TileN == 0. Tile
-    // pick: m32n256 for K >= 4096 with N % 256 == 0, else m64n128;
-    // everything that does not pass the gate falls through to
+    // Register-streaming simdgroup MMA dense linear (Apple7/8 F16,
+    // Apple8/9 BF16; kernels and measured rates in h3_shaders.metal).
+    // The gate and tile pick live in h3_gpu_mma_linear_tile so the
+    // un-fused MLP path agrees with this dispatch on what "MMA
+    // territory" means; everything that does not pass falls through to
     // MPSGraph. H3_DISABLE_MMA_LINEAR opts out for A/B runs.
-    if (input_dtype == H3_GPU_F16 && gpu.gpuFamily >= 7 && gpu.gpuFamily <= 8 &&
-        rows >= 4096 && (rows % 64) == 0 && (input_dim % 32) == 0 &&
-        getenv("H3_DISABLE_MMA_LINEAR") == NULL) {
-        NSString *tile = nil;
+    {
+        const char *tile_name = NULL;
         uint32_t tile_m = 0, tile_n = 0;
-        if (input_dim >= 4096 && (output_dim % 256) == 0) {
-            tile = @"h3_linear_m32n256_f16";
-            tile_m = 32;
-            tile_n = 256;
-        } else if ((output_dim % 128) == 0) {
-            tile = @"h3_linear_m64n128_f16";
-            tile_m = 64;
-            tile_n = 128;
-        }
-        if (tile) {
-            if (!h3_gpu_require_command(gpu)) return 0;
-            id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
-            if (!pipeline) return 0;
-            linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
-            const h3_gpu_tensor *bias_buffer = bias ? bias : input;
-            @autoreleasepool {
-                id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
-                [encoder setComputePipelineState:pipeline];
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
-                [encoder setBuffer:TENSOR(bias_buffer).buffer offset:0 atIndex:2];
-                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
-                [encoder setBytes:&args length:sizeof(args) atIndex:4];
-                // Both wide tiles run 8 simdgroups (256 threads).
-                [encoder dispatchThreadgroups:
-                        MTLSizeMake(rows / tile_m, output_dim / tile_n, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
-                [encoder endEncoding];
-            }
-            h3_gpu_stats stats = gpu.stats;
-            stats.mma_linear_dispatches++;
-            gpu.stats = stats;
-            return 1;
-        }
-    }
-    // Register-streaming simdgroup MMA dense linear for BF16 on
-    // Apple8/9, where the BF16-default DiT otherwise runs its large
-    // linears on MPSGraph bf16. Same structure, shape gates, and tile
-    // pick as the F16 path above; bf16 operands widen to fp32 by bit
-    // shift (exact) and accumulate in fp32. Measured on M1 Max (the
-    // kernel code is family-agnostic): 8.0 TF deterministic at every
-    // production shape, +54-61% over the MPSGraph bf16 anchor
-    // (uniform ~5.2 TF, no cliff), ~88% of the f16 kernel's rate.
-    // Family 7 is deliberately outside this gate; H3_DISABLE_MMA_LINEAR
-    // opts out for A/B runs.
-    if (input_dtype == H3_GPU_BF16 && gpu.gpuFamily >= 8 && gpu.gpuFamily <= 9 &&
-        rows >= 4096 && (rows % 64) == 0 && (input_dim % 32) == 0 &&
-        getenv("H3_DISABLE_MMA_LINEAR") == NULL) {
-        NSString *tile = nil;
-        uint32_t tile_m = 0, tile_n = 0;
-        if (input_dim >= 4096 && (output_dim % 256) == 0) {
-            tile = @"h3_linear_m32n256_bf16";
-            tile_m = 32;
-            tile_n = 256;
-        } else if ((output_dim % 128) == 0) {
-            tile = @"h3_linear_m64n128_bf16";
-            tile_m = 64;
-            tile_n = 128;
-        }
-        if (tile) {
+        if (h3_gpu_mma_linear_tile(gpu, input_dtype, rows, input_dim,
+                                   output_dim, &tile_name, &tile_m, &tile_n)) {
+            NSString *tile = [NSString stringWithUTF8String:tile_name];
             if (!h3_gpu_require_command(gpu)) return 0;
             id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
             if (!pipeline) return 0;
@@ -5235,6 +5226,77 @@ static inline H3MLP *h3_gpu_mlp_graph_f16_scale_256(H3GPU *gpu, uint32_t rows,
     }
 }
 
+// Un-fused f16 MLP: the same rounding boundaries as the fused graph
+// above, but FC1 / SwiGLU / FC2 are separate dispatches so the two
+// matmuls ride h3_gpu_linear (and therefore the MMA-linear gate) instead
+// of hiding inside one MPSGraph encode. Scratch tensors are cached per
+// shape for the GPU lifetime. Numerics: bf16 input cast to f16, FC1 in
+// f16 with fp32 accumulation, SwiGLU in fp32 with the graph's 1/256
+// range guard rounded back to f16, FC2 likewise, output multiplied by
+// 256 in fp32 and cast to bf16.
+static int h3_gpu_mlp_f16_scale_256_split(h3_gpu *opaque, h3_gpu_tensor *output,
+                                    const h3_gpu_tensor *input,
+                                    const h3_gpu_tensor *fc1,
+                                    const h3_gpu_tensor *fc2, uint32_t rows,
+                                    uint32_t input_dim, uint32_t hidden_dim,
+                                    uint32_t output_dim) {
+    H3GPU *gpu = GPU(opaque);
+    NSString *key = [NSString stringWithFormat:@"f16:%u:%u:%u:%u", rows,
+                     input_dim, hidden_dim, output_dim];
+    H3MLPSplit *scratch = gpu.mlpSplitCache[key];
+    if (!scratch) {
+        scratch = [[H3MLPSplit alloc] init];
+        // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
+        // strong properties (one owner, released with the cache).
+        scratch.input = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * input_dim, H3_GPU_F16));
+        scratch.fc1 = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim * 2, H3_GPU_F16));
+        scratch.act = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim, H3_GPU_F16));
+        scratch.fc2 = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * output_dim, H3_GPU_F16));
+        if (!scratch.input || !scratch.fc1 || !scratch.act || !scratch.fc2) {
+            h3_gpu_set_error(gpu, @"cannot allocate un-fused MLP scratch");
+            return 0;
+        }
+        gpu.mlpSplitCache[key] = scratch;
+    }
+    if (!h3_gpu_require_command(gpu)) return 0;
+    // bf16 input -> f16, matching the graph's input cast. The cast
+    // kernel takes its element count in constant buffer 2.
+    uint32_t input_count = rows * input_dim;
+    if (!h3_gpu_dispatch_1d(gpu, @"h3_cast_bf16_to_f16", input_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:scratch.input.buffer offset:0 atIndex:1];
+            [encoder setBytes:&input_count length:sizeof(input_count)
+                       atIndex:2];
+        })) return 0;
+    if (!h3_gpu_linear(opaque, (h3_gpu_tensor *)(__bridge void *)scratch.fc1,
+                       (h3_gpu_tensor *)(__bridge void *)scratch.input, fc1,
+                       NULL, rows, input_dim, hidden_dim * 2)) return 0;
+    swiglu_scale_args swiglu = {rows, hidden_dim, 1.0f / 256.0f};
+    if (!h3_gpu_dispatch_2d(gpu, @"h3_swiglu_scaled_f16", hidden_dim, rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:scratch.fc1.buffer offset:0 atIndex:0];
+            [encoder setBuffer:scratch.act.buffer offset:0 atIndex:1];
+            [encoder setBytes:&swiglu length:sizeof(swiglu) atIndex:2];
+        })) return 0;
+    if (!h3_gpu_linear(opaque, (h3_gpu_tensor *)(__bridge void *)scratch.fc2,
+                       (h3_gpu_tensor *)(__bridge void *)scratch.act, fc2,
+                       NULL, rows, hidden_dim, output_dim)) return 0;
+    scale_cast_args cast = {rows * output_dim, 256.0f};
+    if (!h3_gpu_dispatch_1d(gpu, @"h3_scale_cast_f16_bf16",
+                            rows * output_dim,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:scratch.fc2.buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&cast length:sizeof(cast) atIndex:2];
+        })) return 0;
+    return 1;
+}
+
 int h3_gpu_mlp_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
                        const h3_gpu_tensor *input,
                        const h3_gpu_tensor *fc1,
@@ -5247,6 +5309,19 @@ int h3_gpu_mlp_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, fc2,    (size_t)output_dim * hidden_dim,    H3_GPU_F16,  @"MLP fc2") ||
         !h3_gpu_require_dtype(gpu, output, (size_t)rows * output_dim,          H3_GPU_BF16, @"MLP output") ||
         !h3_gpu_require_command(gpu)) return 0;
+    // Un-fuse when both matmuls are MMA territory: the fused graph hides
+    // them from h3_gpu_linear, so the MMA kernels never see them. Same
+    // predicate as the linear gate, so H3_DISABLE_MMA_LINEAR restores the
+    // graph for A/B runs and off-gate shapes keep the graph path.
+    const char *tile = NULL;
+    uint32_t tile_m = 0, tile_n = 0;
+    if (h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim,
+                               hidden_dim * 2, &tile, &tile_m, &tile_n) &&
+        h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, hidden_dim,
+                               output_dim, &tile, &tile_m, &tile_n))
+        return h3_gpu_mlp_f16_scale_256_split(opaque, output, input, fc1,
+                                              fc2, rows, input_dim,
+                                              hidden_dim, output_dim);
     H3MLP *mlp = h3_gpu_mlp_graph_f16_scale_256(gpu, rows, input_dim, hidden_dim,
                                   output_dim);
     if (!mlp) return 0;

@@ -391,6 +391,235 @@ static void test_bf16_linear(h3_gpu *gpu) {
     }
 }
 
+// Un-fused f16 MLP test (FC1 / SwiGLU / FC2 as separate dispatches when
+// both matmuls are MMA territory; fused MPSGraph otherwise). Two shapes:
+//   small  4096x128x256x128 — FC1/FC2 land in the m64n128 region; the
+//          default run is checked against a CPU reference that mirrors
+//          the graph's rounding chain (bf16->f16 cast, f16 matmul
+//          rounding, fp32 SwiGLU with the 1/256 guard, f16 FC2, x256
+//          bf16 output) and against the graph-forced run.
+//   prod   4096x5376x14336x5376 — m32n256 region; split-vs-graph
+//          agreement only (a CPU reference at this size is too slow).
+// On f16-gated machines (family 7-8) the default call advances the MMA
+// counter by 2 per MLP; everywhere else (and with H3_DISABLE_MMA_LINEAR)
+// both calls take the graph and the counter must not advance. Exact
+// small-integer data keeps the matmul parts exact in fp32; only the
+// SwiGLU exp can differ by an ulp between CPU and GPU, so the bound is
+// a few percent of the output scale, not exactness.
+static void test_f16_mlp_split(h3_gpu *gpu) {
+    const int family = h3_gpu_family(gpu);
+    const int gated = family >= 7 && family <= 8;
+    h3_gpu_stats before, after;
+    require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
+
+    // ---- small shape vs CPU reference and the graph ----
+    {
+        const uint32_t rows = 4096, k = 128, hidden = 256, n = 128;
+        const size_t fc1_width = (size_t)hidden * 2;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *fc1 = malloc(fc1_width * k * sizeof(*fc1));
+        uint16_t *fc2 = malloc((size_t)n * hidden * sizeof(*fc2));
+        uint16_t *reference = malloc((size_t)rows * n * sizeof(*reference));
+        uint16_t *fc1_out = malloc((size_t)rows * fc1_width * sizeof(*fc1_out));
+        uint16_t *act = malloc((size_t)rows * hidden * sizeof(*act));
+        uint16_t *split_out = malloc((size_t)rows * n * sizeof(*split_out));
+        uint16_t *graph_out = malloc((size_t)rows * n * sizeof(*graph_out));
+        require(input && fc1 && fc2 && reference && fc1_out && act &&
+                    split_out && graph_out,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f);
+        for (size_t c = 0; c < fc1_width; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                fc1[c * k + k2] = f32_to_f16(
+                    (float)(((int)((c * 5 + k2 * 11) % 13)) - 6) * 0.03125f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < hidden; k2++)
+                fc2[c * hidden + k2] = f32_to_f16(
+                    (float)(((int)((c * 3 + k2 * 7) % 11)) - 5) * 0.03125f);
+        // CPU reference mirroring the graph's rounding boundaries.
+        for (size_t r = 0; r < rows; r++) {
+            for (size_t c = 0; c < fc1_width; c++) {
+                float sum = 0.0f;
+                for (size_t k2 = 0; k2 < k; k2++)
+                    sum += f16_to_f32(f32_to_f16(bf16_to_f32(input[r * k + k2]))) *
+                           f16_to_f32(fc1[c * k + k2]);
+                fc1_out[r * fc1_width + c] = f32_to_f16(sum);
+            }
+            for (size_t c = 0; c < hidden; c++) {
+                const float gate = f16_to_f32(fc1_out[r * fc1_width + c]);
+                const float up =
+                    f16_to_f32(fc1_out[r * fc1_width + hidden + c]);
+                act[r * hidden + c] = f32_to_f16(gate / (1.0f + expf(-gate)) *
+                                                 up * (1.0f / 256.0f));
+            }
+            for (size_t c = 0; c < n; c++) {
+                float sum = 0.0f;
+                for (size_t k2 = 0; k2 < hidden; k2++)
+                    sum += f16_to_f32(act[r * hidden + k2]) *
+                           f16_to_f32(fc2[c * hidden + k2]);
+                reference[r * n + c] =
+                    f32_to_bf16(f16_to_f32(f32_to_f16(sum)) * 256.0f);
+            }
+        }
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_fc1 =
+            h3_gpu_tensor_load(gpu, fc1, fc1_width * k, H3_GPU_F16);
+        h3_gpu_tensor *t_fc2 =
+            h3_gpu_tensor_load(gpu, fc2, (size_t)n * hidden, H3_GPU_F16);
+        h3_gpu_tensor *t_split =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        h3_gpu_tensor *t_graph =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_fc1 && t_fc2 && t_split && t_graph,
+                "tensor allocation failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_split, t_input,
+                                                  t_fc1, t_fc2, rows, k,
+                                                  hidden, n),
+                    "un-fused f16 MLP small");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_split, split_out, (size_t)rows * n),
+                "read failed");
+        if (gated) {
+            require(h3_gpu_get_stats(gpu, &after),
+                    "cannot read Metal statistics");
+            require(after.mma_linear_dispatches ==
+                        before.mma_linear_dispatches + 2,
+                    "un-fused f16 MLP did not take the MMA dispatch path");
+            before = after;
+        }
+        double scale = 0.0, worst = 0.0, worst_graph = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double want = bf16_to_f32(reference[i]);
+            if (fabs(want) > scale) scale = fabs(want);
+            const double delta = fabs(bf16_to_f32(split_out[i]) - want);
+            if (delta > worst) worst = delta;
+        }
+        printf("f16 MLP split %ux%ux%ux%u: max abs %.4g vs CPU reference "
+               "(scale %.4g)\n", rows, k, hidden, n, worst, scale);
+        require(worst <= 0.02 * (scale > 16.0 ? scale : 16.0),
+                "un-fused f16 MLP diverges from the CPU reference");
+        // Graph-forced run (H3_DISABLE_MMA_LINEAR) — the established
+        // path; the split must agree with it.
+        putenv("H3_DISABLE_MMA_LINEAR=1");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_graph, t_input,
+                                                  t_fc1, t_fc2, rows, k,
+                                                  hidden, n),
+                    "graph f16 MLP small");
+        require(h3_gpu_submit(gpu), "submit failed");
+        unsetenv("H3_DISABLE_MMA_LINEAR");
+        require(h3_gpu_tensor_read(t_graph, graph_out, (size_t)rows * n),
+                "read failed");
+        if (gated) {
+            require(h3_gpu_get_stats(gpu, &after),
+                    "cannot read Metal statistics");
+            require(after.mma_linear_dispatches == before.mma_linear_dispatches,
+                    "graph-forced f16 MLP took the MMA dispatch path");
+        }
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double delta = fabs(bf16_to_f32(split_out[i]) -
+                                      bf16_to_f32(graph_out[i]));
+            if (delta > worst_graph) worst_graph = delta;
+        }
+        printf("f16 MLP split %ux%ux%ux%u: max abs %.4g vs fused graph\n",
+               rows, k, hidden, n, worst_graph);
+        require(worst_graph <= 0.02 * (scale > 16.0 ? scale : 16.0),
+                "un-fused f16 MLP diverges from the fused graph");
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_fc1);
+        h3_gpu_tensor_free(t_fc2);
+        h3_gpu_tensor_free(t_split);
+        h3_gpu_tensor_free(t_graph);
+        free(input); free(fc1); free(fc2); free(reference);
+        free(fc1_out); free(act); free(split_out); free(graph_out);
+    }
+
+    // ---- production shape: split vs graph at m32n256 dims ----
+    {
+        const uint32_t rows = 4096, k = 5376, hidden = 14336, n = 5376;
+        const size_t fc1_width = (size_t)hidden * 2;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *fc1 = malloc(fc1_width * k * sizeof(*fc1));
+        uint16_t *fc2 = malloc((size_t)n * hidden * sizeof(*fc2));
+        uint16_t *split_out = malloc((size_t)rows * n * sizeof(*split_out));
+        uint16_t *graph_out = malloc((size_t)rows * n * sizeof(*graph_out));
+        require(input && fc1 && fc2 && split_out && graph_out,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 11 + c * 7) % 19)) - 9) * 0.0625f);
+        for (size_t c = 0; c < fc1_width; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                fc1[c * k + k2] = f32_to_f16(
+                    (float)(((int)((c * 13 + k2 * 5) % 23)) - 11) * 0.03125f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < hidden; k2++)
+                fc2[c * hidden + k2] = f32_to_f16(
+                    (float)(((int)((c * 3 + k2 * 11) % 17)) - 8) * 0.03125f);
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_fc1 =
+            h3_gpu_tensor_load(gpu, fc1, fc1_width * k, H3_GPU_F16);
+        h3_gpu_tensor *t_fc2 =
+            h3_gpu_tensor_load(gpu, fc2, (size_t)n * hidden, H3_GPU_F16);
+        h3_gpu_tensor *t_split =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        h3_gpu_tensor *t_graph =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_fc1 && t_fc2 && t_split && t_graph,
+                "tensor allocation failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_split, t_input,
+                                                  t_fc1, t_fc2, rows, k,
+                                                  hidden, n),
+                    "un-fused f16 MLP production shape");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_split, split_out, (size_t)rows * n),
+                "read failed");
+        if (gated) {
+            require(h3_gpu_get_stats(gpu, &after),
+                    "cannot read Metal statistics");
+            require(after.mma_linear_dispatches ==
+                        before.mma_linear_dispatches + 2,
+                    "un-fused f16 MLP production shape did not take the MMA "
+                    "dispatch path");
+        }
+        putenv("H3_DISABLE_MMA_LINEAR=1");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_graph, t_input,
+                                                  t_fc1, t_fc2, rows, k,
+                                                  hidden, n),
+                    "graph f16 MLP production shape");
+        require(h3_gpu_submit(gpu), "submit failed");
+        unsetenv("H3_DISABLE_MMA_LINEAR");
+        require(h3_gpu_tensor_read(t_graph, graph_out, (size_t)rows * n),
+                "read failed");
+        double scale = 0.0, worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double want = bf16_to_f32(split_out[i]);
+            if (fabs(want) > scale) scale = fabs(want);
+            const double delta = fabs(want - bf16_to_f32(graph_out[i]));
+            if (delta > worst) worst = delta;
+        }
+        printf("f16 MLP split %ux%ux%ux%u: max abs %.4g vs fused graph "
+               "(scale %.4g)\n", rows, k, hidden, n, worst, scale);
+        require(worst <= 0.02 * (scale > 16.0 ? scale : 16.0),
+                "un-fused f16 MLP production shape diverges from the graph");
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_fc1);
+        h3_gpu_tensor_free(t_fc2);
+        h3_gpu_tensor_free(t_split);
+        h3_gpu_tensor_free(t_graph);
+        free(input); free(fc1); free(fc2); free(split_out); free(graph_out);
+    }
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
@@ -400,7 +629,9 @@ int main(void) {
     }
     test_mma_linear(gpu);
     test_bf16_linear(gpu);
+    test_f16_mlp_split(gpu);
     h3_gpu_free(gpu);
-    puts("ok: simdgroup MMA F16/BF16 linear matches references at both tiles");
+    puts("ok: simdgroup MMA F16/BF16 linear and the un-fused f16 MLP match "
+         "references at both tiles");
     return 0;
 }
