@@ -99,11 +99,12 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3MLP
 @end
 
-// Cached scratch for the un-fused f16 MLP (FC1 / SwiGLU / FC2 as
-// separate dispatches): one entry per shape, kept for the GPU lifetime
+// Cached scratch for the un-fused MLP splits (FC1 / SwiGLU / FC2 as
+// separate dispatches; f16 scale-256 and bf16 variants share the class,
+// keyed by dtype): one entry per shape, kept for the GPU lifetime
 // so the big intermediates are allocated once. Released with the cache
 // at teardown; the diagnostic live-bytes stat is not decremented per
-// tensor (teardown-only).
+// tensor (teardown-only). Slots that a variant does not use stay nil.
 @interface H3MLPSplit : NSObject
 @property(nonatomic, strong) H3Tensor *input; // rows * input_dim, f16
 @property(nonatomic, strong) H3Tensor *fc1;   // rows * hidden_dim * 2, f16
@@ -111,6 +112,16 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) H3Tensor *fc2;   // rows * output_dim, f16
 @end
 @implementation H3MLPSplit
+@end
+
+// Cached scratch for the un-fused scale-64 linear (input scale, matmul,
+// epilogue): one entry per shape, kept for the GPU lifetime so the
+// intermediates are allocated once. Released with the cache at teardown.
+@interface H3LinearSplit : NSObject
+@property(nonatomic, strong) H3Tensor *input;  // rows * input_dim, f16 (scaled)
+@property(nonatomic, strong) H3Tensor *matmul; // rows * output_dim, f16
+@end
+@implementation H3LinearSplit
 @end
 
 @interface H3Conv : NSObject
@@ -204,6 +215,7 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Linear *> *linearCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLP *> *mlpCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Norm *> *normCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Embed *> *embedCache;
@@ -585,6 +597,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.linearCache = [NSMutableDictionary dictionary];
         gpu.mlpCache = [NSMutableDictionary dictionary];
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
+        gpu.linearSplitCache = [NSMutableDictionary dictionary];
         gpu.convCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
@@ -642,7 +655,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_video_qkv_rope_f32",
             @"h3_adaln_f32", @"h3_gate_f32", @"h3_qkv_rope_f32",
             @"h3_swiglu_f32",
-            @"h3_swiglu_scaled_f16", @"h3_scale_cast_f16_bf16",
+            @"h3_swiglu_scaled_f16", @"h3_scale_cast_f16_to_bf16",
+            @"h3_scale_f16", @"h3_scale_bias_cast_f16_to_bf16",
             @"h3_adaln_bf16", @"h3_gate_bf16",
             @"h3_rms_inverse_bf16", @"h3_adaln_linear_bf16",
             @"h3_gate_adaln_bf16", @"h3_gate_adaln_bf16_exact_simd",
@@ -769,6 +783,7 @@ void h3_gpu_free(h3_gpu *gpu) {
         object.sdpaCache = nil;
         object.linearCache = nil;
         object.mlpSplitCache = nil;
+        object.linearSplitCache = nil;
         object.pipelines = nil;
         object.library = nil;
         object.queue = nil;
@@ -1283,7 +1298,8 @@ typedef struct {
 } vae_encoder_norm_args;
 typedef struct { uint32_t rows, width; } swiglu_args;
 typedef struct { uint32_t rows, width; float scale; } swiglu_scale_args;
-typedef struct { uint32_t count; float scale; } scale_cast_args;
+typedef struct { uint32_t count; float scale; } scale_args;
+typedef struct { uint32_t rows, width; float scale; uint32_t has_bias; } scale_bias_cast_args;
 typedef struct { uint32_t elements, approximate; } gelu_bf16_args;
 typedef struct { uint32_t tokens, vocab_size, width; } embedding_args;
 typedef struct { uint32_t sequence, heads, head_dim; float epsilon; } head_norm_args;
@@ -2164,7 +2180,7 @@ static inline H3MLP *h3_gpu_mlp_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_
 // (no scale chain in this graph). Scratch (fc1 out + act, bf16) is
 // cached per shape for the GPU lifetime; the f16 scale-256 variant has
 // its own split above.
-static int h3_gpu_mlp_bf16_split(h3_gpu *opaque, h3_gpu_tensor *output,
+static int h3_gpu_mlp_split_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *input,
                                  const h3_gpu_tensor *fc1,
                                  const h3_gpu_tensor *fc2, uint32_t rows,
@@ -2230,7 +2246,7 @@ int h3_gpu_mlp(h3_gpu *opaque, h3_gpu_tensor *output,
                                    hidden_dim * 2, &tile, &tile_m, &tile_n) &&
             h3_gpu_mma_linear_tile(gpu, H3_GPU_BF16, rows, hidden_dim,
                                    output_dim, &tile, &tile_m, &tile_n))
-            return h3_gpu_mlp_bf16_split(opaque, output, input, fc1, fc2,
+            return h3_gpu_mlp_split_bf16(opaque, output, input, fc1, fc2,
                                          rows, input_dim, hidden_dim,
                                          output_dim);
     }
@@ -5202,6 +5218,64 @@ static inline int h3_gpu_linear_f16_scale_64_mps(H3GPU *gpu, h3_gpu_tensor *outp
     return 1;
 }
 
+// Un-fused scale-64 linear: the graph's chain as separate dispatches so
+// the matmul rides h3_gpu_linear (and therefore the MMA-linear gate)
+// instead of hiding inside one MPSGraph encode. Numerics mirror the
+// graph: input divided by 64 in f16 (exact — power of two), f16 matmul
+// with fp32 accumulation, then x64 + bias in fp32 cast to bf16. Bias
+// stays out of the matmul: the graph adds it after the x64, in fp32.
+// Scratch (scaled input + matmul result, f16) cached per shape.
+static int h3_gpu_linear_split_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
+                                    const h3_gpu_tensor *input,
+                                    const h3_gpu_tensor *weight,
+                                    const h3_gpu_tensor *bias, uint32_t rows,
+                                    uint32_t input_dim, uint32_t output_dim) {
+    H3GPU *gpu = GPU(opaque);
+    NSString *key = [NSString stringWithFormat:@"f16scale64:%u:%u:%u",
+                     rows, input_dim, output_dim];
+    H3LinearSplit *scratch = gpu.linearSplitCache[key];
+    if (!scratch) {
+        scratch = [[H3LinearSplit alloc] init];
+        // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
+        // strong properties (one owner, released with the cache).
+        scratch.input = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * input_dim, H3_GPU_F16));
+        scratch.matmul = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * output_dim, H3_GPU_F16));
+        if (!scratch.input || !scratch.matmul) {
+            h3_gpu_set_error(gpu, @"cannot allocate un-fused scale-64 linear scratch");
+            return 0;
+        }
+        gpu.linearSplitCache[key] = scratch;
+    }
+    if (!h3_gpu_require_command(gpu)) return 0;
+    // input / 64, matching the graph's f16 range guard. The scale
+    // kernel takes its element count in constant buffer 2.
+    uint32_t input_count = rows * input_dim;
+    scale_args scale = {input_count, 1.0f / 64.0f};
+    if (!h3_gpu_dispatch_1d(gpu, @"h3_scale_f16", input_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:scratch.input.buffer offset:0 atIndex:1];
+            [encoder setBytes:&scale length:sizeof(scale) atIndex:2];
+        })) return 0;
+    if (!h3_gpu_linear(opaque, (h3_gpu_tensor *)(__bridge void *)scratch.matmul,
+                       (h3_gpu_tensor *)(__bridge void *)scratch.input, weight,
+                       NULL, rows, input_dim, output_dim)) return 0;
+    scale_bias_cast_args epilogue = {rows, output_dim, 64.0f, bias ? 1u : 0u};
+    if (!h3_gpu_dispatch_2d(gpu, @"h3_scale_bias_cast_f16_to_bf16",
+                            output_dim, rows,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:scratch.matmul.buffer offset:0 atIndex:0];
+            [encoder setBuffer:(bias ? TENSOR(bias).buffer
+                                     : scratch.matmul.buffer)
+                        offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:2];
+            [encoder setBytes:&epilogue length:sizeof(epilogue) atIndex:3];
+        })) return 0;
+    return 1;
+}
+
 int h3_gpu_linear_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
                          const h3_gpu_tensor *input,
                          const h3_gpu_tensor *weight,
@@ -5215,11 +5289,19 @@ int h3_gpu_linear_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F16, @"linear weight") ||
         !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_BF16, @"linear output") ||
         (bias && !h3_gpu_require_dtype(gpu, bias, output_dim, H3_GPU_F16, @"linear bias"))) return 0;
+    // Un-fuse when the matmul is MMA territory (same predicate as
+    // h3_gpu_linear; H3_DISABLE_MMA_LINEAR and off-gate shapes keep the
+    // MPS graph).
+    const char *tile = NULL;
+    uint32_t tile_m = 0, tile_n = 0;
+    if (h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim, output_dim,
+                               &tile, &tile_m, &tile_n))
+        return h3_gpu_linear_split_f16_scale_64(opaque, output, input, weight,
+                                                bias, rows, input_dim,
+                                                output_dim);
     if (rows >= 32 && input_dim >= 256 && output_dim >= 256 &&
         h3_gpu_linear_f16_scale_64_mps(gpu, output, input, weight, bias, rows,
                           input_dim, output_dim)) return 1;
-    printf("\nh3_linear_f16_scale_64\n");
-    fflush(stdout);
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
     if (!h3_gpu_require_command(gpu)) return 0;
@@ -5304,7 +5386,7 @@ static inline H3MLP *h3_gpu_mlp_graph_f16_scale_256(H3GPU *gpu, uint32_t rows,
 // f16 with fp32 accumulation, SwiGLU in fp32 with the graph's 1/256
 // range guard rounded back to f16, FC2 likewise, output multiplied by
 // 256 in fp32 and cast to bf16.
-static int h3_gpu_mlp_f16_scale_256_split(h3_gpu *opaque, h3_gpu_tensor *output,
+static int h3_gpu_mlp_split_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
                                     const h3_gpu_tensor *input,
                                     const h3_gpu_tensor *fc1,
                                     const h3_gpu_tensor *fc2, uint32_t rows,
@@ -5356,8 +5438,8 @@ static int h3_gpu_mlp_f16_scale_256_split(h3_gpu *opaque, h3_gpu_tensor *output,
     if (!h3_gpu_linear(opaque, (h3_gpu_tensor *)(__bridge void *)scratch.fc2,
                        (h3_gpu_tensor *)(__bridge void *)scratch.act, fc2,
                        NULL, rows, hidden_dim, output_dim)) return 0;
-    scale_cast_args cast = {rows * output_dim, 256.0f};
-    if (!h3_gpu_dispatch_1d(gpu, @"h3_scale_cast_f16_bf16",
+    scale_args cast = {rows * output_dim, 256.0f};
+    if (!h3_gpu_dispatch_1d(gpu, @"h3_scale_cast_f16_to_bf16",
                             rows * output_dim,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:scratch.fc2.buffer offset:0 atIndex:0];
@@ -5389,7 +5471,7 @@ int h3_gpu_mlp_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
                                hidden_dim * 2, &tile, &tile_m, &tile_n) &&
         h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, hidden_dim,
                                output_dim, &tile, &tile_m, &tile_n))
-        return h3_gpu_mlp_f16_scale_256_split(opaque, output, input, fc1,
+        return h3_gpu_mlp_split_f16_scale_256(opaque, output, input, fc1,
                                               fc2, rows, input_dim,
                                               hidden_dim, output_dim);
     H3MLP *mlp = h3_gpu_mlp_graph_f16_scale_256(gpu, rows, input_dim, hidden_dim,
