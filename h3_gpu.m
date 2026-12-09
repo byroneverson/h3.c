@@ -124,6 +124,16 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3LinearSplit
 @end
 
+// Cached scratch for the SDPA flash V^T staging ([head, dim, token],
+// tokens padded to a multiple of 32): one entry per (sequence, heads),
+// kept for the GPU lifetime so the staging buffer is allocated once and
+// reused by every block and step. Released with the caches at teardown.
+@interface H3SDPAFlash : NSObject
+@property(nonatomic, strong) H3Tensor *vt;
+@end
+@implementation H3SDPAFlash
+@end
+
 @interface H3Conv : NSObject
 @property(nonatomic, strong) MPSGraph *graph;
 @property(nonatomic, strong) MPSGraphTensor *input;
@@ -216,6 +226,7 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLP *> *mlpCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Norm *> *normCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Embed *> *embedCache;
@@ -598,6 +609,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.mlpCache = [NSMutableDictionary dictionary];
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.linearSplitCache = [NSMutableDictionary dictionary];
+        gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
         gpu.convCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
@@ -698,6 +710,13 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // forced family-8 compile).
             [names addObject:@"h3_linear_m32n256_bf16"];
             [names addObject:@"h3_linear_m64n128_bf16"];
+            // K7 increment 4: register-MMA flash attention for the DiT
+            // full (non-causal) SDPA, adapted from splash-m1's Apple7/8
+            // register-matrix paged attention; dispatched from
+            // h3_gpu_sdpa_flash_bf16 (gate: bf16, head_dim 128, family
+            // 7-9, H3_DISABLE_SDPA_FLASH opts out).
+            [names addObject:@"h3_sdpa_flash_bf16"];
+            [names addObject:@"h3_sdpa_vt_bf16"];
         }
         if (gpu.tensorOpsEnabled) {
             [names addObject:@"h3_attention_sparse_128_mpp"];
@@ -784,6 +803,7 @@ void h3_gpu_free(h3_gpu *gpu) {
         object.linearCache = nil;
         object.mlpSplitCache = nil;
         object.linearSplitCache = nil;
+        object.sdpaFlashCache = nil;
         object.pipelines = nil;
         object.library = nil;
         object.queue = nil;
@@ -1262,6 +1282,17 @@ void h3_gpu_profile_mark(h3_gpu *opaque, const char *phase) {
 }
 
 typedef struct { uint32_t rows, input_dim, output_dim, has_bias; } linear_args;
+// K7 increment 4: register-MMA flash attention (h3_sdpa_flash_bf16 /
+// h3_sdpa_vt_bf16 in h3_shaders.metal; dispatched from
+// h3_gpu_sdpa_flash_bf16).
+typedef struct {
+    uint32_t sequence, q_row_stride, q_head_stride, k_row_stride,
+        k_head_stride, vt_dim_stride, o_row_stride, o_head_stride;
+    float scale;
+} sdpa_flash_args;
+typedef struct {
+    uint32_t sequence, v_row_stride, v_head_stride, vt_dim_stride;
+} sdpa_vt_args;
 typedef struct { uint32_t rows, columns; float clip; } int8_quant_args;
 typedef struct {
     uint32_t rows, padded_rows, heads, head_dim;
@@ -2418,6 +2449,116 @@ int h3_gpu_sdpa_head_major_output(
                      uint32_t heads, uint32_t head_dim, float scale) {
     return h3_gpu_sdpa_impl(opaque, output, query, key, value, 1, sequence, heads,
                        head_dim, scale, 0, 1);
+}
+
+// K7 increment 4 gate: the register-MMA flash attention covers bf16
+// full (non-causal) SDPA at head_dim 128 on family 7-9 — the same MMA
+// territory as the bf16 linear tiles. H3_DISABLE_SDPA_FLASH opts out
+// for A/B against the MPSGraph path.
+static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
+                                uint32_t heads, uint32_t head_dim) {
+    if (getenv("H3_DISABLE_SDPA_FLASH") != NULL) return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    if (head_dim != 128 || !sequence || !heads) return 0;
+    return 1;
+}
+
+int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t sequence,
+                           uint32_t heads, uint32_t head_dim, float scale,
+                           int output_head_major) {
+    h3_gpu_dtype dtype = TENSOR(output).dtype;
+    if (dtype != H3_GPU_BF16 || TENSOR(query).dtype != dtype ||
+        TENSOR(key).dtype != dtype || TENSOR(value).dtype != dtype) return 0;
+    H3GPU *gpu = GPU(opaque);
+    if (!h3_gpu_sdpa_flash_ok(gpu, sequence, heads, head_dim)) return 0;
+    size_t count = (size_t)sequence * heads * head_dim;
+    if (!h3_gpu_require_command(gpu) ||
+        !h3_gpu_require_elements(gpu, query, count, @"flash SDPA query") ||
+        !h3_gpu_require_elements(gpu, key, count, @"flash SDPA key") ||
+        !h3_gpu_require_elements(gpu, value, count, @"flash SDPA value") ||
+        !h3_gpu_require_elements(gpu, output, count, @"flash SDPA output"))
+        return 0;
+    // V^T staging buffer ([head, dim, token], tokens padded to 32),
+    // cached per (sequence, heads) so every block and step reuses it.
+    const uint32_t vt_stride = (sequence + 31) & ~31u;
+    NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u",
+                                              sequence, heads];
+    H3SDPAFlash *scratch = gpu.sdpaFlashCache[cacheKey];
+    if (!scratch) {
+        scratch = [[H3SDPAFlash alloc] init];
+        // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
+        // strong property (one owner, released with the cache).
+        scratch.vt = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque,
+                              (size_t)heads * head_dim * vt_stride,
+                              H3_GPU_BF16));
+        if (!scratch.vt) {
+            h3_gpu_set_error(gpu,
+                             @"cannot allocate flash SDPA V^T scratch");
+            return 0;
+        }
+        gpu.sdpaFlashCache[cacheKey] = scratch;
+    }
+    h3_gpu_tensor *t_vt = (h3_gpu_tensor *)(__bridge void *)scratch.vt;
+    id<MTLComputePipelineState> vt_pipeline =
+        h3_gpu_pipeline(gpu, @"h3_sdpa_vt_bf16");
+    id<MTLComputePipelineState> pipeline =
+        h3_gpu_pipeline(gpu, @"h3_sdpa_flash_bf16");
+    if (!vt_pipeline || !pipeline) return 0;
+    // Input layout: head-major [1, heads, sequence, head_dim] when a
+    // fused producer set the flag, else row-major
+    // [1, sequence, heads, head_dim] — the same detection as
+    // h3_gpu_sdpa_impl. The flag is consumed only now that dispatch is
+    // guaranteed, so a gated-out caller can still fall back to the
+    // graph path with it intact.
+    const int headMajor = gpu.headMajorSDPAInputs;
+    gpu.headMajorSDPAInputs = NO;
+    const uint32_t row_stride = headMajor ? head_dim : heads * head_dim;
+    const uint32_t head_stride = headMajor ? sequence * head_dim : head_dim;
+    const uint32_t o_row_stride =
+        output_head_major ? head_dim : heads * head_dim;
+    const uint32_t o_head_stride =
+        output_head_major ? sequence * head_dim : head_dim;
+
+    sdpa_vt_args vt_args = {sequence, row_stride, head_stride, vt_stride};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:vt_pipeline];
+        [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(t_vt).buffer offset:0 atIndex:1];
+        [encoder setBytes:&vt_args length:sizeof(vt_args) atIndex:2];
+        [encoder dispatchThreadgroups:
+            MTLSizeMake(vt_stride / 32, head_dim / 32, heads)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder endEncoding];
+    }
+
+    sdpa_flash_args args = {sequence, row_stride, head_stride,
+                            row_stride, head_stride, vt_stride,
+                            o_row_stride, o_head_stride, scale};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(t_vt).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        [encoder dispatchThreadgroups:
+            MTLSizeMake((sequence + 31) / 32, heads, 1)
+                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches += 2;
+    gpu.stats = stats;
+    return 1;
 }
 
 int h3_gpu_patch_linear_offset_bf16(

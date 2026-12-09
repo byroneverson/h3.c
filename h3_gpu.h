@@ -209,6 +209,21 @@ int h3_gpu_sdpa_head_major_output(h3_gpu *gpu, h3_gpu_tensor *output,
                                   const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                                   const h3_gpu_tensor *value, uint32_t sequence,
                                   uint32_t heads, uint32_t head_dim, float scale);
+/* Register-MMA flash attention (bf16, head_dim 128, non-causal) for the
+ * DiT full self-attention on family 7-9, replacing the MPSGraph SDPA
+ * encode with two GPU dispatches (a V^T staging transpose plus the
+ * flash kernel). Input layout follows the headMajorSDPAInputs flag set
+ * by the fused QKV producers, like h3_gpu_sdpa; output_head_major keeps
+ * the native [head,row,dimension] output like
+ * h3_gpu_sdpa_head_major_output. Returns 0 without setting an error
+ * when the shape or family falls outside the gate (or
+ * H3_DISABLE_SDPA_FLASH is set) so callers can fall back to the
+ * MPSGraph path; real failures set an error. */
+int h3_gpu_sdpa_flash_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query, const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t sequence,
+                           uint32_t heads, uint32_t head_dim, float scale,
+                           int output_head_major);
 
 int h3_gpu_patch_linear_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                              const h3_gpu_tensor *input,

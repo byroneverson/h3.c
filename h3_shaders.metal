@@ -890,6 +890,334 @@ H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 
 #endif /* H3_GPU_FAMILY 7..9 (bf16 tiles) */
 
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+
+// =====================================================================
+// K7 increment 4: register-MMA flash attention for the DiT full
+// (non-causal) SDPA, bf16, family 7-9 — adapted from splash-m1's
+// Apple7/8 register-matrix paged attention (paged_attention_sgf.h).
+//
+// The fragment algebra is the one h3_linear_tile_bf16 already runs on
+// these families: operands widen to exact fp32 by bit shift, the MMAs
+// are fp32, and the online softmax lives in registers. The S^T = K Q^T
+// scores land in exactly the fragment layout PV = V^T P^T takes as its
+// B operand, so no threadgroup memory or barrier sits between the two
+// matmuls; each simdgroup owns eight query rows (fused with the next
+// row) and runs the whole online softmax for them.
+//
+// Differences from splash: contiguous strides instead of a paged KV
+// cache; no causal mask or window (the DiT attends over the full packed
+// sequence — only the sequence tail is masked, and key loads clamp to
+// the last real row so masked garbage never faults); V arrives
+// pre-transposed as [head, dim, token] from h3_sdpa_vt_bf16 (splash's
+// cache stores V transposed; h3c's QKV are [token, dim]); the score
+// scale is a runtime argument; probabilities stay fp32 (splash rounds
+// them to bf16 only to match its MPP tile); and the finished rows are
+// normalized and stored as bf16 instead of fp32 partials plus
+// statistics (one pass per row block, no combine kernel).
+//
+// One threadgroup: 128 threads, four simdgroups, 32 query rows (eight
+// each); key tiles of 32. Grid: {ceil(sequence / 32), heads}. The only
+// threadgroup memory is the per-lane Q^T staging (four simdgroups x 32
+// lanes x head_dim/8 packed bf16 pairs = 8 KiB at head_dim 128); each
+// lane reads back only its own words, so no barrier is needed.
+// =====================================================================
+
+struct sdpa_flash_args {
+    uint sequence;
+    uint q_row_stride;   // elements between query rows within a head
+    uint q_head_stride;  // elements between heads
+    uint k_row_stride;
+    uint k_head_stride;
+    uint vt_dim_stride;  // elements between V^T dim rows (sequence rounded up to 32)
+    uint o_row_stride;
+    uint o_head_stride;
+    float scale;         // applied to scores (1/sqrt(head_dim))
+};
+
+struct sdpa_vt_args {
+    uint sequence;
+    uint v_row_stride;   // elements between V rows within a head
+    uint v_head_stride;  // elements between heads
+    uint vt_dim_stride;  // elements between V^T dim rows (sequence rounded up to 32)
+};
+
+// Token of key-tile position (fm, s) — splash's page_token: the 32
+// tokens a simdgroup's four score tiles cover.
+inline uint h3_attn_page_token(uint fm, uint s) {
+    return 8 * (fm >> 1) + 4 * (s >> 1) + (s & 1) + 2 * (fm & 1);
+}
+
+// Offset inside a 64-dimension block of a key row at QK step t —
+// splash's block_dimension: the dimension the lane's B operand must
+// carry for the A (key) and B (query^T) operands to agree on k.
+inline uint h3_attn_block_dimension(uint fm, uint t) {
+    return 16 * (fm >> 1) + 4 * (t >> 1) + (t & 1) + 2 * (fm & 1);
+}
+
+// One word holding two bf16 values, widened to exact fp32 (low, high).
+inline float2 h3_bf16_pair(uint word) {
+    return float2(as_type<float>(word << 16),
+                  as_type<float>(word & 0xFFFF0000u));
+}
+
+// The low (high = false) or high bf16 of two words, widened to fp32.
+inline float2 h3_bf16_halves(uint a, uint b, bool high) {
+    return high ? float2(as_type<float>(a & 0xFFFF0000u),
+                         as_type<float>(b & 0xFFFF0000u))
+                : float2(as_type<float>(a << 16),
+                         as_type<float>(b << 16));
+}
+
+kernel void h3_sdpa_flash_bf16(device const ushort *query [[buffer(0)]],
+                               device const ushort *key [[buffer(1)]],
+                               device const ushort *vt [[buffer(2)]],
+                               device ushort *output [[buffer(3)]],
+                               constant sdpa_flash_args &args [[buffer(4)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint D = 128; // head_dim (host gate)
+    constexpr uint N = 32;  // key tile
+    // Per-lane Q^T staging words: 4 simdgroups x 32 lanes x D/8 steps.
+    threadgroup uint qstage[4 * 32 * (D / 8)];
+
+    const uint S = args.sequence;
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint head = tg.y;
+    // This lane's fused query rows are row and row + 1, the columns of
+    // its fragments (as splash's tile). Padded rows (row >= S) read the
+    // last real row; their outputs are never stored.
+    const uint row = tg.x * 32 + sg * 8 + fn;
+    const uint qrow0 = min(row, S - 1);
+    const uint qrow1 = min(row + 1, S - 1);
+
+    device const ushort *q_base = query + ulong(head) * args.q_head_stride;
+    device const ushort *k_base = key + ulong(head) * args.k_head_stride;
+    device const ushort *vt_base =
+        vt + ulong(head) * (D * args.vt_dim_stride);
+    device ushort *o_base = output + ulong(head) * args.o_head_stride;
+
+    // Q^T fragments for all D/8 QK steps, bf16 (row, row+1) pairs,
+    // staged step-major in this lane's own threadgroup words to keep
+    // them out of registers.
+    uint *queries = qstage + sg * (32 * (D / 8));
+    {
+        device const ushort *q0 = q_base + qrow0 * args.q_row_stride;
+        device const ushort *q1 = q_base + qrow1 * args.q_row_stride;
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint t = 0; t < 8; ++t) {
+                const uint d = 64 * b + h3_attn_block_dimension(fm, t);
+                queries[(b * 8 + t) * 32 + lane] =
+                    uint(q0[d]) | (uint(q1[d]) << 16);
+            }
+    }
+
+    // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
+    float2 output_acc[D / 8];
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d)
+        output_acc[d] = float2(0.0f);
+    float2 row_max(-INFINITY), row_sum(0.0f);
+
+    const uint tiles = (S + N - 1) / N;
+    for (uint tile = 0; tile < tiles; ++tile) {
+        const uint token_start = tile * N;
+        // S^T tile s: tokens token_start + page_token(fm, s) x rows
+        // (row, row+1), each tile summing its (b, t) steps in order.
+        float2 scores[4];
+#pragma unroll
+        for (uint s = 0; s < 4; ++s)
+            scores[s] = float2(0.0f);
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                // This lane's sixteen key elements of one 64-dimension
+                // block: dimensions 8 fn .. 8 fn + 15 of one key token,
+                // consumed two per QK step. The token clamps to the last
+                // real row; a masked key's values never reach the
+                // softmax.
+                const uint token =
+                    min(token_start + h3_attn_page_token(fm, s), S - 1);
+                device const ushort *keys =
+                    k_base + ulong(token) * args.k_row_stride + 64 * b +
+                    8 * fn;
+                const uint4 low =
+                    *reinterpret_cast<device const uint4 *>(keys);
+                const uint4 high =
+                    *reinterpret_cast<device const uint4 *>(keys + 8);
+#pragma unroll
+                for (uint t = 0; t < 8; ++t) {
+                    const uint4 words = t < 4 ? low : high;
+                    const uint j = 2 * ((t >> 1) & 1);
+                    const uint wa = j == 0 ? words.x : words.z;
+                    const uint wb = j == 0 ? words.y : words.w;
+                    h3_mma_acc(scores[s],
+                               h3_bf16_halves(wa, wb, t & 1),
+                               h3_bf16_pair(queries[(b * 8 + t) * 32 +
+                                                    lane]));
+                }
+            }
+
+        // Online softmax: scale, then mask the sequence tail; masked
+        // tokens never contribute, whatever the buffers hold.
+        bool seen[4];
+        float2 local_max(-INFINITY);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            const uint token = token_start + h3_attn_page_token(fm, s);
+            seen[s] = token < S;
+            float2 score = scores[s] * float2(args.scale, args.scale);
+            scores[s] = float2(seen[s] ? score.x : -INFINITY,
+                               seen[s] ? score.y : -INFINITY);
+            local_max = max(local_max, scores[s]);
+        }
+        // Lane bits 1, 2 and 4 select fm: the other 28 tokens of these
+        // rows live on those lanes.
+        local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+        const float2 next_max = max(row_max, local_max);
+        float2 weights[4];
+        float2 local_sum(0.0f);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            // P^T tile s is the score tile's own fragment:
+            // B[k = fm][n = fn]. Probabilities stay fp32.
+            float2 p(seen[s] ? fast::exp(scores[s].x - next_max.x) : 0.0f,
+                     seen[s] ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+            weights[s] = p;
+            local_sum += p;
+        }
+        local_sum += simd_shuffle_xor(local_sum, 2);
+        local_sum += simd_shuffle_xor(local_sum, 4);
+        local_sum += simd_shuffle_xor(local_sum, 16);
+        const float2 rescale(
+            next_max.x == -INFINITY || next_max.x == row_max.x
+                ? 1.0f : fast::exp(row_max.x - next_max.x),
+            next_max.y == -INFINITY || next_max.y == row_max.y
+                ? 1.0f : fast::exp(row_max.y - next_max.y));
+        row_sum = row_sum * rescale + local_sum;
+        row_max = next_max;
+        if (simd_any(rescale.x != 1.0f || rescale.y != 1.0f)) {
+#pragma unroll
+            for (uint d = 0; d < D / 8; ++d)
+                output_acc[d] *= rescale;
+        }
+
+        // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T; V^T is
+        // [head, dim, token] with dim stride vt_dim_stride, so this
+        // lane's eight value tokens are one contiguous run. The steps
+        // are spelled out (splash: a nested loop leaves the step index
+        // dynamic, which costs up to 20% in bf16).
+        device const ushort *value_row =
+            vt_base + ulong(fm) * args.vt_dim_stride + token_start +
+            4 * fn;
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+            const uint4 words = *reinterpret_cast<device const uint4 *>(
+                value_row + ulong(d * 8) * args.vt_dim_stride);
+            h3_mma_acc(output_acc[d],
+                       h3_bf16_halves(words.x, words.y, false),
+                       weights[0]);
+            h3_mma_acc(output_acc[d],
+                       h3_bf16_halves(words.x, words.y, true), weights[1]);
+            h3_mma_acc(output_acc[d],
+                       h3_bf16_halves(words.z, words.w, false),
+                       weights[2]);
+            h3_mma_acc(output_acc[d],
+                       h3_bf16_halves(words.z, words.w, true), weights[3]);
+        }
+    }
+
+    // Normalize the finished rows and store bf16. A valid row always
+    // sees at least one key, so row_sum is positive; the guard only
+    // covers the padded rows, which are never stored anyway.
+    const float inv0 = row_sum.x > 0.0f ? 1.0f / row_sum.x : 0.0f;
+    const float inv1 = row_sum.y > 0.0f ? 1.0f / row_sum.y : 0.0f;
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d) {
+        const uint dim = 8 * d + fm;
+        if (row < S)
+            o_base[ulong(row) * args.o_row_stride + dim] =
+                h3_f32_to_bf16(output_acc[d].x * inv0);
+        if (row + 1 < S)
+            o_base[ulong(row + 1) * args.o_row_stride + dim] =
+                h3_f32_to_bf16(output_acc[d].y * inv1);
+    }
+}
+
+// V [head, row, dim] -> V^T [head, dim, token], tokens padded (zeroed)
+// to a multiple of 32 so the flash kernel's contiguous value runs never
+// read past the buffer or see uninitialized bytes (a NaN in V^T would
+// poison the masked PV products). One 32 x 32 tile per threadgroup
+// through a padded staging buffer: coalesced uint4 global loads,
+// conflict-free scalar staging writes, coalesced uint4 global stores.
+kernel void h3_sdpa_vt_bf16(device const ushort *value [[buffer(0)]],
+                            device ushort *vt [[buffer(1)]],
+                            constant sdpa_vt_args &args [[buffer(2)]],
+                            uint3 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint D = 128; // head_dim (host gate)
+    constexpr uint T = 32;  // tokens and dims per tile
+    threadgroup ushort stage[T * (T + 1)]; // padded: conflict-free writes
+    const uint token0 = tg.x * T;
+    const uint dim0 = tg.y * T;
+    const uint head = tg.z;
+
+    // Phase 1: load a 32 x 32 (token, dim) tile, stage token-major.
+    {
+        const uint token_row = tid >> 2;   // 0..31
+        const uint dim_chunk = tid & 3;    // eight dims each
+        const uint token = token0 + token_row;
+        threadgroup ushort *dst =
+            stage + token_row * (T + 1) + 8 * dim_chunk;
+        if (token < args.sequence) {
+            device const ushort *src =
+                value + ulong(head) * args.v_head_stride +
+                ulong(token) * args.v_row_stride + dim0 + 8 * dim_chunk;
+            const uint4 words =
+                *reinterpret_cast<device const uint4 *>(src);
+            dst[0] = ushort(words.x);
+            dst[1] = ushort(words.x >> 16);
+            dst[2] = ushort(words.y);
+            dst[3] = ushort(words.y >> 16);
+            dst[4] = ushort(words.z);
+            dst[5] = ushort(words.z >> 16);
+            dst[6] = ushort(words.w);
+            dst[7] = ushort(words.w >> 16);
+        } else {
+            for (uint i = 0; i < 8; ++i) dst[i] = 0;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: store 32 dims x eight contiguous tokens as uint4 rows.
+    {
+        const uint dim = tid >> 2;         // 0..31
+        const uint token_chunk = tid & 3;  // eight tokens each
+        const uint token = token0 + 8 * token_chunk;
+        device ushort *dst =
+            vt + ulong(head) * (D * args.vt_dim_stride) +
+            ulong(dim0 + dim) * args.vt_dim_stride + token;
+        ushort vals[8];
+        for (uint i = 0; i < 8; ++i)
+            vals[i] = stage[(8 * token_chunk + i) * (T + 1) + dim];
+        *reinterpret_cast<device uint4 *>(dst) =
+            uint4(uint(vals[0]) | (uint(vals[1]) << 16),
+                  uint(vals[2]) | (uint(vals[3]) << 16),
+                  uint(vals[4]) | (uint(vals[5]) << 16),
+                  uint(vals[6]) | (uint(vals[7]) << 16));
+    }
+}
+
+#endif /* H3_GPU_FAMILY 7..9 (SDPA flash) */
+
 kernel void h3_transpose_f32(device const float *input [[buffer(0)]],
                              device float *output [[buffer(1)]],
                              constant uint &rows [[buffer(2)]],
