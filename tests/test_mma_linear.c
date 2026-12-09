@@ -477,7 +477,7 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
         require(t_input && t_fc1 && t_fc2 && t_split && t_graph,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_split, t_input,
+        require_gpu(gpu, h3_gpu_mlp_scale_256_f16(gpu, t_split, t_input,
                                                   t_fc1, t_fc2, rows, k,
                                                   hidden, n),
                     "un-fused f16 MLP small");
@@ -507,7 +507,7 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
         // path; the split must agree with it.
         putenv("H3_DISABLE_MMA_LINEAR=1");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_graph, t_input,
+        require_gpu(gpu, h3_gpu_mlp_scale_256_f16(gpu, t_graph, t_input,
                                                   t_fc1, t_fc2, rows, k,
                                                   hidden, n),
                     "graph f16 MLP small");
@@ -575,7 +575,7 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
         require(t_input && t_fc1 && t_fc2 && t_split && t_graph,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_split, t_input,
+        require_gpu(gpu, h3_gpu_mlp_scale_256_f16(gpu, t_split, t_input,
                                                   t_fc1, t_fc2, rows, k,
                                                   hidden, n),
                     "un-fused f16 MLP production shape");
@@ -592,7 +592,7 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
         }
         putenv("H3_DISABLE_MMA_LINEAR=1");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_mlp_f16_scale_256(gpu, t_graph, t_input,
+        require_gpu(gpu, h3_gpu_mlp_scale_256_f16(gpu, t_graph, t_input,
                                                   t_fc1, t_fc2, rows, k,
                                                   hidden, n),
                     "graph f16 MLP production shape");
@@ -856,7 +856,7 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
 // On f16-gated machines (family 7-8) the default call advances the MMA
 // counter by 1; everywhere else (and with H3_DISABLE_MMA_LINEAR) the
 // graph runs and the counter must not advance.
-static void test_linear_split_f16_scale_64(h3_gpu *gpu) {
+static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
     const int family = h3_gpu_family(gpu);
     const int gated = family >= 7 && family <= 8;
     h3_gpu_stats before, after;
@@ -911,7 +911,7 @@ static void test_linear_split_f16_scale_64(h3_gpu *gpu) {
         require(t_input && t_weight && t_bias && t_split && t_graph,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_linear_f16_scale_64(gpu, t_split, t_input,
+        require_gpu(gpu, h3_gpu_linear_scale_64_f16(gpu, t_split, t_input,
                                                     t_weight, t_bias, rows,
                                                     k, n),
                     "un-fused scale-64 linear small");
@@ -942,7 +942,7 @@ static void test_linear_split_f16_scale_64(h3_gpu *gpu) {
         // path; the split must agree with it.
         putenv("H3_DISABLE_MMA_LINEAR=1");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_linear_f16_scale_64(gpu, t_graph, t_input,
+        require_gpu(gpu, h3_gpu_linear_scale_64_f16(gpu, t_graph, t_input,
                                                     t_weight, t_bias, rows,
                                                     k, n),
                     "graph scale-64 linear small");
@@ -1002,7 +1002,7 @@ static void test_linear_split_f16_scale_64(h3_gpu *gpu) {
         require(t_input && t_weight && t_split && t_graph,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_linear_f16_scale_64(gpu, t_split, t_input,
+        require_gpu(gpu, h3_gpu_linear_scale_64_f16(gpu, t_split, t_input,
                                                     t_weight, NULL, rows,
                                                     k, n),
                     "un-fused scale-64 linear production shape");
@@ -1019,7 +1019,7 @@ static void test_linear_split_f16_scale_64(h3_gpu *gpu) {
         }
         putenv("H3_DISABLE_MMA_LINEAR=1");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        require_gpu(gpu, h3_gpu_linear_f16_scale_64(gpu, t_graph, t_input,
+        require_gpu(gpu, h3_gpu_linear_scale_64_f16(gpu, t_graph, t_input,
                                                     t_weight, NULL, rows,
                                                     k, n),
                     "graph scale-64 linear production shape");
@@ -1058,7 +1058,7 @@ int main(void) {
     test_linear_bf16(gpu);
     test_mlp_split_f16(gpu);
     test_mlp_split_bf16(gpu);
-    test_linear_split_f16_scale_64(gpu);
+    test_linear_split_scale_64_f16(gpu);
     h3_gpu_free(gpu);
     puts("ok: simdgroup MMA F16/BF16 linear and the un-fused f16/bf16 MLPs "
          "and scale-64 linear match references at both tiles");

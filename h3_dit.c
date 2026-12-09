@@ -968,7 +968,7 @@ static int run_refiner_block(h3_dit *dit, const h3_dit_block *weight,
     if (dit->use_f16_dit) {
         OP(h3_gpu_tensor_set_dtype(norm, H3_GPU_BF16),
         "refiner set norm bf16");
-        OP(h3_gpu_linear_f16_scale_64(dit->gpu, branch, qkv, weight->out, NULL,
+        OP(h3_gpu_linear_scale_64_f16(dit->gpu, branch, qkv, weight->out, NULL,
                                       rows, INNER, HIDDEN),
         "refiner attention output (scale 64)");
     } else {
@@ -982,7 +982,7 @@ static int run_refiner_block(h3_dit *dit, const h3_dit_block *weight,
                                 HIDDEN, 1e-5f),
         "refiner MLP norm");
     if (dit->use_f16_dit) {
-        OP(h3_gpu_mlp_f16_scale_256(dit->gpu, branch, norm, weight->fc1, weight->fc2,
+        OP(h3_gpu_mlp_scale_256_f16(dit->gpu, branch, norm, weight->fc1, weight->fc2,
                                     rows, HIDDEN, FFN, HIDDEN),
         "refiner fused MLP (scale 256)");
     } else {
@@ -2820,7 +2820,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         if (dit->use_f16_dit) {
             OP(h3_gpu_tensor_set_dtype(dit->mod_attention, H3_GPU_BF16),
                 "DiT set mod_attention bf16");
-            OP(h3_gpu_linear_f16_scale_64(dit->gpu, dit->attention_output,
+            OP(h3_gpu_linear_scale_64_f16(dit->gpu, dit->attention_output,
                 dit->attention_heads, weight->out, NULL, rows, INNER, HIDDEN),
                "DiT f16 attention output scale 64");
         } else {
@@ -2879,7 +2879,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             HIDDEN), "DiT NAX fused MLP");
     } else if (dit->fused_mlp) {
         if (dit->use_f16_dit)
-            OP(h3_gpu_mlp_f16_scale_256(dit->gpu, mlp_output, dit->mod_mlp,
+            OP(h3_gpu_mlp_scale_256_f16(dit->gpu, mlp_output, dit->mod_mlp,
                 weight->fc1, weight->fc2, rows, HIDDEN, FFN, HIDDEN),
             "DiT f16 fused MLP scale 256");
         else

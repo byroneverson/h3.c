@@ -677,7 +677,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_vae_encoder_pad_f32",
             @"h3_vae_encoder_group_norm_silu_f32",
             @"h3_standardize_f32", @"h3_unstandardize_f32",
-            @"h3_linear_f16_scale_64",
+            @"h3_linear_scale_64_f16",
             @"h3_veda_gather", @"h3_veda_scatter", @"h3_veda_pool",
             @"h3_veda_project", @"h3_veda_select",
             @"h3_attention_sparse_128",
@@ -5121,7 +5121,7 @@ int h3_gpu_unstandardize(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
-static inline H3Linear *h3_gpu_linear_f16_scale_64_graph(H3GPU *gpu, uint32_t rows,
+static inline H3Linear *h3_gpu_linear_scale_64_f16_graph(H3GPU *gpu, uint32_t rows,
                                             uint32_t input_dim, uint32_t output_dim,
                                             int has_bias) {
     @autoreleasepool {
@@ -5172,13 +5172,13 @@ static inline H3Linear *h3_gpu_linear_f16_scale_64_graph(H3GPU *gpu, uint32_t ro
     }
 }
 
-static inline int h3_gpu_linear_f16_scale_64_mps(H3GPU *gpu, h3_gpu_tensor *output,
+static inline int h3_gpu_linear_scale_64_f16_mps(H3GPU *gpu, h3_gpu_tensor *output,
                              const h3_gpu_tensor *input,
                              const h3_gpu_tensor *weight,
                              const h3_gpu_tensor *bias, uint32_t rows,
                              uint32_t input_dim, uint32_t output_dim) {
     if (!h3_gpu_require_command(gpu)) return 0;
-    H3Linear *linear = h3_gpu_linear_f16_scale_64_graph(gpu, rows, input_dim, output_dim,
+    H3Linear *linear = h3_gpu_linear_scale_64_f16_graph(gpu, rows, input_dim, output_dim,
                                            bias != NULL);
     if (!linear) return 0;
     @autoreleasepool {
@@ -5225,7 +5225,7 @@ static inline int h3_gpu_linear_f16_scale_64_mps(H3GPU *gpu, h3_gpu_tensor *outp
 // with fp32 accumulation, then x64 + bias in fp32 cast to bf16. Bias
 // stays out of the matmul: the graph adds it after the x64, in fp32.
 // Scratch (scaled input + matmul result, f16) cached per shape.
-static int h3_gpu_linear_split_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
+static int h3_gpu_linear_split_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                                     const h3_gpu_tensor *input,
                                     const h3_gpu_tensor *weight,
                                     const h3_gpu_tensor *bias, uint32_t rows,
@@ -5276,7 +5276,7 @@ static int h3_gpu_linear_split_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *outpu
     return 1;
 }
 
-int h3_gpu_linear_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
+int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                          const h3_gpu_tensor *input,
                          const h3_gpu_tensor *weight,
                          const h3_gpu_tensor *bias, uint32_t rows,
@@ -5296,17 +5296,17 @@ int h3_gpu_linear_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
     uint32_t tile_m = 0, tile_n = 0;
     if (h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim, output_dim,
                                &tile, &tile_m, &tile_n))
-        return h3_gpu_linear_split_f16_scale_64(opaque, output, input, weight,
+        return h3_gpu_linear_split_scale_64_f16(opaque, output, input, weight,
                                                 bias, rows, input_dim,
                                                 output_dim);
     if (rows >= 32 && input_dim >= 256 && output_dim >= 256 &&
-        h3_gpu_linear_f16_scale_64_mps(gpu, output, input, weight, bias, rows,
+        h3_gpu_linear_scale_64_f16_mps(gpu, output, input, weight, bias, rows,
                           input_dim, output_dim)) return 1;
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
     if (!h3_gpu_require_command(gpu)) return 0;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu,
-                                                           @"h3_linear_f16_scale_64");
+                                                           @"h3_linear_scale_64_f16");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu, @"device cannot dispatch the 16x16 F16 linear tile");
         return 0;
@@ -5330,7 +5330,7 @@ int h3_gpu_linear_f16_scale_64(h3_gpu *opaque, h3_gpu_tensor *output,
     return 1;
 }
 
-static inline H3MLP *h3_gpu_mlp_graph_f16_scale_256(H3GPU *gpu, uint32_t rows,
+static inline H3MLP *h3_gpu_mlp_graph_scale_256_f16(H3GPU *gpu, uint32_t rows,
                                        uint32_t input_dim, uint32_t hidden_dim,
                                        uint32_t output_dim) {
     @autoreleasepool {
@@ -5386,7 +5386,7 @@ static inline H3MLP *h3_gpu_mlp_graph_f16_scale_256(H3GPU *gpu, uint32_t rows,
 // f16 with fp32 accumulation, SwiGLU in fp32 with the graph's 1/256
 // range guard rounded back to f16, FC2 likewise, output multiplied by
 // 256 in fp32 and cast to bf16.
-static int h3_gpu_mlp_split_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
+static int h3_gpu_mlp_split_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                                     const h3_gpu_tensor *input,
                                     const h3_gpu_tensor *fc1,
                                     const h3_gpu_tensor *fc2, uint32_t rows,
@@ -5449,7 +5449,7 @@ static int h3_gpu_mlp_split_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
     return 1;
 }
 
-int h3_gpu_mlp_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
+int h3_gpu_mlp_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                        const h3_gpu_tensor *input,
                        const h3_gpu_tensor *fc1,
                        const h3_gpu_tensor *fc2, uint32_t rows,
@@ -5471,10 +5471,10 @@ int h3_gpu_mlp_f16_scale_256(h3_gpu *opaque, h3_gpu_tensor *output,
                                hidden_dim * 2, &tile, &tile_m, &tile_n) &&
         h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, hidden_dim,
                                output_dim, &tile, &tile_m, &tile_n))
-        return h3_gpu_mlp_split_f16_scale_256(opaque, output, input, fc1,
+        return h3_gpu_mlp_split_scale_256_f16(opaque, output, input, fc1,
                                               fc2, rows, input_dim,
                                               hidden_dim, output_dim);
-    H3MLP *mlp = h3_gpu_mlp_graph_f16_scale_256(gpu, rows, input_dim, hidden_dim,
+    H3MLP *mlp = h3_gpu_mlp_graph_scale_256_f16(gpu, rows, input_dim, hidden_dim,
                                   output_dim);
     if (!mlp) return 0;
     @autoreleasepool {

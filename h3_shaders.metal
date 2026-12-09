@@ -5061,7 +5061,7 @@ kernel void h3_linear_f16_input_bf16(device const ushort *input [[buffer(0)]],
         output[row * args.output_dim + column] = half(sum);
 }
 
-kernel void h3_linear_f16_scale_64(device const half *input [[buffer(0)]],
+kernel void h3_linear_scale_64_f16(device const half *input [[buffer(0)]],
                           device const half *weight [[buffer(1)]],
                           device const half *bias [[buffer(2)]],
                           device ushort *output [[buffer(3)]],

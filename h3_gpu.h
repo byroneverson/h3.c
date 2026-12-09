@@ -585,13 +585,13 @@ int h3_gpu_unstandardize(h3_gpu *gpu, h3_gpu_tensor *output,
                     const h3_gpu_tensor *mean, const h3_gpu_tensor *std,
                     uint32_t elements, uint32_t feature_dim, uint32_t inner_dim);
 
-int h3_gpu_linear_f16_scale_64(h3_gpu *gpu, h3_gpu_tensor *output,
+int h3_gpu_linear_scale_64_f16(h3_gpu *gpu, h3_gpu_tensor *output,
                     const h3_gpu_tensor *input,
                     const h3_gpu_tensor *weight,
                     const h3_gpu_tensor *bias, uint32_t rows,
                     uint32_t input_dim, uint32_t output_dim);
 
-int h3_gpu_mlp_f16_scale_256(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
+int h3_gpu_mlp_scale_256_f16(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     const h3_gpu_tensor *fc1_weight, const h3_gpu_tensor *fc2_weight,
                     uint32_t rows, uint32_t input_dim, uint32_t hidden_dim, uint32_t output_dim);
 
