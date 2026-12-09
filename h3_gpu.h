@@ -32,6 +32,10 @@ typedef struct {
     uint64_t tensor_allocations;
     uint64_t direct_dispatches;
     uint64_t mps_linear_dispatches;
+    /* h3_gpu_linear dispatches that ran the register-streaming simdgroup
+     * MMA linear kernel (Apple7/8 F16 and Apple8/9 BF16 gates) instead
+     * of MPSGraph. */
+    uint64_t mma_linear_dispatches;
     uint64_t mps_conv_dispatches;
     uint64_t mps_sdpa_dispatches;
     uint64_t blit_copies;

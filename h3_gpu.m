@@ -279,7 +279,7 @@ static void h3_gpu_profile_emit(H3GPU *gpu, NSString *phase,
         "h3 profile: %-24s %-14s wall=%8.3fs encode=%7.3fs "
         "wait=%8.3fs root-gpu=%7.3fs "
         "peak=%7.3fGiB alloc=%7.3fGiB submissions=%llu "
-        "direct=%llu linear=%llu conv=%llu attention=%llu\n",
+        "direct=%llu linear=%llu mma_linear=%llu conv=%llu attention=%llu\n",
         label.UTF8String, phase.UTF8String, wall,
         value.command_encode_seconds - start.command_encode_seconds,
         value.command_wait_seconds - start.command_wait_seconds,
@@ -294,6 +294,8 @@ static void h3_gpu_profile_emit(H3GPU *gpu, NSString *phase,
                                                  start.direct_dispatches),
         (unsigned long long)h3_gpu_counter_delta(value.mps_linear_dispatches,
                                                  start.mps_linear_dispatches),
+        (unsigned long long)h3_gpu_counter_delta(value.mma_linear_dispatches,
+                                                 start.mma_linear_dispatches),
         (unsigned long long)h3_gpu_counter_delta(value.mps_conv_dispatches,
                                                  start.mps_conv_dispatches),
         (unsigned long long)h3_gpu_counter_delta(value.mps_sdpa_dispatches,
@@ -651,6 +653,18 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_sol_pool", @"h3_sol_center_keys", @"h3_sol_route",
             @"h3_sol_attention",
         ] mutableCopy];
+        if (family >= 7 && family <= 8) {
+            // Register-streaming simdgroup MMA dense linear for
+            // Apple7/8 (see h3_shaders.metal; dispatched from
+            // h3_gpu_linear).
+            [names addObject:@"h3_linear_m32n256_f16"];
+            [names addObject:@"h3_linear_m64n128_f16"];
+        }
+        if (family >= 8 && family <= 9) {
+            // bf16 twin of the above (Apple8/9 gate in h3_gpu_linear).
+            [names addObject:@"h3_linear_m32n256_bf16"];
+            [names addObject:@"h3_linear_m64n128_bf16"];
+        }
         if (gpu.tensorOpsEnabled) {
             [names addObject:@"h3_attention_sparse_128_mpp"];
             [names addObject:@"h3_linear_bf16_nax_r128"];
@@ -1750,6 +1764,106 @@ skip_tensor_ops:
         return 1;
     }
 skip_tiled:
+    // Register-streaming simdgroup MMA dense linear for F16 on
+    // Apple7/8. On M1 Max: +41-43% over MPSGraph on the deep-K FC2
+    // shape, ahead on every production shape including the f16 cliff
+    // shape, deterministic (no cliff, no slow pick); -2.3 to -2.6%
+    // behind MPSGraph on QKV/FC1. Gate: family 7-8, rows >= 4096 (the
+    // measured regime), rows % 64 == 0 (keeps every load inside the
+    // input buffer — no padding), K % 32 == 0, N % TileN == 0. Tile
+    // pick: m32n256 for K >= 4096 with N % 256 == 0, else m64n128;
+    // everything that does not pass the gate falls through to
+    // MPSGraph. H3_DISABLE_MMA_LINEAR opts out for A/B runs.
+    if (input_dtype == H3_GPU_F16 && gpu.gpuFamily >= 7 && gpu.gpuFamily <= 8 &&
+        rows >= 4096 && (rows % 64) == 0 && (input_dim % 32) == 0 &&
+        getenv("H3_DISABLE_MMA_LINEAR") == NULL) {
+        NSString *tile = nil;
+        uint32_t tile_m = 0, tile_n = 0;
+        if (input_dim >= 4096 && (output_dim % 256) == 0) {
+            tile = @"h3_linear_m32n256_f16";
+            tile_m = 32;
+            tile_n = 256;
+        } else if ((output_dim % 128) == 0) {
+            tile = @"h3_linear_m64n128_f16";
+            tile_m = 64;
+            tile_n = 128;
+        }
+        if (tile) {
+            if (!h3_gpu_require_command(gpu)) return 0;
+            id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+            if (!pipeline) return 0;
+            linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
+            const h3_gpu_tensor *bias_buffer = bias ? bias : input;
+            @autoreleasepool {
+                id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(bias_buffer).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+                [encoder setBytes:&args length:sizeof(args) atIndex:4];
+                // Both wide tiles run 8 simdgroups (256 threads).
+                [encoder dispatchThreadgroups:
+                        MTLSizeMake(rows / tile_m, output_dim / tile_n, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [encoder endEncoding];
+            }
+            h3_gpu_stats stats = gpu.stats;
+            stats.mma_linear_dispatches++;
+            gpu.stats = stats;
+            return 1;
+        }
+    }
+    // Register-streaming simdgroup MMA dense linear for BF16 on
+    // Apple8/9, where the BF16-default DiT otherwise runs its large
+    // linears on MPSGraph bf16. Same structure, shape gates, and tile
+    // pick as the F16 path above; bf16 operands widen to fp32 by bit
+    // shift (exact) and accumulate in fp32. Measured on M1 Max (the
+    // kernel code is family-agnostic): 8.0 TF deterministic at every
+    // production shape, +54-61% over the MPSGraph bf16 anchor
+    // (uniform ~5.2 TF, no cliff), ~88% of the f16 kernel's rate.
+    // Family 7 is deliberately outside this gate; H3_DISABLE_MMA_LINEAR
+    // opts out for A/B runs.
+    if (input_dtype == H3_GPU_BF16 && gpu.gpuFamily >= 8 && gpu.gpuFamily <= 9 &&
+        rows >= 4096 && (rows % 64) == 0 && (input_dim % 32) == 0 &&
+        getenv("H3_DISABLE_MMA_LINEAR") == NULL) {
+        NSString *tile = nil;
+        uint32_t tile_m = 0, tile_n = 0;
+        if (input_dim >= 4096 && (output_dim % 256) == 0) {
+            tile = @"h3_linear_m32n256_bf16";
+            tile_m = 32;
+            tile_n = 256;
+        } else if ((output_dim % 128) == 0) {
+            tile = @"h3_linear_m64n128_bf16";
+            tile_m = 64;
+            tile_n = 128;
+        }
+        if (tile) {
+            if (!h3_gpu_require_command(gpu)) return 0;
+            id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+            if (!pipeline) return 0;
+            linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
+            const h3_gpu_tensor *bias_buffer = bias ? bias : input;
+            @autoreleasepool {
+                id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+                [encoder setComputePipelineState:pipeline];
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(bias_buffer).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+                [encoder setBytes:&args length:sizeof(args) atIndex:4];
+                // Both wide tiles run 8 simdgroups (256 threads).
+                [encoder dispatchThreadgroups:
+                        MTLSizeMake(rows / tile_m, output_dim / tile_n, 1)
+                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                [encoder endEncoding];
+            }
+            h3_gpu_stats stats = gpu.stats;
+            stats.mma_linear_dispatches++;
+            gpu.stats = stats;
+            return 1;
+        }
+    }
     // Use mps graph for larger ops
     if (rows < 32 || input_dim < 256 || output_dim < 256) goto skip_mps;
     if (h3_gpu_linear_mps(gpu, output, input, weight, bias, rows, input_dim, output_dim)) return 1;

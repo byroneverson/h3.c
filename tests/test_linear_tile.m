@@ -1,0 +1,271 @@
+// Kernel-level test for the register-streaming simdgroup MMA linear
+// tiles in h3_shaders.metal: h3_linear_m32n256_f16 / h3_linear_m64n128_f16
+// and their bf16 twins h3_linear_m32n256_bf16 / h3_linear_m64n128_bf16.
+//
+// The production shader is compiled with a forced H3_GPU_FAMILY=8 macro
+// — the kernel code is family-agnostic and the macro only selects what
+// compiles — so all four tiles are verified on any machine, including
+// ones where the host dispatch gates (F16: family 7-8, BF16: family
+// 8-9) would never fire. This is the piece tests/test_mma_linear.c
+// cannot do off-gate: it checks the kernels themselves, not the
+// dispatch.
+//
+// All values are exact in the element dtype (small integer multiples of
+// powers of two), so every product and partial sum is exact in fp32
+// regardless of accumulation order; the CPU reference rounds to the
+// output dtype with the same round-to-nearest-even the shader uses, so
+// the kernel output must match it to within a hair. Grid geometry
+// mirrors h3_gpu_linear: threadgroups (rows/tile_m, N/tile_n), 256
+// threads (8 simdgroups). No fixture needed — runs unconditionally
+// under make test.
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+// Layout-identical to the shader's linear_args.
+typedef struct {
+    uint32_t rows;
+    uint32_t input_dim;
+    uint32_t output_dim;
+    uint32_t has_bias;
+} linear_args_t;
+
+static void fail(const char *message) {
+    fprintf(stderr, "FAIL tests/test_linear_tile.m: %s\n", message);
+    exit(1);
+}
+
+static void require(int condition, const char *message) {
+    if (!condition) fail(message);
+}
+
+// Exact-value fill patterns (same scheme as tests/test_mma_linear.c).
+static float pattern_input(size_t r, size_t c) {
+    return (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f;
+}
+
+static float pattern_weight(size_t c, size_t k) {
+    return (float)(((int)((c * 5 + k * 11) % 13)) - 6) * 0.03125f;
+}
+
+static float pattern_bias(size_t c) {
+    return (float)(((int)((c * 3) % 7)) - 3) * 0.0625f;
+}
+
+static uint16_t f32_to_f16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    const int32_t exponent = (int32_t)((bits >> 23) & 0xffu) - 127 + 15;
+    uint32_t mantissa = bits & 0x7fffffu;
+    if (exponent >= 31) return (uint16_t)(sign | 0x7c00u);
+    if (exponent <= 0) {
+        if (exponent < -10) return (uint16_t)sign;
+        mantissa |= 0x800000u;
+        const uint32_t shift = (uint32_t)(14 - exponent);
+        const uint32_t odd = (mantissa >> shift) & 1u;
+        mantissa = (mantissa >> shift) + odd;
+        return (uint16_t)(sign | mantissa);
+    }
+    const uint32_t lsb = (mantissa >> 13) & 1u;
+    const uint32_t rounded = (mantissa + 0x0fffu + lsb) >> 13;
+    if (rounded == 0x400u)
+        return (uint16_t)(sign | ((uint32_t)(exponent + 1) << 10));
+    return (uint16_t)(sign | ((uint32_t)exponent << 10) | rounded);
+}
+
+static float f16_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
+    const uint32_t exponent = (h >> 10) & 0x1fu;
+    const uint32_t mantissa = h & 0x3ffu;
+    uint32_t bits;
+    if (exponent == 0) {
+        if (mantissa == 0) {
+            bits = sign;
+        } else {
+            uint32_t m = mantissa, s = 0;
+            while (m > 1u) { m >>= 1; s++; }
+            bits = sign | ((103u + s) << 23) |
+                   ((mantissa - (1u << s)) << (23 - s));
+        }
+    } else if (exponent == 0x1fu) {
+        bits = sign | 0x7f800000u | (mantissa << 13);
+    } else {
+        bits = sign | ((exponent + 112u) << 23) | (mantissa << 13);
+    }
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+// bf16 helpers: the same RNE rounding the shader's h3_f32_to_bf16 uses.
+static uint16_t f32_to_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return (uint16_t)(bits >> 16);
+}
+
+static float bf16_to_f32(uint16_t b) {
+    uint32_t bits = (uint32_t)b << 16;
+    float value;
+    memcpy(&value, &bits, sizeof(value));
+    return value;
+}
+
+typedef struct {
+    const char *fn;
+    uint32_t tile_m;
+    uint32_t tile_n;
+    int bf16;
+} tile_t;
+
+// One tile at one shape vs the CPU fp32 reference (bias on). Values are
+// exact in the dtype, so the match must be within a hair of zero.
+static void check_tile(id<MTLDevice> device, id<MTLLibrary> library,
+                       const tile_t *tile, uint32_t rows, uint32_t k,
+                       uint32_t n) {
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [device newComputePipelineStateWithFunction:
+                  [library newFunctionWithName:
+                      [NSString stringWithUTF8String:tile->fn]]
+                                             error:&error];
+    if (!pipeline) {
+        const char *detail = error.localizedDescription.UTF8String;
+        fprintf(stderr, "FAIL tests/test_linear_tile.m: %s: %s\n", tile->fn,
+                detail ? detail : "pipeline creation failed");
+        exit(1);
+    }
+
+    uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+    uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+    uint16_t *bias = malloc((size_t)n * sizeof(*bias));
+    uint16_t *reference = malloc((size_t)rows * n * sizeof(*reference));
+    require(input && weight && bias && reference, "host allocation failed");
+    for (size_t r = 0; r < rows; r++)
+        for (size_t c = 0; c < k; c++)
+            input[r * k + c] = tile->bf16 ? f32_to_bf16(pattern_input(r, c))
+                                          : f32_to_f16(pattern_input(r, c));
+    for (size_t c = 0; c < n; c++)
+        for (size_t k2 = 0; k2 < k; k2++)
+            weight[c * k + k2] =
+                tile->bf16 ? f32_to_bf16(pattern_weight(c, k2))
+                           : f32_to_f16(pattern_weight(c, k2));
+    for (size_t c = 0; c < n; c++)
+        bias[c] = tile->bf16 ? f32_to_bf16(pattern_bias(c))
+                             : f32_to_f16(pattern_bias(c));
+    for (size_t r = 0; r < rows; r++)
+        for (size_t c = 0; c < n; c++) {
+            float sum = tile->bf16 ? bf16_to_f32(bias[c]) : f16_to_f32(bias[c]);
+            for (size_t k2 = 0; k2 < k; k2++) {
+                const float a = tile->bf16 ? bf16_to_f32(input[r * k + k2])
+                                           : f16_to_f32(input[r * k + k2]);
+                const float b = tile->bf16 ? bf16_to_f32(weight[c * k + k2])
+                                           : f16_to_f32(weight[c * k + k2]);
+                sum += a * b;
+            }
+            reference[r * n + c] =
+                tile->bf16 ? f32_to_bf16(sum) : f32_to_f16(sum);
+        }
+
+    id<MTLBuffer> input_buffer =
+        [device newBufferWithBytes:input length:(size_t)rows * k * 2
+                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> weight_buffer =
+        [device newBufferWithBytes:weight length:(size_t)n * k * 2
+                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bias_buffer =
+        [device newBufferWithBytes:bias length:(size_t)n * 2
+                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output_buffer =
+        [device newBufferWithLength:(size_t)rows * n * 2
+                            options:MTLResourceStorageModeShared];
+    require(input_buffer && weight_buffer && bias_buffer && output_buffer,
+            "buffer allocation failed");
+    linear_args_t args = {rows, k, n, 1};
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    require(queue != nil, "command queue");
+    __block MTLCommandBufferStatus status = MTLCommandBufferStatusError;
+    @autoreleasepool {
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:input_buffer offset:0 atIndex:0];
+        [encoder setBuffer:weight_buffer offset:0 atIndex:1];
+        [encoder setBuffer:bias_buffer offset:0 atIndex:2];
+        [encoder setBuffer:output_buffer offset:0 atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        [encoder dispatchThreadgroups:MTLSizeMake(rows / tile->tile_m,
+                                                  n / tile->tile_n, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        status = command.status;
+    }
+    require(status == MTLCommandBufferStatusCompleted,
+            "command buffer failed");
+
+    const uint16_t *got = (const uint16_t *)[output_buffer contents];
+    double worst = 0.0;
+    for (size_t i = 0; i < (size_t)rows * n; i++) {
+        const double delta = fabs((double)(tile->bf16
+                ? bf16_to_f32(got[i]) : f16_to_f32(got[i])) -
+                (double)(tile->bf16 ? bf16_to_f32(reference[i])
+                                    : f16_to_f32(reference[i])));
+        if (delta > worst) worst = delta;
+    }
+    printf("%-24s %ux%ux%u (bias): max abs %.4g vs CPU ref\n", tile->fn,
+           rows, k, n, worst);
+    // Half a bf16 ulp at the largest possible output (~12.4) is 0.03;
+    // 0.001 catches any 1-ulp mismatch while tolerating nothing real.
+    require(worst < 0.001, "tile output diverges from the CPU reference");
+    free(input); free(weight); free(bias); free(reference);
+}
+
+int main(void) {
+    @autoreleasepool {
+        id<MTLDevice> device = MTLCreateSystemDefaultDevice();
+        if (!device) {
+            fprintf(stderr, "FAIL tests/test_linear_tile.m: no Metal device\n");
+            return 1;
+        }
+        NSString *source = [NSString
+            stringWithContentsOfFile:@"h3_shaders.metal"
+                           encoding:NSUTF8StringEncoding
+                                error:nil];
+        if (!source) fail("cannot read h3_shaders.metal (run from the repo root)");
+        MTLCompileOptions *options = [[MTLCompileOptions alloc] init];
+        options.mathMode = MTLMathModeSafe;
+        // Family 8 compiles both the f16 (7..8) and bf16 (8..9) tiles.
+        options.preprocessorMacros = @{@"H3_GPU_FAMILY": @"8"};
+        NSError *error = nil;
+        id<MTLLibrary> library =
+            [device newLibraryWithSource:source options:options error:&error];
+        if (!library) {
+            const char *detail = error.localizedDescription.UTF8String;
+            fail(detail ? detail : "shader compile failed");
+        }
+
+        const tile_t tiles[] = {
+            {"h3_linear_m64n128_f16", 64, 128, 0},
+            {"h3_linear_m32n256_f16", 32, 256, 0},
+            {"h3_linear_m64n128_bf16", 64, 128, 1},
+            {"h3_linear_m32n256_bf16", 32, 256, 1},
+        };
+        // rows=128 keeps both tiles' grids exact (128 % 64 == 0,
+        // 128 % 32 == 0) and the run fast; K=64 spans two K blocks;
+        // N equals the tile width, the smallest grid that fits it.
+        for (size_t i = 0; i < sizeof(tiles) / sizeof(tiles[0]); i++)
+            check_tile(device, library, &tiles[i], 128, 64, tiles[i].tile_n);
+        puts("ok: simdgroup MMA linear tiles match the CPU reference at both "
+             "tiles and both dtypes");
+    }
+    return 0;
+}

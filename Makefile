@@ -42,6 +42,13 @@ $(TESTDIR)/h3_tests: $(TOBJDIR)/test_h3.o $(LIB_OBJ) | $(TESTDIR)
 $(TESTDIR)/h3_metal_tests: $(TOBJDIR)/test_metal.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
+$(TESTDIR)/h3_mma_linear_tests: $(TOBJDIR)/test_mma_linear.o $(LIB_OBJ) | $(TESTDIR)
+	$(CC) -o $@ $^ $(LDLIBS)
+
+# Kernel-level tile test: standalone Metal, no libh3 linkage.
+$(TESTDIR)/h3_linear_tile_tests: $(TOBJDIR)/test_linear_tile.o | $(TESTDIR)
+	$(CC) -o $@ $^ -framework Foundation -framework Metal
+
 $(TESTDIR)/h3_bf16_tests: $(TOBJDIR)/test_bf16.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
@@ -120,7 +127,7 @@ $(TESTDIR)/h3_real_video_vae_test: $(TOBJDIR)/test_real_video_vae.o $(LIB_OBJ) |
 $(TESTDIR)/h3_semantic_vae_test: $(TOBJDIR)/test_semantic_vae.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
-test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_tests $(TESTDIR)/h3_sol_gpu_tests $(TESTDIR)/h3_tests $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_tokenizer_tests $(TESTDIR)/h3_text_tests \
+test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_tests $(TESTDIR)/h3_sol_gpu_tests $(TESTDIR)/h3_tests $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_mma_linear_tests $(TESTDIR)/h3_linear_tile_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_tokenizer_tests $(TESTDIR)/h3_text_tests \
 	$(TESTDIR)/h3_audio_gpu_tests $(TESTDIR)/h3_gpu_layout_tests $(TESTDIR)/h3_conditioning_tests $(TESTDIR)/h3_references_tests $(TESTDIR)/h3_real_audio_vae_test \
 	$(TESTDIR)/h3_real_audio_encoder_test $(TESTDIR)/h3_av_mux_test \
 	$(TESTDIR)/h3_real_video_encoder_test $(TESTDIR)/h3_real_qwen_vision_test \
@@ -132,6 +139,8 @@ test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_te
 	./$(TESTDIR)/h3_sol_tests
 	./$(TESTDIR)/h3_sol_gpu_tests
 	./$(TESTDIR)/h3_tests
+	./$(TESTDIR)/h3_mma_linear_tests
+	./$(TESTDIR)/h3_linear_tile_tests
 	@if test -f misc/fixtures/h3_dit.safetensors && \
 	         test -f misc/fixtures/h3_dit_bf16.safetensors; then \
 		./$(TESTDIR)/h3_metal_tests misc/fixtures/h3_dit.safetensors; \
@@ -241,6 +250,9 @@ $(BUILD) $(OBJDIR) $(TOBJDIR) $(TESTDIR):
 # otherwise also match the library rule with a tests/... stem.
 $(TOBJDIR)/%.o: tests/%.c | $(TOBJDIR)
 	$(CC) $(CFLAGS) -I. -c $< -o $@
+
+$(TOBJDIR)/%.o: tests/%.m | $(TOBJDIR)
+	$(CC) $(OBJCFLAGS) -I. -c $< -o $@
 
 $(OBJDIR)/%.o: %.c | $(OBJDIR)
 	$(CC) $(CFLAGS) -I. -c $< -o $@
