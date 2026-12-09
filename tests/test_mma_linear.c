@@ -1047,6 +1047,303 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
     }
 }
 
+// Row-tail coverage (splash's paddedRows contract): any rows >= 4096
+// passes the MMA gate; the kernels read input up to align64(rows) and
+// their store guard keeps writes inside the exact-sized output. The
+// host supplies the padded capacity — a cached zero-tailed scratch
+// copy for exact-sized caller tensors, pre-padded internal MLP
+// scratch. Four cases:
+//   A  f16  m64n128  4101x32x128   vs CPU fp32 (pad-scratch input)
+//   B  bf16 m64n128  4101x32x128   vs CPU fp32 (pad-scratch input)
+//   C  f16  m32n256  12291x4096x256 vs MPSGraph (>8192: the old f16
+//      cliff regime, now riding the deterministic kernel)
+//   D  bf16 MLP split 4101x128x256x128 split-vs-graph (exercises the
+//      pre-padded internal act scratch feeding FC2)
+// Counter assertions on the gated families prove the unaligned calls
+// take the MMA path rather than silently falling back.
+static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
+    const int family = h3_gpu_family(gpu);
+    const int f16_gated = family >= 7 && family <= 8;
+    const int bf16_gated = family >= 7 && family <= 9;
+    h3_gpu_stats before, after;
+    require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
+
+    // ---- A: f16 m64n128, rows=4101 vs CPU fp32 ----
+    if (f16_gated) {
+        const uint32_t rows = 4101, k = 32, n = 128;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+        uint16_t *bias = malloc((size_t)n * sizeof(*bias));
+        float *reference = malloc((size_t)rows * n * sizeof(*reference));
+        uint16_t *got = malloc((size_t)rows * n * sizeof(*got));
+        require(input && weight && bias && reference && got,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_f16(
+                    (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                weight[c * k + k2] = f32_to_f16(
+                    (float)(((int)((c * 5 + k2 * 11) % 13)) - 6) * 0.03125f);
+        for (size_t c = 0; c < n; c++)
+            bias[c] = f32_to_f16((float)(((int)((c * 3) % 7)) - 3) * 0.0625f);
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < n; c++) {
+                float sum = f16_to_f32(bias[c]);
+                for (size_t k2 = 0; k2 < k; k2++)
+                    sum += f16_to_f32(input[r * k + k2]) *
+                           f16_to_f32(weight[c * k + k2]);
+                reference[r * n + c] = sum;
+            }
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_F16);
+        h3_gpu_tensor *t_weight =
+            h3_gpu_tensor_load(gpu, weight, (size_t)n * k, H3_GPU_F16);
+        h3_gpu_tensor *t_bias =
+            h3_gpu_tensor_load(gpu, bias, n, H3_GPU_F16);
+        h3_gpu_tensor *t_output =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_F16);
+        require(t_input && t_weight && t_bias && t_output,
+                "tensor allocation failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_output, t_input, t_weight,
+                                       t_bias, rows, k, n),
+                    "mma linear f16 unaligned rows");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_output, got, (size_t)rows * n),
+                "read failed");
+        double worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            double delta = fabs((double)f16_to_f32(got[i]) - reference[i]);
+            if (delta > worst) worst = delta;
+        }
+        printf("mma f16 unaligned (4101x32x128, bias): max abs %.4g vs "
+               "CPU fp32\n", worst);
+        require(worst < 0.02, "f16 unaligned rows exceed f16 rounding bound");
+        require(h3_gpu_get_stats(gpu, &after),
+                "cannot read Metal statistics");
+        require(after.mma_linear_dispatches ==
+                    before.mma_linear_dispatches + 1,
+                "f16 unaligned rows did not take the MMA dispatch path");
+        before = after;
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_weight);
+        h3_gpu_tensor_free(t_bias);
+        h3_gpu_tensor_free(t_output);
+        free(input); free(weight); free(bias); free(reference); free(got);
+    }
+
+    // ---- B: bf16 m64n128, rows=4101 vs CPU fp32 ----
+    if (bf16_gated) {
+        const uint32_t rows = 4101, k = 32, n = 128;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+        uint16_t *bias = malloc((size_t)n * sizeof(*bias));
+        float *reference = malloc((size_t)rows * n * sizeof(*reference));
+        uint16_t *got = malloc((size_t)rows * n * sizeof(*got));
+        require(input && weight && bias && reference && got,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                weight[c * k + k2] = f32_to_bf16(
+                    (float)(((int)((c * 5 + k2 * 11) % 13)) - 6) * 0.03125f);
+        for (size_t c = 0; c < n; c++)
+            bias[c] = f32_to_bf16((float)(((int)((c * 3) % 7)) - 3) * 0.0625f);
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < n; c++) {
+                float sum = bf16_to_f32(bias[c]);
+                for (size_t k2 = 0; k2 < k; k2++)
+                    sum += bf16_to_f32(input[r * k + k2]) *
+                           bf16_to_f32(weight[c * k + k2]);
+                reference[r * n + c] = sum;
+            }
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_weight =
+            h3_gpu_tensor_load(gpu, weight, (size_t)n * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_bias =
+            h3_gpu_tensor_load(gpu, bias, n, H3_GPU_BF16);
+        h3_gpu_tensor *t_output =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_weight && t_bias && t_output,
+                "tensor allocation failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_output, t_input, t_weight,
+                                       t_bias, rows, k, n),
+                    "mma linear bf16 unaligned rows");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_output, got, (size_t)rows * n),
+                "read failed");
+        double worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            double delta = fabs((double)bf16_to_f32(got[i]) - reference[i]);
+            if (delta > worst) worst = delta;
+        }
+        printf("mma bf16 unaligned (4101x32x128, bias): max abs %.4g vs "
+               "CPU fp32\n", worst);
+        require(worst < 0.01, "bf16 unaligned rows exceed bf16 rounding bound");
+        require(h3_gpu_get_stats(gpu, &after),
+                "cannot read Metal statistics");
+        require(after.mma_linear_dispatches ==
+                    before.mma_linear_dispatches + 1,
+                "bf16 unaligned rows did not take the MMA dispatch path");
+        before = after;
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_weight);
+        h3_gpu_tensor_free(t_bias);
+        h3_gpu_tensor_free(t_output);
+        free(input); free(weight); free(bias); free(reference); free(got);
+    }
+
+    // ---- C: f16 m32n256, rows=12291 vs MPSGraph (cliff regime) ----
+    if (f16_gated) {
+        const uint32_t rows = 12291, k = 4096, n = 256;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+        uint16_t *mps_out = malloc((size_t)rows * n * sizeof(*mps_out));
+        uint16_t *mma_out = malloc((size_t)rows * n * sizeof(*mma_out));
+        require(input && weight && mps_out && mma_out,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_f16(
+                    (float)(((int)((r * 11 + c * 7) % 19)) - 9) * 0.0625f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                weight[c * k + k2] = f32_to_f16(
+                    (float)(((int)((c * 13 + k2 * 5) % 23)) - 11) * 0.03125f);
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_F16);
+        h3_gpu_tensor *t_weight =
+            h3_gpu_tensor_load(gpu, weight, (size_t)n * k, H3_GPU_F16);
+        h3_gpu_tensor *t_mps =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_F16);
+        h3_gpu_tensor *t_mma =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_F16);
+        require(t_input && t_weight && t_mps && t_mma,
+                "tensor allocation failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        putenv("H3_DISABLE_MMA_LINEAR=1");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_mps, t_input, t_weight, NULL,
+                                       rows, k, n),
+                    "MPS linear f16 unaligned reference");
+        require(h3_gpu_submit(gpu), "submit failed");
+        unsetenv("H3_DISABLE_MMA_LINEAR");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_mma, t_input, t_weight, NULL,
+                                       rows, k, n),
+                    "mma linear f16 unaligned cliff-regime rows");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_get_stats(gpu, &after),
+                "cannot read Metal statistics");
+        require(after.mma_linear_dispatches ==
+                    before.mma_linear_dispatches + 1,
+                "f16 cliff-regime unaligned rows did not take the MMA path");
+        before = after;
+        require(h3_gpu_tensor_read(t_mps, mps_out, (size_t)rows * n),
+                "read failed");
+        require(h3_gpu_tensor_read(t_mma, mma_out, (size_t)rows * n),
+                "read failed");
+        double worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            double delta = fabs((double)f16_to_f32(mma_out[i]) -
+                                (double)f16_to_f32(mps_out[i]));
+            if (delta > worst) worst = delta;
+        }
+        printf("mma f16 unaligned cliff regime (12291x4096x256): max abs "
+               "%.4g vs MPSGraph\n", worst);
+        require(worst < 0.02,
+                "f16 cliff-regime unaligned rows diverge from MPSGraph");
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_weight);
+        h3_gpu_tensor_free(t_mps);
+        h3_gpu_tensor_free(t_mma);
+        free(input); free(weight); free(mps_out); free(mma_out);
+    }
+
+    // ---- D: bf16 MLP split, rows=4101, split-vs-graph ----
+    if (bf16_gated) {
+        const uint32_t rows = 4101, k = 128, hidden = 256, n = 128;
+        const size_t fc1_width = (size_t)hidden * 2;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *fc1 = malloc(fc1_width * k * sizeof(*fc1));
+        uint16_t *fc2 = malloc((size_t)n * hidden * sizeof(*fc2));
+        uint16_t *split_out = malloc((size_t)rows * n * sizeof(*split_out));
+        uint16_t *graph_out = malloc((size_t)rows * n * sizeof(*graph_out));
+        require(input && fc1 && fc2 && split_out && graph_out,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f);
+        for (size_t c = 0; c < fc1_width; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                fc1[c * k + k2] = f32_to_bf16(
+                    (float)(((int)((c * 5 + k2 * 11) % 13)) - 6) * 0.03125f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < hidden; k2++)
+                fc2[c * hidden + k2] = f32_to_bf16(
+                    (float)(((int)((c * 3 + k2 * 7) % 11)) - 5) * 0.03125f);
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_fc1 =
+            h3_gpu_tensor_load(gpu, fc1, fc1_width * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_fc2 =
+            h3_gpu_tensor_load(gpu, fc2, (size_t)n * hidden, H3_GPU_BF16);
+        h3_gpu_tensor *t_split =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        h3_gpu_tensor *t_graph =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_fc1 && t_fc2 && t_split && t_graph,
+                "tensor allocation failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_mlp(gpu, t_split, t_input, t_fc1, t_fc2,
+                                    rows, k, hidden, n),
+                    "un-fused bf16 MLP unaligned rows");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_get_stats(gpu, &after),
+                "cannot read Metal statistics");
+        require(after.mma_linear_dispatches ==
+                    before.mma_linear_dispatches + 2,
+                "bf16 MLP unaligned rows did not take the MMA dispatch path");
+        before = after;
+        require(h3_gpu_tensor_read(t_split, split_out, (size_t)rows * n),
+                "read failed");
+        putenv("H3_DISABLE_MMA_LINEAR=1");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_mlp(gpu, t_graph, t_input, t_fc1, t_fc2,
+                                    rows, k, hidden, n),
+                    "graph bf16 MLP unaligned reference");
+        require(h3_gpu_submit(gpu), "submit failed");
+        unsetenv("H3_DISABLE_MMA_LINEAR");
+        require(h3_gpu_tensor_read(t_graph, graph_out, (size_t)rows * n),
+                "read failed");
+        double scale = 0.0, worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double want = bf16_to_f32(graph_out[i]);
+            if (fabs(want) > scale) scale = fabs(want);
+            const double delta =
+                fabs(bf16_to_f32(split_out[i]) - want);
+            if (delta > worst) worst = delta;
+        }
+        printf("bf16 MLP split unaligned (4101x128x256x128): max abs %.4g "
+               "vs graph (scale %.4g)\n", worst, scale);
+        require(worst <= 0.02 * (scale > 16.0 ? scale : 16.0),
+                "bf16 MLP unaligned rows diverge from the graph");
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_fc1);
+        h3_gpu_tensor_free(t_fc2);
+        h3_gpu_tensor_free(t_split);
+        h3_gpu_tensor_free(t_graph);
+        free(input); free(fc1); free(fc2); free(split_out); free(graph_out);
+    }
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
@@ -1059,8 +1356,10 @@ int main(void) {
     test_mlp_split_f16(gpu);
     test_mlp_split_bf16(gpu);
     test_linear_split_scale_64_f16(gpu);
+    test_mma_linear_unaligned_rows(gpu);
     h3_gpu_free(gpu);
     puts("ok: simdgroup MMA F16/BF16 linear and the un-fused f16/bf16 MLPs "
-         "and scale-64 linear match references at both tiles");
+         "and scale-64 linear match references at both tiles, including "
+         "unaligned row tails");
     return 0;
 }

@@ -227,6 +227,7 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Tensor *> *mmaInputPadCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Norm *> *normCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Embed *> *embedCache;
@@ -610,6 +611,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.linearSplitCache = [NSMutableDictionary dictionary];
         gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
+        gpu.mmaInputPadCache = [NSMutableDictionary dictionary];
         gpu.convCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
@@ -805,6 +807,7 @@ void h3_gpu_free(h3_gpu *gpu) {
         object.mlpSplitCache = nil;
         object.linearSplitCache = nil;
         object.sdpaFlashCache = nil;
+        object.mmaInputPadCache = nil;
         object.pipelines = nil;
         object.library = nil;
         object.queue = nil;
@@ -1718,11 +1721,24 @@ static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
 // F16: family 7-8. BF16: family 7-9 (family 7 added 2026-12-09 with
 // user approval; the bf16 kernel is family-agnostic and was measured on
 // M1 Max via a forced family-8 compile). rows >= 4096 (the measured
-// regime) and rows % 64 == 0 (keeps every load inside the input buffer),
-// K % 32 == 0, N % TileN == 0; tile pick m32n256 for K >= 4096 with
+// regime), K % 32 == 0, N % TileN == 0; tile pick m32n256 for K >= 4096 with
 // N % 256 == 0, else m64n128. H3_DISABLE_MMA_LINEAR opts out. Shared
 // with the un-fused MLP paths so both routes agree on what "MMA
 // territory" means.
+//
+// Row tails: any rows >= 4096 passes — the kernels read input rows up
+// to align64(rows) unconditionally and their store guard (args.rows)
+// keeps writes inside the caller's exact-sized output, the same
+// contract splash's DenseLinear runs under (paddedRows in
+// DenseLinear.cpp). h3_gpu_linear supplies the padded input capacity
+// (directly when the tensor has it, else a cached zero-tailed
+// scratch); internal scratch that feeds these kernels is allocated
+// with the padding so those dispatches stay copy-free.
+static inline uint64_t h3_gpu_mma_padded_elements(uint32_t rows,
+                                                  uint32_t cols) {
+    return (uint64_t)((rows + 63u) & ~63u) * cols;
+}
+
 static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
                                   uint32_t rows, uint32_t k, uint32_t n,
                                   const char **tile, uint32_t *tile_m,
@@ -1734,7 +1750,7 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     const int family = gpu.gpuFamily;
     if (f16 ? (family < 7 || family > 8) : (family < 7 || family > 9))
         return 0;
-    if (rows < 4096 || (rows % 64) != 0 || (k % 32) != 0) return 0;
+    if (rows < 4096 || (k % 32) != 0) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16" : "h3_linear_m32n256_bf16";
         *tile_m = 32;
@@ -1887,20 +1903,63 @@ skip_tiled:
             if (!h3_gpu_require_command(gpu)) return 0;
             id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
             if (!pipeline) return 0;
+            // Row-tail capacity (splash's paddedRows contract): the
+            // kernel reads input rows up to align64(rows); the store
+            // guard keeps writes inside the caller's exact-sized
+            // output. Dispatch on the input directly when it already
+            // has that capacity (over-allocated producers and the
+            // internally padded MLP scratch), else copy the valid rows
+            // into a cached scratch whose tail is never rewritten —
+            // tail values never reach a stored output, so their
+            // contents are irrelevant.
+            const uint64_t padded_elements =
+                h3_gpu_mma_padded_elements(rows, input_dim);
+            const h3_gpu_tensor *mma_input = input;
+            if (TENSOR(input).elements < padded_elements) {
+                NSString *padKey = [NSString stringWithFormat:@"pad:%@:%u:%u",
+                    gpu_dtypes[input_dtype].str, rows, input_dim];
+                H3Tensor *pad = gpu.mmaInputPadCache[padKey];
+                if (!pad) {
+                    // +1 retained handle; the dictionary takes ownership.
+                    pad = CFBridgingRelease(h3_gpu_tensor_new(
+                        opaque, (size_t)padded_elements, input_dtype));
+                    if (!pad) {
+                        h3_gpu_set_error(gpu,
+                                         @"cannot allocate MMA row-pad scratch");
+                        return 0;
+                    }
+                    gpu.mmaInputPadCache[padKey] = pad;
+                }
+                @autoreleasepool {
+                    id<MTLBlitCommandEncoder> encoder =
+                        [gpu.command blitCommandEncoder];
+                    [encoder copyFromBuffer:TENSOR(input).buffer
+                                sourceOffset:0
+                                    toBuffer:pad.buffer
+                            destinationOffset:0
+                                        size:(size_t)rows * input_dim *
+                                                 gpu_dtypes[input_dtype].size];
+                    [encoder endEncoding];
+                }
+                mma_input = (h3_gpu_tensor *)(__bridge void *)pad;
+            }
             linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
             const h3_gpu_tensor *bias_buffer = bias ? bias : input;
             @autoreleasepool {
                 id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
                 [encoder setComputePipelineState:pipeline];
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(mma_input).buffer offset:0 atIndex:0];
                 [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
                 [encoder setBuffer:TENSOR(bias_buffer).buffer offset:0 atIndex:2];
                 [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
                 [encoder setBytes:&args length:sizeof(args) atIndex:4];
-                // Both wide tiles run 8 simdgroups (256 threads).
+                // Both wide tiles run 8 simdgroups (256 threads). The
+                // row grid covers the tail tile; for rows % tile_m == 0
+                // it is identical to rows / tile_m.
                 [encoder dispatchThreadgroups:
-                        MTLSizeMake(rows / tile_m, output_dim / tile_n, 1)
-                            threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                        MTLSizeMake((rows + tile_m - 1) / tile_m,
+                                    output_dim / tile_n, 1)
+                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [encoder endEncoding];
             }
             h3_gpu_stats stats = gpu.stats;
@@ -2230,8 +2289,13 @@ static int h3_gpu_mlp_split_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         // writes the caller's output directly.
         scratch.fc1 = CFBridgingRelease(
             h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim * 2, H3_GPU_BF16));
+        // Padded to align64 rows: FC2's input feeds the MMA linear,
+        // which reads up to align64(rows) rows (splash's paddedRows
+        // contract), so this dispatch stays copy-free for any rows.
         scratch.act = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim, H3_GPU_BF16));
+            h3_gpu_tensor_new(opaque,
+                              (size_t)h3_gpu_mma_padded_elements(rows, hidden_dim),
+                              H3_GPU_BF16));
         if (!scratch.fc1 || !scratch.act) {
             h3_gpu_set_error(gpu, @"cannot allocate un-fused bf16 MLP scratch");
             return 0;
@@ -5413,8 +5477,13 @@ static int h3_gpu_linear_split_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *outpu
         scratch = [[H3LinearSplit alloc] init];
         // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
         // strong properties (one owner, released with the cache).
+        // Padded to align64 rows: the scaled input feeds the MMA
+        // linear, which reads up to align64(rows) rows (splash's
+        // paddedRows contract), so that dispatch stays copy-free.
         scratch.input = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque, (size_t)rows * input_dim, H3_GPU_F16));
+            h3_gpu_tensor_new(opaque,
+                              (size_t)h3_gpu_mma_padded_elements(rows, input_dim),
+                              H3_GPU_F16));
         scratch.matmul = CFBridgingRelease(
             h3_gpu_tensor_new(opaque, (size_t)rows * output_dim, H3_GPU_F16));
         if (!scratch.input || !scratch.matmul) {
@@ -5575,12 +5644,19 @@ static int h3_gpu_mlp_split_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
         scratch = [[H3MLPSplit alloc] init];
         // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
         // strong properties (one owner, released with the cache).
+        // input and act feed the MMA linears (FC1 / FC2): padded to
+        // align64 rows per splash's paddedRows contract so those
+        // dispatches stay copy-free for any rows.
         scratch.input = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque, (size_t)rows * input_dim, H3_GPU_F16));
+            h3_gpu_tensor_new(opaque,
+                              (size_t)h3_gpu_mma_padded_elements(rows, input_dim),
+                              H3_GPU_F16));
         scratch.fc1 = CFBridgingRelease(
             h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim * 2, H3_GPU_F16));
         scratch.act = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim, H3_GPU_F16));
+            h3_gpu_tensor_new(opaque,
+                              (size_t)h3_gpu_mma_padded_elements(rows, hidden_dim),
+                              H3_GPU_F16));
         scratch.fc2 = CFBridgingRelease(
             h3_gpu_tensor_new(opaque, (size_t)rows * output_dim, H3_GPU_F16));
         if (!scratch.input || !scratch.fc1 || !scratch.act || !scratch.fc2) {
