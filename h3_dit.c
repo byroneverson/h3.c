@@ -291,6 +291,45 @@ static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
     return 0;
 }
 
+/* K7 increments 4/4b: full (non-causal) SDPA through the register-MMA
+ * flash kernel when its gate admits the shape (family 7-9, head_dim
+ * 128), with the MPSGraph path as the fallback. The flash entries
+ * return 0 without setting an error when they gate out (dtype, family,
+ * H3_DISABLE_SDPA_FLASH) and consume the headMajorSDPAInputs flag only
+ * on success, so a gated-out call still reaches the graph path with
+ * the producer's layout flag intact. A flash failure that does set an
+ * error is reported rather than papered over by the fallback; at this
+ * point in a command scope the error string is necessarily fresh
+ * (h3_gpu_begin clears it and every earlier op checked its return). */
+static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
+                          h3_gpu_tensor *query, h3_gpu_tensor *key,
+                          h3_gpu_tensor *value, uint32_t sequence,
+                          uint32_t heads, int output_head_major,
+                          char *error, size_t error_size,
+                          const char *operation) {
+    const float scale = 1.0f / sqrtf((float)HEAD_DIM);
+    const int flash = dit->use_f16_dit
+        ? h3_gpu_sdpa_flash_f16(dit->gpu, output, query, key, value,
+                                sequence, heads, HEAD_DIM, scale,
+                                output_head_major)
+        : h3_gpu_sdpa_flash_bf16(dit->gpu, output, query, key, value,
+                                 sequence, heads, HEAD_DIM, scale,
+                                 output_head_major);
+    if (flash) return 1;
+    const char *flash_error = h3_gpu_error(dit->gpu);
+    if (flash_error && *flash_error) {
+        fail(error, error_size, "%s: %s", operation, flash_error);
+        return 0;
+    }
+    const int graph = output_head_major
+        ? h3_gpu_sdpa_head_major_output(dit->gpu, output, query, key,
+                                        value, sequence, heads, HEAD_DIM,
+                                        scale)
+        : h3_gpu_sdpa(dit->gpu, output, query, key, value, sequence,
+                      heads, HEAD_DIM, scale);
+    return gpu_op(dit, graph, error, error_size, operation);
+}
+
 static inline void report(h3_dit_progress progress, void *opaque, const char *phase,
                    int completed, int total) {
     if (progress) progress(phase, completed, total, opaque);
@@ -962,9 +1001,9 @@ static int run_refiner_block(h3_dit *dit, const h3_dit_block *weight,
                                         weight->q_norm, weight->k_norm,
                                         rows, HIDDEN, HEADS, HEAD_DIM, 0, 1e-5f),
         "refiner QKV/norm/RoPE");
-    OP(h3_gpu_sdpa(dit->gpu, qkv, query, key, value,
-                   rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-        "refiner attention");
+    if (!run_sdpa_flash(dit, qkv, query, key, value, rows, HEADS, 0,
+                        error, error_size, "refiner attention"))
+        return 0;
     if (dit->use_f16_dit) {
         OP(h3_gpu_tensor_set_dtype(norm, H3_GPU_BF16),
         "refiner set norm bf16");
@@ -2792,15 +2831,16 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                                   HEADS),
            "DiT Sol-Attn sparse attention");
     } else if (head_major_attention_output) {
-        OP(h3_gpu_sdpa_head_major_output(
-            dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
-            rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-           "DiT int8 head-major full attention");
+        if (!run_sdpa_flash(dit, dit->attention_heads, dit->query,
+                            dit->key, dit->value, rows, HEADS, 1, error,
+                            error_size,
+                            "DiT int8 head-major full attention"))
+            return 0;
     } else {
-        OP(h3_gpu_sdpa(
-            dit->gpu, dit->attention_heads, dit->query, dit->key, dit->value,
-            rows, HEADS, HEAD_DIM, 1.0f / sqrtf((float)HEAD_DIM)),
-            "DiT full attention");
+        if (!run_sdpa_flash(dit, dit->attention_heads, dit->query,
+                            dit->key, dit->value, rows, HEADS, 0, error,
+                            error_size, "DiT full attention"))
+            return 0;
     }
     if (int8_attention_output) {
         if (head_major_attention_output)
