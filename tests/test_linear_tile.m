@@ -6,7 +6,7 @@
 // — the kernel code is family-agnostic and the macro only selects what
 // compiles — so all four tiles are verified on any machine, including
 // ones where the host dispatch gates (F16: family 7-8, BF16: family
-// 8-9) would never fire. This is the piece tests/test_mma_linear.c
+// 7-9) would never fire. This is the piece tests/test_mma_linear.c
 // cannot do off-gate: it checks the kernels themselves, not the
 // dispatch.
 //

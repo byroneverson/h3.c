@@ -771,7 +771,7 @@ H3_LINEAR_TILE_KERNEL(h3_linear_m64n128_f16, 64, 128)
 
 #endif /* H3_GPU_FAMILY 7..8 (f16 tiles) */
 
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 8 && H3_GPU_FAMILY <= 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
 
 // Element e (0..1) of a 32-bit word holding two packed bf16 values,
 // widened to fp32 (exact: bf16 is the top half of an fp32 word). One
@@ -888,7 +888,7 @@ inline void h3_linear_tile_bf16(device const ushort *input,
 H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m32n256_bf16, 32, 256)
 H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 
-#endif /* H3_GPU_FAMILY 8..9 (bf16 tiles) */
+#endif /* H3_GPU_FAMILY 7..9 (bf16 tiles) */
 
 kernel void h3_transpose_f32(device const float *input [[buffer(0)]],
                              device float *output [[buffer(1)]],
