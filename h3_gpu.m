@@ -2541,7 +2541,8 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
                                   uint32_t head_dim, float scale,
                                   int output_head_major,
                                   h3_gpu_dtype dtype,
-                                  NSString *kernel_name) {
+                                  NSString *kernel_name,
+                                  int staged_v) {
     if (TENSOR(output).dtype != dtype || TENSOR(query).dtype != dtype ||
         TENSOR(key).dtype != dtype || TENSOR(value).dtype != dtype) return 0;
     H3GPU *gpu = GPU(opaque);
@@ -2555,32 +2556,37 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
         return 0;
     // V^T staging buffer ([head, dim, token], tokens padded to 32),
     // cached per (sequence, heads, dtype) so every block and step
-    // reuses it.
+    // reuses it. The staged-V variant (E5 f16) reads raw V inside the
+    // flash kernel instead and skips the pre-pass entirely.
     const uint32_t vt_stride = (sequence + 31) & ~31u;
-    NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u:%d",
+    h3_gpu_tensor *t_vt = NULL;
+    id<MTLComputePipelineState> vt_pipeline = nil;
+    if (!staged_v) {
+        NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u:%d",
                                                sequence, heads, (int)dtype];
-    H3SDPAFlash *scratch = gpu.sdpaFlashCache[cacheKey];
-    if (!scratch) {
-        scratch = [[H3SDPAFlash alloc] init];
-        // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
-        // strong property (one owner, released with the cache).
-        scratch.vt = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque,
-                              (size_t)heads * head_dim * vt_stride,
-                              dtype));
-        if (!scratch.vt) {
-            h3_gpu_set_error(gpu,
-                             @"cannot allocate flash SDPA V^T scratch");
-            return 0;
+        H3SDPAFlash *scratch = gpu.sdpaFlashCache[cacheKey];
+        if (!scratch) {
+            scratch = [[H3SDPAFlash alloc] init];
+            // h3_gpu_tensor_new returns a +1 retained handle; hand it
+            // to the strong property (one owner, released with the
+            // cache).
+            scratch.vt = CFBridgingRelease(
+                h3_gpu_tensor_new(opaque,
+                                  (size_t)heads * head_dim * vt_stride,
+                                  dtype));
+            if (!scratch.vt) {
+                h3_gpu_set_error(gpu,
+                                 @"cannot allocate flash SDPA V^T scratch");
+                return 0;
+            }
+            gpu.sdpaFlashCache[cacheKey] = scratch;
         }
-        gpu.sdpaFlashCache[cacheKey] = scratch;
+        t_vt = (h3_gpu_tensor *)(__bridge void *)scratch.vt;
+        vt_pipeline = h3_gpu_pipeline(gpu, @"h3_sdpa_vt_u16");
     }
-    h3_gpu_tensor *t_vt = (h3_gpu_tensor *)(__bridge void *)scratch.vt;
-    id<MTLComputePipelineState> vt_pipeline =
-        h3_gpu_pipeline(gpu, @"h3_sdpa_vt_u16");
     id<MTLComputePipelineState> pipeline =
         h3_gpu_pipeline(gpu, kernel_name);
-    if (!vt_pipeline || !pipeline) return 0;
+    if ((!staged_v && !vt_pipeline) || !pipeline) return 0;
     // Input layout: head-major [1, heads, sequence, head_dim] when a
     // fused producer set the flag, else row-major
     // [1, sequence, heads, head_dim] — the same detection as
@@ -2596,39 +2602,50 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
     const uint32_t o_head_stride =
         output_head_major ? sequence * head_dim : head_dim;
 
-    sdpa_vt_args vt_args = {sequence, row_stride, head_stride, vt_stride};
-    @autoreleasepool {
-        id<MTLComputeCommandEncoder> encoder =
-            [gpu.command computeCommandEncoder];
-        [encoder setComputePipelineState:vt_pipeline];
-        [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:0];
-        [encoder setBuffer:TENSOR(t_vt).buffer offset:0 atIndex:1];
-        [encoder setBytes:&vt_args length:sizeof(vt_args) atIndex:2];
-        [encoder dispatchThreadgroups:
-            MTLSizeMake(vt_stride / 32, head_dim / 32, heads)
-                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
-        [encoder endEncoding];
+    if (!staged_v) {
+        sdpa_vt_args vt_args = {sequence, row_stride, head_stride,
+                                vt_stride};
+        @autoreleasepool {
+            id<MTLComputeCommandEncoder> encoder =
+                [gpu.command computeCommandEncoder];
+            [encoder setComputePipelineState:vt_pipeline];
+            [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(t_vt).buffer offset:0 atIndex:1];
+            [encoder setBytes:&vt_args length:sizeof(vt_args) atIndex:2];
+            [encoder dispatchThreadgroups:
+                MTLSizeMake(vt_stride / 32, head_dim / 32, heads)
+                         threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            [encoder endEncoding];
+        }
     }
 
+    // E5 staged-V variant: the scale is pre-multiplied by log2(e) so
+    // the kernel's softmax runs natively in the exp2/SFU domain, and
+    // buffer 2 carries raw V (same [row, head, dim] layout as K).
+    const float kernel_scale =
+        staged_v ? scale * 1.4426950408889634f : scale;
     sdpa_flash_args args = {sequence, row_stride, head_stride,
                             row_stride, head_stride, vt_stride,
-                            o_row_stride, o_head_stride, scale};
+                            o_row_stride, o_head_stride, kernel_scale};
     @autoreleasepool {
         id<MTLComputeCommandEncoder> encoder =
             [gpu.command computeCommandEncoder];
         [encoder setComputePipelineState:pipeline];
         [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
         [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:1];
-        [encoder setBuffer:TENSOR(t_vt).buffer offset:0 atIndex:2];
+        [encoder setBuffer:(staged_v ? TENSOR(value).buffer
+                                     : TENSOR(t_vt).buffer)
+                    offset:0 atIndex:2];
         [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
         [encoder dispatchThreadgroups:
             MTLSizeMake((sequence + 63) / 64, heads, 1)
-                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                     threadsPerThreadgroup:
+                         MTLSizeMake(staged_v ? 128 : 256, 1, 1)];
         [encoder endEncoding];
     }
     h3_gpu_stats stats = gpu.stats;
-    stats.direct_dispatches += 2;
+    stats.direct_dispatches += staged_v ? 1 : 2;
     gpu.stats = stats;
     return 1;
 }
@@ -2642,11 +2659,14 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  @"h3_sdpa_flash_bf16");
+                                  @"h3_sdpa_flash_bf16", 0);
 }
 
-// f16 twin (the --use-f16-dit path): identical gate and staging, fp16
-// storage with exact half -> fp32 widening and fp32 MMAs.
+// f16 twin (the --use-f16-dit path): E5 staged-K/V variant (gemini
+// spec) — raw V staged inside the kernel (no V^T pre-pass), 4
+// simdgroups x 16 rows, register Q, log2-domain softmax. Gate and
+// numerics otherwise unchanged: exact half -> fp32 widening and fp32
+// MMAs.
 int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                           const h3_gpu_tensor *query,
                           const h3_gpu_tensor *key,
@@ -2656,7 +2676,7 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_F16,
-                                  @"h3_sdpa_flash_f16");
+                                  @"h3_sdpa_flash_f16", 1);
 }
 
 int h3_gpu_patch_linear_offset_bf16(

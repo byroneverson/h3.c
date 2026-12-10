@@ -208,7 +208,13 @@ static void run_flash_case(h3_gpu *gpu, uint32_t sequence, uint32_t heads,
                 name);
     require(h3_gpu_submit(gpu), "submit failed");
     require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
-    require(after.direct_dispatches >= before.direct_dispatches + 2,
+    // E5: the staged-V f16 variant folds the V^T pre-pass into the
+    // flash kernel (one dispatch per call); bf16 keeps the two-
+    // dispatch staging flow.
+    const int expected_dispatches =
+        flavor->dtype == H3_GPU_BF16 ? 2 : 1;
+    require(after.direct_dispatches >=
+                before.direct_dispatches + expected_dispatches,
             "flash attention dispatches did not advance");
     require(h3_gpu_tensor_read(t_output, got, count), "read failed");
     double worst = 0.0;
