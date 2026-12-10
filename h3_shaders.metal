@@ -1162,8 +1162,9 @@ kernel void h3_sdpa_flash_bf16(device const ushort *query [[buffer(0)]],
 // threads, four simdgroups, 64 query rows (sixteen each — two 8-row
 // blocks per simdgroup); key tiles of 32. Grid: {ceil(sequence / 64),
 // heads}. K and V tiles are staged cooperatively into threadgroup
-// memory (token-major, +8 half padding per row: 2 x 32 x 136 x 2 =
-// 17.4 KiB — one threadgroup per TCC at the 32 KiB budget), so each
+// memory (K token-major with +8 half padding; E5.1 stages V dim-major,
+// the transpose folded into the load: 2 x 32 x 136 x 2 = 17.4 KiB —
+// one threadgroup per TCC at the 32 KiB budget), so each
 // tile is read from device memory once per threadgroup instead of
 // once per simdgroup; Q^T fragments live in per-lane registers; the
 // softmax runs in the log2 domain (exp2, scale pre-multiplied by
@@ -1205,15 +1206,17 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
     constexpr uint D = 128;   // head_dim (host gate)
     constexpr uint N = 32;    // key tile
     constexpr uint KS = 136;  // staged row stride in halves: 128 + 8 pad
-    // Staged K/V tiles, token-major with bank-spread rows (17 uint4 per
-    // row keeps the padding odd). Each tile is read from device memory
-    // once per threadgroup instead of once per simdgroup.
+    // Staged K tile, token-major with bank-spread rows (17 uint4 per
+    // row keeps the padding odd); V is staged dim-major below (E5.1).
+    // Each tile is read from device memory once per threadgroup
+    // instead of once per simdgroup.
     threadgroup uint4 tg_K[N * KS / 8];
-    threadgroup uint4 tg_V[N * KS / 8];
-    // Scalar view for the PV fragments: tg_V is token-major, so a lane
-    // reads its eight value tokens one half at a time.
-    threadgroup const ushort *tg_Vh =
-        reinterpret_cast<threadgroup const ushort *>(tg_V);
+    // E5.1: V staged dim-major (the transpose folded into the
+    // cooperative load, E4-style): 136 dim rows x 32 tokens, 64-byte
+    // rows keep every lane's eight-token PV read one aligned uint4.
+    threadgroup uint4 tg_VT[(D + 8) * N / 8];
+    threadgroup ushort *tg_VTs =
+        reinterpret_cast<threadgroup ushort *>(tg_VT);
 
     const uint S = args.sequence;
     const h3_mma_lane l = h3_mma_lane_map(lane);
@@ -1296,7 +1299,18 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                 *reinterpret_cast<device const uint4 *>(
                     v_base + ulong(src) * args.k_row_stride + chunk * 8);
             tg_K[st * 17 + chunk] = kw;
-            tg_V[st * 17 + chunk] = vw;
+            // Fold the V transpose into staging (E4-style): scatter
+            // this token row's eight value halves to their dim-major
+            // slots.
+            const uint d0 = chunk * 8;
+            tg_VTs[(d0 + 0) * N + st] = ushort(vw.x);
+            tg_VTs[(d0 + 1) * N + st] = ushort(vw.x >> 16);
+            tg_VTs[(d0 + 2) * N + st] = ushort(vw.y);
+            tg_VTs[(d0 + 3) * N + st] = ushort(vw.y >> 16);
+            tg_VTs[(d0 + 4) * N + st] = ushort(vw.z);
+            tg_VTs[(d0 + 5) * N + st] = ushort(vw.z >> 16);
+            tg_VTs[(d0 + 6) * N + st] = ushort(vw.w);
+            tg_VTs[(d0 + 7) * N + st] = ushort(vw.w >> 16);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -1403,24 +1417,25 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
             }
         }
 
-        // O^T tile d += V^T x P^T for both row blocks. tg_V is
-        // token-major, so this lane's eight value tokens (4 fn ..
-        // 4 fn + 7) at dimension 8 d + fm are scattered threadgroup
-        // reads — two halves per MMA step, spelled out (splash: a
-        // nested loop leaves the step index dynamic, which costs up
-        // to 20% in bf16).
+        // O^T tile d += V^T x P^T for both row blocks. tg_VT is
+        // dim-major (E5.1), so this lane's eight value tokens (4 fn ..
+        // 4 fn + 7) at dimension 8 d + fm are one aligned uint4 read,
+        // unpacked in registers into the same four MMA-step pairs
+        // (splash: a nested loop leaves the step index dynamic, which
+        // costs up to 20% in bf16).
 #pragma unroll
         for (uint d = 0; d < D / 8; ++d) {
             const uint dim = 8 * d + fm;
             const uint t0 = 4 * fn;
-            const float2 va(float(as_type<half>(tg_Vh[(t0) * KS + dim])),
-                            float(as_type<half>(tg_Vh[(t0 + 2) * KS + dim])));
-            const float2 vb(float(as_type<half>(tg_Vh[(t0 + 1) * KS + dim])),
-                            float(as_type<half>(tg_Vh[(t0 + 3) * KS + dim])));
-            const float2 vc(float(as_type<half>(tg_Vh[(t0 + 4) * KS + dim])),
-                            float(as_type<half>(tg_Vh[(t0 + 6) * KS + dim])));
-            const float2 vd(float(as_type<half>(tg_Vh[(t0 + 5) * KS + dim])),
-                            float(as_type<half>(tg_Vh[(t0 + 7) * KS + dim])));
+            const uint4 v = tg_VT[(dim * N + t0) / 8];
+            const float2 va(float(as_type<half>(ushort(v.x))),
+                            float(as_type<half>(ushort(v.y))));
+            const float2 vb(float(as_type<half>(ushort(v.x >> 16))),
+                            float(as_type<half>(ushort(v.y >> 16))));
+            const float2 vc(float(as_type<half>(ushort(v.z))),
+                            float(as_type<half>(ushort(v.w))));
+            const float2 vd(float(as_type<half>(ushort(v.z >> 16))),
+                            float(as_type<half>(ushort(v.w >> 16))));
             h3_mma_acc(output_acc[0][d], va, weights[0][0]);
             h3_mma_acc(output_acc[0][d], vb, weights[0][1]);
             h3_mma_acc(output_acc[0][d], vc, weights[0][2]);
