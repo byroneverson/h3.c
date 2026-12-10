@@ -2623,8 +2623,8 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
         [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
         [encoder dispatchThreadgroups:
-            MTLSizeMake((sequence + 31) / 32, heads, 1)
-                     threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+            MTLSizeMake((sequence + 63) / 64, heads, 1)
+                     threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder endEncoding];
     }
     h3_gpu_stats stats = gpu.stats;

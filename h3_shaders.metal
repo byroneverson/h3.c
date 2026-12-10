@@ -916,10 +916,13 @@ H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 // normalized and stored as bf16 instead of fp32 partials plus
 // statistics (one pass per row block, no combine kernel).
 //
-// One threadgroup: 128 threads, four simdgroups, 32 query rows (eight
-// each); key tiles of 32. Grid: {ceil(sequence / 32), heads}. The only
-// threadgroup memory is the per-lane Q^T staging (four simdgroups x 32
-// lanes x head_dim/8 packed bf16 pairs = 8 KiB at head_dim 128); each
+// One threadgroup: 256 threads, eight simdgroups, 64 query rows (eight
+// each); key tiles of 32. Grid: {ceil(sequence / 64), heads}. The 64-row
+// tile mirrors splash's dense_attention and halves the K/V restreaming
+// traffic of the 32-row version (each threadgroup streams the head's
+// whole K and V^T once, so threads-per-row is the traffic lever). The
+// only threadgroup memory is the per-lane Q^T staging (eight simdgroups
+// x 32 lanes x head_dim/8 packed pairs = 16 KiB at head_dim 128); each
 // lane reads back only its own words, so no barrier is needed.
 // =====================================================================
 
@@ -979,8 +982,9 @@ kernel void h3_sdpa_flash_bf16(device const ushort *query [[buffer(0)]],
                                uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint D = 128; // head_dim (host gate)
     constexpr uint N = 32;  // key tile
-    // Per-lane Q^T staging words: 4 simdgroups x 32 lanes x D/8 steps.
-    threadgroup uint qstage[4 * 32 * (D / 8)];
+    // Per-lane Q^T staging words: 8 simdgroups x 32 lanes x D/8 steps
+    // (16 KiB at head_dim 128; the Apple7 32 KiB threadgroup budget).
+    threadgroup uint qstage[8 * 32 * (D / 8)];
 
     const uint S = args.sequence;
     const h3_mma_lane l = h3_mma_lane_map(lane);
@@ -990,7 +994,7 @@ kernel void h3_sdpa_flash_bf16(device const ushort *query [[buffer(0)]],
     // This lane's fused query rows are row and row + 1, the columns of
     // its fragments (as splash's tile). Padded rows (row >= S) read the
     // last real row; their outputs are never stored.
-    const uint row = tg.x * 32 + sg * 8 + fn;
+    const uint row = tg.x * 64 + sg * 8 + fn;
     const uint qrow0 = min(row, S - 1);
     const uint qrow1 = min(row + 1, S - 1);
 
@@ -1193,8 +1197,9 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                               uint lane [[thread_index_in_simdgroup]]) {
     constexpr uint D = 128; // head_dim (host gate)
     constexpr uint N = 32;  // key tile
-    // Per-lane Q^T staging words: 4 simdgroups x 32 lanes x D/8 steps.
-    threadgroup uint qstage[4 * 32 * (D / 8)];
+    // Per-lane Q^T staging words: 8 simdgroups x 32 lanes x D/8 steps
+    // (16 KiB at head_dim 128; the Apple7 32 KiB threadgroup budget).
+    threadgroup uint qstage[8 * 32 * (D / 8)];
 
     const uint S = args.sequence;
     const h3_mma_lane l = h3_mma_lane_map(lane);
@@ -1204,7 +1209,7 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
     // This lane's fused query rows are row and row + 1, the columns of
     // its fragments (as splash's tile). Padded rows (row >= S) read the
     // last real row; their outputs are never stored.
-    const uint row = tg.x * 32 + sg * 8 + fn;
+    const uint row = tg.x * 64 + sg * 8 + fn;
     const uint qrow0 = min(row, S - 1);
     const uint qrow1 = min(row + 1, S - 1);
 
