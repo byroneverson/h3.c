@@ -1115,7 +1115,9 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
                 "read failed");
         double worst = 0.0;
         for (size_t i = 0; i < (size_t)rows * n; i++) {
-            double delta = fabs((double)f16_to_f32(got[i]) - reference[i]);
+            const double g = f16_to_f32(got[i]);
+            if (!isfinite(g)) fail("f16 unaligned rows produced non-finite output");
+            double delta = fabs(g - reference[i]);
             if (delta > worst) worst = delta;
         }
         printf("mma f16 unaligned (4101x32x128, bias): max abs %.4g vs "
@@ -1181,7 +1183,9 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
                 "read failed");
         double worst = 0.0;
         for (size_t i = 0; i < (size_t)rows * n; i++) {
-            double delta = fabs((double)bf16_to_f32(got[i]) - reference[i]);
+            const double g = bf16_to_f32(got[i]);
+            if (!isfinite(g)) fail("bf16 unaligned rows produced non-finite output");
+            double delta = fabs(g - reference[i]);
             if (delta > worst) worst = delta;
         }
         printf("mma bf16 unaligned (4101x32x128, bias): max abs %.4g vs "
@@ -1251,8 +1255,9 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
                 "read failed");
         double worst = 0.0;
         for (size_t i = 0; i < (size_t)rows * n; i++) {
-            double delta = fabs((double)f16_to_f32(mma_out[i]) -
-                                (double)f16_to_f32(mps_out[i]));
+            const double g = f16_to_f32(mma_out[i]);
+            if (!isfinite(g)) fail("f16 cliff-regime unaligned rows produced non-finite output");
+            double delta = fabs(g - (double)f16_to_f32(mps_out[i]));
             if (delta > worst) worst = delta;
         }
         printf("mma f16 unaligned cliff regime (12291x4096x256): max abs "
@@ -1325,10 +1330,11 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
                 "read failed");
         double scale = 0.0, worst = 0.0;
         for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double g = bf16_to_f32(split_out[i]);
+            if (!isfinite(g)) fail("bf16 MLP unaligned rows produced non-finite output");
             const double want = bf16_to_f32(graph_out[i]);
             if (fabs(want) > scale) scale = fabs(want);
-            const double delta =
-                fabs(bf16_to_f32(split_out[i]) - want);
+            const double delta = fabs(g - want);
             if (delta > worst) worst = delta;
         }
         printf("bf16 MLP split unaligned (4101x128x256x128): max abs %.4g "

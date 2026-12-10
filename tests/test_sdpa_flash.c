@@ -214,7 +214,16 @@ static void run_flash_case(h3_gpu *gpu, uint32_t sequence, uint32_t heads,
     double worst = 0.0;
     size_t worst_i = 0;
     for (size_t i = 0; i < count; i++) {
-        const double delta = fabs((double)flavor->from_stored(got[i]) -
+        const double g = flavor->from_stored(got[i]);
+        // The max-abs comparison alone would miss NaN (NaN > worst is
+        // false), so finiteness is asserted separately.
+        if (!isfinite(g)) {
+            fprintf(stderr,
+                    "FAIL tests/test_sdpa_flash.c: %s: non-finite output "
+                    "%g at %zu\n", name, g, i);
+            exit(1);
+        }
+        const double delta = fabs(g -
                                   (double)flavor->from_stored(reference[i]));
         if (delta > worst) {
             worst = delta;
@@ -259,6 +268,10 @@ int main(void) {
         {129, 4, 0, "multi-tile (S=129)"},
         {577, 2, 0, "rescale (S=577)"},
         {96, 4, 1, "head-major output (S=96)"},
+        // Long and non-64-aligned (> the 4096-row MMA-linear regime,
+        // which the flash kernel has never gated on): ties the SDPA
+        // tail handling to the row-tail coverage in the linear tests.
+        {4101, 1, 0, "long unaligned (S=4101)"},
     };
     for (size_t f = 0; f < sizeof(k_flavors) / sizeof(k_flavors[0]); f++) {
         const flash_flavor *flavor = &k_flavors[f];
