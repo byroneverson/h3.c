@@ -1709,6 +1709,312 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 }
 
 
+// E8.2 (2026-12-11): the staged bf16 twin — the staged f16 kernel's
+// structure (128 threads, four simdgroups, 64 query rows as two 8-row
+// blocks per lane, K/V staged per 32-key tile in 17,408 B, two
+// barriers per tile) carrying the fp32 FMA math of the device-direct
+// bf16 kernel. bf16 has no matrix unit on Apple7, so there is nothing
+// to gain from packed operands: h3_bf16_pair/h3_bf16_halves widen by
+// shifting the exponent into place, and the softmax runs fp32 with
+// exp2 (the host pre-multiplies the scale by log2(e) on the staged-V
+// path). This exists because the direct structure re-reads K/V once
+// per simdgroup: at 57,600 it reads 4.83 TF against this structure's
+// traffic, which is why f16 routes above 16,384 as well. Same gate,
+// same host dispatch, same V^T pre-pass.
+
+kernel void h3_sdpa_flash_bf16_staged(device const ushort *query [[buffer(0)]],
+                              device const ushort *key [[buffer(1)]],
+                              device const ushort *value [[buffer(2)]],
+                              device ushort *output [[buffer(3)]],
+                              constant sdpa_flash_args &args [[buffer(4)]],
+                              uint2 tg [[threadgroup_position_in_grid]],
+                              uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint D = 128;   // head_dim (host gate)
+    constexpr uint N = 32;    // key tile
+    constexpr uint KS = 136;  // staged row stride in halves: 128 + 8 pad
+    // Staged K tile, token-major with bank-spread rows (17 uint4 per
+    // row keeps the padding odd); V is staged dim-major below (E5.1).
+    // Each tile is read from device memory once per threadgroup
+    // instead of once per simdgroup.
+    threadgroup uint4 tg_K[N * KS / 8];
+    // E5.1: V staged dim-major (the transpose folded into the
+    // cooperative load, E4-style): 136 dim rows x 32 tokens, 64-byte
+    // rows keep every lane's eight-token PV read one aligned uint4.
+    threadgroup uint4 tg_VT[(D + 8) * N / 8];
+    threadgroup ushort *tg_VTs =
+        reinterpret_cast<threadgroup ushort *>(tg_VT);
+
+    const uint S = args.sequence;
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint head = tg.y;
+    // Two 8-row blocks per simdgroup: rows base + fn (+1) and
+    // base + 8 + fn (+1). Padded rows clamp to the last real row;
+    // their outputs are never stored.
+    const uint base = tg.x * 64 + sg * 16;
+    const uint row0 = base + fn;
+    const uint row1 = base + 8 + fn;
+    const uint qrow00 = min(row0, S - 1), qrow01 = min(row0 + 1, S - 1);
+    const uint qrow10 = min(row1, S - 1), qrow11 = min(row1 + 1, S - 1);
+
+    device const ushort *q_base = query + ulong(head) * args.q_head_stride;
+    device const ushort *k_base = key + ulong(head) * args.k_head_stride;
+    // V has the same [row, head, dim] layout as K (raw value buffer;
+    // this variant stages it directly, so there is no V^T pre-pass).
+    device const ushort *v_base = value + ulong(head) * args.k_head_stride;
+    device ushort *o_base = output + ulong(head) * args.o_head_stride;
+
+    // Q^T fragments in registers: [row block][64-dim block][QK step],
+    // f16 (row, row+1) pairs — no threadgroup staging.
+    uint qreg[2][D / 64][8];
+    {
+        device const ushort *q0 = q_base + qrow00 * args.q_row_stride;
+        device const ushort *q1 = q_base + qrow01 * args.q_row_stride;
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint t = 0; t < 8; ++t) {
+                const uint d = 64 * b + h3_attn_block_dimension(fm, t);
+                qreg[0][b][t] = uint(q0[d]) | (uint(q1[d]) << 16);
+            }
+    }
+    {
+        device const ushort *q0 = q_base + qrow10 * args.q_row_stride;
+        device const ushort *q1 = q_base + qrow11 * args.q_row_stride;
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint t = 0; t < 8; ++t) {
+                const uint d = 64 * b + h3_attn_block_dimension(fm, t);
+                qreg[1][b][t] = uint(q0[d]) | (uint(q1[d]) << 16);
+            }
+    }
+
+    // O^T tiles per row block: dimension 8 d + fm of rows (row, row+1).
+    float2 output_acc[2][D / 8];
+#pragma unroll
+    for (uint blk = 0; blk < 2; ++blk)
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d)
+            output_acc[blk][d] = float2(0.0f);
+    // E6.3: the running maximum rides in a packed half pair with the
+    // per-tile maximum (a common shift of the max cancels in the
+    // normalized softmax, so half costs nothing but the rounding);
+    // row_sum stays fp32 — it accumulates over every tile.
+    float2 row_max[2];
+    float2 row_sum[2];
+    row_max[0] = float2(-INFINITY);
+    row_max[1] = float2(-INFINITY);
+    row_sum[0] = float2(0.0f);
+    row_sum[1] = float2(0.0f);
+
+    const uint tid = sg * 32 + lane;
+    const uint tiles = (S + N - 1) / N;
+    for (uint tile = 0; tile < tiles; ++tile) {
+        const uint token_start = tile * N;
+        // Cooperative staged load: 32 x 128 halves = 512 uint4, four
+        // per thread, K then V. Tail tokens clamp to the last real row
+        // (finite; the softmax masks them, and 0 x finite never
+        // poisons the PV products).
+#pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            const uint li = tid + 128 * j;
+            const uint st = li >> 4;     // staged token 0..31
+            const uint chunk = li & 15;  // uint4 column 0..15
+            const uint src = min(token_start + st, S - 1);
+            const uint4 kw =
+                *reinterpret_cast<device const uint4 *>(
+                    k_base + ulong(src) * args.k_row_stride + chunk * 8);
+            const uint4 vw =
+                *reinterpret_cast<device const uint4 *>(
+                    v_base + ulong(src) * args.k_row_stride + chunk * 8);
+            tg_K[st * 17 + chunk] = kw;
+            // Fold the V transpose into staging (E4-style): scatter
+            // this token row's eight value halves to their dim-major
+            // slots.
+            const uint d0 = chunk * 8;
+            tg_VTs[(d0 + 0) * N + st] = ushort(vw.x);
+            tg_VTs[(d0 + 1) * N + st] = ushort(vw.x >> 16);
+            tg_VTs[(d0 + 2) * N + st] = ushort(vw.y);
+            tg_VTs[(d0 + 3) * N + st] = ushort(vw.y >> 16);
+            tg_VTs[(d0 + 4) * N + st] = ushort(vw.z);
+            tg_VTs[(d0 + 5) * N + st] = ushort(vw.z >> 16);
+            tg_VTs[(d0 + 6) * N + st] = ushort(vw.w);
+            tg_VTs[(d0 + 7) * N + st] = ushort(vw.w >> 16);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // S^T tiles s: one staged K read per (b, s), shared by both row
+        // blocks; each tile sums its (b, t) steps in order.
+        float2 scores[2][4];
+#pragma unroll
+        for (uint blk = 0; blk < 2; ++blk)
+#pragma unroll
+            for (uint s = 0; s < 4; ++s)
+                scores[blk][s] = float2(0.0f);
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                // This lane's sixteen key elements of one 64-dimension
+                // block: dimensions 8 fn .. 8 fn + 15 of one staged key
+                // token, consumed two per QK step.
+                const uint token = h3_attn_page_token(fm, s);
+                const uint kx = token * 17 + 8 * b + fn;
+                const uint4 low = tg_K[kx];
+                const uint4 high = tg_K[kx + 1];
+#pragma unroll
+                for (uint t = 0; t < 8; ++t) {
+                    const uint4 words = t < 4 ? low : high;
+                    const uint j = 2 * ((t >> 1) & 1);
+                    const uint wa = j == 0 ? words.x : words.z;
+                    const uint wb = j == 0 ? words.y : words.w;
+                    const float2 ka = h3_bf16_halves(wa, wb, t & 1);
+                    h3_mma_acc(scores[0][s], ka,
+                                     h3_bf16_pair(qreg[0][b][t]));
+                    h3_mma_acc(scores[1][s], ka,
+                                     h3_bf16_pair(qreg[1][b][t]));
+                }
+            }
+
+        // Online softmax in the log2 domain: args.scale arrives
+        // pre-multiplied by log2(e) (host), so exp2 is the native SFU
+        // path. Mask the sequence tail; masked tokens never
+        // contribute, whatever the staged buffers hold.
+        bool seen[4];
+        // bf16 has no matrix unit on Apple7, so this kernel is fp32 FMA
+        // end to end (h3_bf16_* widen by shifting the exponent into
+        // place). The packed-half reductions E6.3 added exist to halve
+        // the shuffle count feeding half x half MMA; there is no packed
+        // operand here, so the softmax is plain fp32 — the same choice
+        // the device-direct bf16 kernel makes, which keeps the two bf16
+        // structures agreeing to the storage ulp.
+        float2 local_max[2], local_sum[2];
+        float2 next_max[2];
+        float2 rescale[2];
+        // Probabilities stay fp32 for both the denominator and the PV
+        // MMA (the direct kernel's choice; bf16 P would lose mantissa).
+        float2 wh[2][4];
+#pragma unroll
+        for (uint blk = 0; blk < 2; ++blk) {
+            local_max[blk] = float2(-INFINITY);
+            local_sum[blk] = float2(0.0f);
+        }
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            const uint token = token_start + h3_attn_page_token(fm, s);
+            seen[s] = token < S;
+#pragma unroll
+            for (uint blk = 0; blk < 2; ++blk) {
+                const float2 score =
+                    scores[blk][s] * float2(args.scale, args.scale);
+                scores[blk][s] = float2(seen[s] ? score.x : -INFINITY,
+                                        seen[s] ? score.y : -INFINITY);
+                local_max[blk] = max(local_max[blk], scores[blk][s]);
+            }
+        }
+        // Lane bits 1, 2 and 4 select fm: the other 28 tokens of these
+        // rows live on those lanes.
+#pragma unroll
+        for (uint blk = 0; blk < 2; ++blk) {
+            local_max[blk] = max(local_max[blk],
+                                 simd_shuffle_xor(local_max[blk], 2));
+            local_max[blk] = max(local_max[blk],
+                                 simd_shuffle_xor(local_max[blk], 4));
+            local_max[blk] = max(local_max[blk],
+                                 simd_shuffle_xor(local_max[blk], 16));
+            next_max[blk] = max(row_max[blk], local_max[blk]);
+        }
+#pragma unroll
+        for (uint blk = 0; blk < 2; ++blk) {
+            // P^T tile s is the score tile's own fragment:
+            // B[k = fm][n = fn]. args.scale arrives pre-multiplied by
+            // log2(e) on the host (staged-V path), so exp2 is native.
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                const float2 p(
+                    seen[s] ? exp2(scores[blk][s].x - next_max[blk].x)
+                            : 0.0f,
+                    seen[s] ? exp2(scores[blk][s].y - next_max[blk].y)
+                            : 0.0f);
+                wh[blk][s] = p;
+                local_sum[blk] += p;
+            }
+            local_sum[blk] += simd_shuffle_xor(local_sum[blk], 2);
+            local_sum[blk] += simd_shuffle_xor(local_sum[blk], 4);
+            local_sum[blk] += simd_shuffle_xor(local_sum[blk], 16);
+            rescale[blk] = float2(
+                next_max[blk].x == -INFINITY ||
+                        next_max[blk].x == row_max[blk].x
+                    ? 1.0f : exp2(row_max[blk].x - next_max[blk].x),
+                next_max[blk].y == -INFINITY ||
+                        next_max[blk].y == row_max[blk].y
+                    ? 1.0f : exp2(row_max[blk].y - next_max[blk].y));
+            row_sum[blk] = row_sum[blk] * rescale[blk] + local_sum[blk];
+            row_max[blk] = next_max[blk];
+        }
+        if (simd_any(rescale[0].x != 1.0f || rescale[0].y != 1.0f ||
+                     rescale[1].x != 1.0f || rescale[1].y != 1.0f)) {
+#pragma unroll
+            for (uint blk = 0; blk < 2; ++blk)
+#pragma unroll
+                for (uint d = 0; d < D / 8; ++d)
+                    output_acc[blk][d] *= rescale[blk];
+        }
+
+        // O^T tile d += V^T x P^T for both row blocks. tg_VT is
+        // dim-major (E5.1), so this lane's eight value tokens (4 fn ..
+        // 4 fn + 7) at dimension 8 d + fm are one aligned uint4 read,
+        // unpacked in registers into the same four MMA-step pairs
+        // (splash: a nested loop leaves the step index dynamic, which
+        // costs up to 20% in bf16). E6: operands stay packed half
+        // (hardware half x half MMA, fp32 accumulate); P is the
+        // wh[] cast from the softmax block.
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+            const uint dim = 8 * d + fm;
+            const uint t0 = 4 * fn;
+            const uint4 v = tg_VT[(dim * N + t0) / 8];
+            const float2 va = h3_bf16_halves(v.x, v.y, false);
+            const float2 vb = h3_bf16_halves(v.x, v.y, true);
+            const float2 vc = h3_bf16_halves(v.z, v.w, false);
+            const float2 vd = h3_bf16_halves(v.z, v.w, true);
+            h3_mma_acc(output_acc[0][d], va, wh[0][0]);
+            h3_mma_acc(output_acc[0][d], vb, wh[0][1]);
+            h3_mma_acc(output_acc[0][d], vc, wh[0][2]);
+            h3_mma_acc(output_acc[0][d], vd, wh[0][3]);
+            h3_mma_acc(output_acc[1][d], va, wh[1][0]);
+            h3_mma_acc(output_acc[1][d], vb, wh[1][1]);
+            h3_mma_acc(output_acc[1][d], vc, wh[1][2]);
+            h3_mma_acc(output_acc[1][d], vd, wh[1][3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Normalize the finished rows and store bf16. A valid row always
+    // sees at least one key, so row_sum is positive; the guard only
+    // covers the padded rows, which are never stored anyway.
+#pragma unroll
+    for (uint blk = 0; blk < 2; ++blk) {
+        const float2 rsum = row_sum[blk];
+        const float inv0 = rsum.x > 0.0f ? 1.0f / rsum.x : 0.0f;
+        const float inv1 = rsum.y > 0.0f ? 1.0f / rsum.y : 0.0f;
+        const uint r0 = base + blk * 8 + fn;
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+            const uint dim = 8 * d + fm;
+            if (r0 < S)
+                o_base[ulong(r0) * args.o_row_stride + dim] =
+                    h3_f32_to_bf16(output_acc[blk][d].x * inv0);
+            if (r0 + 1 < S)
+                o_base[ulong(r0 + 1) * args.o_row_stride + dim] =
+                    h3_f32_to_bf16(output_acc[blk][d].y * inv1);
+        }
+    }
+}
+
 // V [head, row, dim] -> V^T [head, dim, token], tokens padded (zeroed)
 // to a multiple of 32 so the flash kernel's contiguous value runs never
 // read past the buffer or see uninitialized bytes (a NaN in V^T would

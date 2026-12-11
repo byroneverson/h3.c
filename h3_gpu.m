@@ -728,10 +728,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // head_dim 128, family 7-9, H3_DISABLE_SDPA_FLASH opts out).
             [names addObject:@"h3_sdpa_flash_bf16"];
             [names addObject:@"h3_sdpa_flash_f16"];
-            // E8.1: the f16 device-direct twin (Q staged, K/V from
-            // device/pre-pass) that the sequence-based routing picks
-            // below the staged kernel's crossover.
+            // E8.1/E8.2: the two second structures the sequence routing
+            // picks — f16 device-direct below the crossover, bf16
+            // staged above it.
             [names addObject:@"h3_sdpa_flash_f16_direct"];
+            [names addObject:@"h3_sdpa_flash_bf16_staged"];
             [names addObject:@"h3_sdpa_vt_u16"];
         }
         if (gpu.tensorOpsEnabled) {
@@ -2669,10 +2670,24 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                            const h3_gpu_tensor *value, uint32_t sequence,
                            uint32_t heads, uint32_t head_dim, float scale,
                            int output_head_major) {
+    /* E8.2: same two-structure routing as f16, and it matters more
+     * here because bf16 is the engine's default DiT
+     * (H3_CONFIG_DEFAULT.use_f16_dit = false). The device-direct
+     * structure re-reads K/V once per simdgroup, so at 57,600 it runs
+     * 4.83 TF against the staged structure's ~6.7 — a 28% attention
+     * loss on the default path. Below the crossover direct still wins
+     * (eight warps, no barriers); above it the staged twin takes over.
+     * H3_FLASH_BF16_MODE=direct|staged pins one for benchmarking. */
+    const char *mode = getenv("H3_FLASH_BF16_MODE");
+    int staged = sequence > H3_FLASH_F16_DIRECT_MAX;
+    if (mode && strcmp(mode, "direct") == 0) staged = 0;
+    else if (mode && strcmp(mode, "staged") == 0) staged = 1;
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  @"h3_sdpa_flash_bf16", 0);
+                                  staged ? @"h3_sdpa_flash_bf16_staged"
+                                         : @"h3_sdpa_flash_bf16",
+                                  staged ? 1 : 0);
 }
 
 // f16 twin (the --use-f16-dit path): E5 staged-K/V variant (gemini
@@ -2695,7 +2710,8 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
      * benchmarking; unset means route by sequence. */
     const char *mode = getenv("H3_FLASH_F16_MODE");
     int direct = sequence <= H3_FLASH_F16_DIRECT_MAX;
-    if (mode && strcmp(mode, "stage") == 0) direct = 0;
+    if (mode && (strcmp(mode, "staged") == 0 || strcmp(mode, "stage") == 0))
+        direct = 0;
     else if (mode && strcmp(mode, "direct") == 0) direct = 1;
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,

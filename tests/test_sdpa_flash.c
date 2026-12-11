@@ -208,11 +208,16 @@ static void run_flash_case(h3_gpu *gpu, uint32_t sequence, uint32_t heads,
                 name);
     require(h3_gpu_submit(gpu), "submit failed");
     require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
-    // E5: the staged-V f16 variant folds the V^T pre-pass into the
-    // flash kernel (one dispatch per call); bf16 keeps the two-
-    // dispatch staging flow.
-    const int expected_dispatches =
-        flavor->dtype == H3_GPU_BF16 ? 2 : 1;
+    // E8.1/E8.2: the dispatch count is a property of the *structure*,
+    // not the dtype. The staged structures fold the V^T pre-pass into
+    // the kernel (raw V staged in threadgroup, one dispatch); the
+    // device-direct ones read V from the cached V^T scratch, so the
+    // pre-pass is a second dispatch. The caller sets the mode env.
+    const char *mode = getenv(flavor->dtype == H3_GPU_F16
+                                  ? "H3_FLASH_F16_MODE"
+                                  : "H3_FLASH_BF16_MODE");
+    const int staged_structure = mode && strcmp(mode, "staged") == 0;
+    const int expected_dispatches = staged_structure ? 1 : 2;
     require(after.direct_dispatches >=
                 before.direct_dispatches + expected_dispatches,
             "flash attention dispatches did not advance");
@@ -281,29 +286,27 @@ int main(void) {
     };
     for (size_t f = 0; f < sizeof(k_flavors) / sizeof(k_flavors[0]); f++) {
         const flash_flavor *flavor = &k_flavors[f];
-        // E8.1: the f16 entry routes on sequence between two kernel
-        // structures (device-direct below the crossover, staged above)
-        // and every shape here sits under the crossover, so pin each
-        // mode in turn — otherwise the shipping staged kernel would go
-        // unexercised. bf16 has a single structure.
-        static const char *const f16_modes[] = {"direct", "stage"};
-        const size_t mode_count =
-            flavor->dtype == H3_GPU_F16 ? 2u : 0u;
-        for (size_t m = 0; m < (mode_count ? mode_count : 1); m++) {
-            if (mode_count) setenv("H3_FLASH_F16_MODE", f16_modes[m], 1);
+        // E8.1/E8.2: both dtypes carry two kernel structures and route
+        // on sequence, and every shape here sits under the crossover,
+        // so pin each mode in turn — otherwise the staged kernels would
+        // go unexercised.
+        const char *mode_env = flavor->dtype == H3_GPU_F16
+                                   ? "H3_FLASH_F16_MODE"
+                                   : "H3_FLASH_BF16_MODE";
+        static const char *const modes[] = {"direct", "staged"};
+        for (size_t m = 0; m < 2; m++) {
+            setenv(mode_env, modes[m], 1);
             for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
                 char name[128];
-                snprintf(name, sizeof(name), "sdpa flash %s %s%s%s",
-                         flavor->label, shapes[s].shape,
-                         mode_count ? " [" : "",
-                         mode_count ? f16_modes[m] : "");
-                if (mode_count) strncat(name, "]", sizeof(name) - strlen(name) - 1);
+                snprintf(name, sizeof(name), "sdpa flash %s %s [%s]",
+                         flavor->label, shapes[s].shape, modes[m]);
                 run_flash_case(gpu, shapes[s].sequence, shapes[s].heads,
                                shapes[s].output_head_major, flavor, name);
             }
         }
     }
     unsetenv("H3_FLASH_F16_MODE");
+    unsetenv("H3_FLASH_BF16_MODE");
     h3_gpu_free(gpu);
     puts("ok: register-MMA bf16 and f16 flash attention match the fp64 "
          "reference at tail, multi-tile, and head-major-output shapes");
