@@ -291,16 +291,22 @@ static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
     return 0;
 }
 
-/* K7 increments 4/4b: full (non-causal) SDPA through the register-MMA
- * flash kernel when its gate admits the shape (family 7-9, head_dim
- * 128), with the MPSGraph path as the fallback. The flash entries
- * return 0 without setting an error when they gate out (dtype, family,
- * H3_DISABLE_SDPA_FLASH) and consume the headMajorSDPAInputs flag only
- * on success, so a gated-out call still reaches the graph path with
- * the producer's layout flag intact. A flash failure that does set an
- * error is reported rather than papered over by the fallback; at this
- * point in a command scope the error string is necessarily fresh
- * (h3_gpu_begin clears it and every earlier op checked its return). */
+/* K7 increments 4/4b, E8.1: full (non-causal) SDPA goes through the
+ * flash kernels only — the MPSGraph fallback is gone. The f16 path
+ * carries two structures and the host routes between them on sequence
+ * length (device-direct below the crossover, staged above); bf16
+ * carries one. A gated-out or failed flash call is now a hard error
+ * naming the gate: the DiT attention contract is family 7-9,
+ * head_dim 128 and the DiT's own dtype. H3_DISABLE_SDPA_FLASH
+ * therefore turns DiT attention into an error instead of a silent
+ * graph dispatch — which is exactly what makes it useful for proving
+ * the flash kernel is load-bearing.
+ *
+ * The flash entries return 0 without setting an error when they gate
+ * out, and consume headMajorSDPAInputs only on success, so the error
+ * below has to name the gate rather than expect a probe string. When
+ * they do set one (allocation, command buffer, pipeline) that string
+ * is the better message and is reported verbatim. */
 static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
                           h3_gpu_tensor *query, h3_gpu_tensor *key,
                           h3_gpu_tensor *value, uint32_t sequence,
@@ -321,13 +327,13 @@ static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
         fail(error, error_size, "%s: %s", operation, flash_error);
         return 0;
     }
-    const int graph = output_head_major
-        ? h3_gpu_sdpa_head_major_output(dit->gpu, output, query, key,
-                                        value, sequence, heads, HEAD_DIM,
-                                        scale)
-        : h3_gpu_sdpa(dit->gpu, output, query, key, value, sequence,
-                      heads, HEAD_DIM, scale);
-    return gpu_op(dit, graph, error, error_size, operation);
+    fail(error, error_size,
+         "%s: flash SDPA is unavailable for sequence %u x %u heads "
+         "(needs a GPU family 7-9, head_dim 128 and the DiT's dtype; "
+         "H3_DISABLE_SDPA_FLASH opts out) — the MPSGraph fallback was "
+         "removed, so this shape cannot run attention",
+         operation, sequence, heads);
+    return 0;
 }
 
 static inline void report(h3_dit_progress progress, void *opaque, const char *phase,

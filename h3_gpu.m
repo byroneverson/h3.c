@@ -504,6 +504,15 @@ static inline int h3_gpu_dispatch_custom(H3GPU *gpu, NSString *name, MTLSize gri
 /* new-generation defaults (transformer-weight mmap).                      */
 #define H3_GPU_TENSOR_OPS_MIN_FAMILY 10
 
+/* E8.1: the longest sequence still handed to the device-direct f16
+ * flash kernel (256 threads, K read from device, V from the V^T
+ * pre-pass) instead of the staged one (128 threads, K/V staged per
+ * threadgroup). Direct is ahead from 128 through 16,384 (+38% at 128,
+ * +14% at 4,096, +9.4% at the production 8,009), a wash at ~15,360,
+ * and collapsed by 24,576 (−8.4%) once a head's K/V falls out of
+ * cache. See docs/kernel-rewrite-plan.md §4b E8.1. */
+#define H3_FLASH_F16_DIRECT_MAX 16384u
+
 static NSLock *library_cache_lock(void) {
     static NSLock *lock;
     static dispatch_once_t once;
@@ -719,6 +728,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // head_dim 128, family 7-9, H3_DISABLE_SDPA_FLASH opts out).
             [names addObject:@"h3_sdpa_flash_bf16"];
             [names addObject:@"h3_sdpa_flash_f16"];
+            // E8.1: the f16 device-direct twin (Q staged, K/V from
+            // device/pre-pass) that the sequence-based routing picks
+            // below the staged kernel's crossover.
+            [names addObject:@"h3_sdpa_flash_f16_direct"];
             [names addObject:@"h3_sdpa_vt_u16"];
         }
         if (gpu.tensorOpsEnabled) {
@@ -2673,10 +2686,23 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                           const h3_gpu_tensor *value, uint32_t sequence,
                           uint32_t heads, uint32_t head_dim, float scale,
                           int output_head_major) {
+    /* E8.1: two structures, one dtype, and the sequence picks. The
+     * staged kernel shares each K/V tile across four simdgroups, which
+     * pays once the sequence is long enough for that traffic to
+     * dominate; below the crossover the device-direct twin wins on
+     * warps (eight, not four) and on not putting a K/V staging barrier
+     * in the tile chain. H3_FLASH_F16_MODE=stage|direct pins one for
+     * benchmarking; unset means route by sequence. */
+    const char *mode = getenv("H3_FLASH_F16_MODE");
+    int direct = sequence <= H3_FLASH_F16_DIRECT_MAX;
+    if (mode && strcmp(mode, "stage") == 0) direct = 0;
+    else if (mode && strcmp(mode, "direct") == 0) direct = 1;
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_F16,
-                                  @"h3_sdpa_flash_f16", 1);
+                                  direct ? @"h3_sdpa_flash_f16_direct"
+                                         : @"h3_sdpa_flash_f16",
+                                  direct ? 0 : 1);
 }
 
 int h3_gpu_patch_linear_offset_bf16(
