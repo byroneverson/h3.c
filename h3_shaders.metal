@@ -1195,6 +1195,13 @@ inline vec<half, 2> h3_f16_halves_h(uint a, uint b, bool high) {
                                as_type<half>(ushort(b)));
 }
 
+// E6.3: one shuffle carries both rows of a packed half pair, halving
+// the reduction instruction count (the pair is 2*8 bits, one word).
+inline vec<half, 2> h3_half2_shfl_xor(vec<half, 2> v, ushort delta) {
+    return as_type<vec<half, 2>>(
+        simd_shuffle_xor(as_type<uint>(v), uint(delta)));
+}
+
 // fp32 -> fp16 rounded, returned as its raw 16-bit word (the flash
 // buffers are dtype-neutral u16 storage).
 inline ushort h3_f32_to_f16(float value) {
@@ -1278,9 +1285,14 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 #pragma unroll
         for (uint d = 0; d < D / 8; ++d)
             output_acc[blk][d] = float2(0.0f);
-    float2 row_max[2], row_sum[2];
-    row_max[0] = float2(-INFINITY);
-    row_max[1] = float2(-INFINITY);
+    // E6.3: the running maximum rides in a packed half pair with the
+    // per-tile maximum (a common shift of the max cancels in the
+    // normalized softmax, so half costs nothing but the rounding);
+    // row_sum stays fp32 — it accumulates over every tile.
+    vec<half, 2> row_max[2];
+    float2 row_sum[2];
+    row_max[0] = vec<half, 2>(-INFINITY);
+    row_max[1] = vec<half, 2>(-INFINITY);
     row_sum[0] = float2(0.0f);
     row_sum[1] = float2(0.0f);
 
@@ -1358,15 +1370,17 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
         // path. Mask the sequence tail; masked tokens never
         // contribute, whatever the staged buffers hold.
         bool seen[4];
-        float2 local_max[2], local_sum[2];
-        float2 next_max[2], rescale[2];
+        // E6.3: per-tile max and sum also live packed (see row_max).
+        vec<half, 2> local_max[2], local_sum[2];
+        vec<half, 2> next_max[2];
+        float2 rescale[2];
         // E6: probabilities cast to packed half for the PV MMA (the
         // fp32 row sum below still accumulates the uncast values).
         vec<half, 2> wh[2][4];
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
-            local_max[blk] = float2(-INFINITY);
-            local_sum[blk] = float2(0.0f);
+            local_max[blk] = vec<half, 2>(-INFINITY);
+            local_sum[blk] = vec<half, 2>(0.0f);
         }
 #pragma unroll
         for (uint s = 0; s < 4; ++s) {
@@ -1378,49 +1392,56 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                     scores[blk][s] * float2(args.scale, args.scale);
                 scores[blk][s] = float2(seen[s] ? score.x : -INFINITY,
                                         seen[s] ? score.y : -INFINITY);
-                local_max[blk] = max(local_max[blk], scores[blk][s]);
+                local_max[blk] = max(local_max[blk],
+                                     vec<half, 2>(half(scores[blk][s].x),
+                                                  half(scores[blk][s].y)));
             }
         }
         // Lane bits 1, 2 and 4 select fm: the other 28 tokens of these
-        // rows live on those lanes.
+        // rows live on those lanes. E6.3: one packed shuffle per step.
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
             local_max[blk] = max(local_max[blk],
-                                 simd_shuffle_xor(local_max[blk], 2));
+                                 h3_half2_shfl_xor(local_max[blk], 2));
             local_max[blk] = max(local_max[blk],
-                                 simd_shuffle_xor(local_max[blk], 4));
+                                 h3_half2_shfl_xor(local_max[blk], 4));
             local_max[blk] = max(local_max[blk],
-                                 simd_shuffle_xor(local_max[blk], 16));
+                                 h3_half2_shfl_xor(local_max[blk], 16));
             next_max[blk] = max(row_max[blk], local_max[blk]);
         }
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
             // P^T tile s is the score tile's own fragment:
-            // B[k = fm][n = fn]. E6: the fp32 probability feeds the
-            // row sum; its packed-half cast feeds the PV MMA.
+            // B[k = fm][n = fn]. E6: the packed-half probability feeds
+            // the PV MMA; E6.3 also feeds it to the packed row sum, so
+            // the denominator uses exactly the values the MMA summed.
 #pragma unroll
             for (uint s = 0; s < 4; ++s) {
-                const float2 p(
-                    seen[s] ? exp2(scores[blk][s].x - next_max[blk].x)
-                            : 0.0f,
-                    seen[s] ? exp2(scores[blk][s].y - next_max[blk].y)
-                            : 0.0f);
-                wh[blk][s] = vec<half, 2>(half(p.x), half(p.y));
+                const vec<half, 2> p(
+                    seen[s] ? half(exp2(scores[blk][s].x -
+                                        float(next_max[blk].x)))
+                            : half(0.0f),
+                    seen[s] ? half(exp2(scores[blk][s].y -
+                                        float(next_max[blk].y)))
+                            : half(0.0f));
+                wh[blk][s] = p;
                 local_sum[blk] += p;
             }
-            local_sum[blk] += simd_shuffle_xor(local_sum[blk], 2);
-            local_sum[blk] += simd_shuffle_xor(local_sum[blk], 4);
-            local_sum[blk] += simd_shuffle_xor(local_sum[blk], 16);
+            local_sum[blk] += h3_half2_shfl_xor(local_sum[blk], 2);
+            local_sum[blk] += h3_half2_shfl_xor(local_sum[blk], 4);
+            local_sum[blk] += h3_half2_shfl_xor(local_sum[blk], 16);
             rescale[blk] = float2(
                 next_max[blk].x == -INFINITY ||
                     next_max[blk].x == row_max[blk].x
                     ? 1.0f
-                    : exp2(row_max[blk].x - next_max[blk].x),
+                    : exp2(float(row_max[blk].x - next_max[blk].x)),
                 next_max[blk].y == -INFINITY ||
                     next_max[blk].y == row_max[blk].y
                     ? 1.0f
-                    : exp2(row_max[blk].y - next_max[blk].y));
-            row_sum[blk] = row_sum[blk] * rescale[blk] + local_sum[blk];
+                    : exp2(float(row_max[blk].y - next_max[blk].y)));
+            row_sum[blk] = row_sum[blk] * rescale[blk] +
+                           float2(float(local_sum[blk].x),
+                                  float(local_sum[blk].y));
             row_max[blk] = next_max[blk];
             if (simd_any(rescale[blk].x != 1.0f || rescale[blk].y != 1.0f)) {
 #pragma unroll
