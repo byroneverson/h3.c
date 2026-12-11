@@ -1168,25 +1168,31 @@ kernel void h3_sdpa_flash_bf16(device const ushort *query [[buffer(0)]],
 // tile is read from device memory once per threadgroup instead of
 // once per simdgroup; Q^T fragments live in per-lane registers; the
 // softmax runs in the log2 domain (exp2, scale pre-multiplied by
-// log2(e) on the host). The fragment algebra is E1's: each half
-// widens to exact fp32, the MMAs are fp32, the online softmax and O
-// accumulation stay fp32, and finished rows normalize and store as
-// fp16. NOTE: never exceed 12 simdgroups per threadgroup for this
+// log2(e) on the host). The fragment algebra is E1's lane map, but E6
+// keeps operands packed f16 and runs hardware half x half MMAs with
+// fp32 accumulation (simdgroup_multiply_accumulate — the same
+// instantiation the shipping f16 dense-linear GEMM uses); P is cast
+// to half for PV, the online softmax, row sums and O accumulation
+// stay fp32, and finished rows normalize and store as fp16. Parity
+// with E1/E5.1 is relaxed to tolerance (MMA-internal ordering and the
+// P cast). NOTE: never exceed 12 simdgroups per threadgroup for this
 // kernel family — at thirteen the Apple7 driver silently drops the
 // dispatch (measured 2026-12-10); this variant uses four.
 
-// One word holding two f16 values, widened to exact fp32 (low, high).
-inline float2 h3_f16_pair(uint word) {
-    return float2(float(as_type<half>(ushort(word))),
-                  float(as_type<half>(ushort(word >> 16))));
+// E6: one word holding two f16 values, as the packed half pair a
+// lane's MMA operand consumes (same bit positions as the widening
+// form the E5 family used).
+inline vec<half, 2> h3_f16_pair_h(uint word) {
+    return vec<half, 2>(as_type<half>(ushort(word)),
+                        as_type<half>(ushort(word >> 16)));
 }
 
-// The low (high = false) or high f16 of two words, widened to fp32.
-inline float2 h3_f16_halves(uint a, uint b, bool high) {
-    return high ? float2(float(as_type<half>(ushort(a >> 16))),
-                         float(as_type<half>(ushort(b >> 16))))
-                : float2(float(as_type<half>(ushort(a))),
-                         float(as_type<half>(ushort(b))));
+// The low (high = false) or high f16 of two words, kept packed.
+inline vec<half, 2> h3_f16_halves_h(uint a, uint b, bool high) {
+    return high ? vec<half, 2>(as_type<half>(ushort(a >> 16)),
+                               as_type<half>(ushort(b >> 16)))
+                : vec<half, 2>(as_type<half>(ushort(a)),
+                               as_type<half>(ushort(b)));
 }
 
 // fp32 -> fp16 rounded, returned as its raw 16-bit word (the flash
@@ -1339,9 +1345,11 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const float2 ka = h3_f16_halves(wa, wb, t & 1);
-                    h3_mma_acc(scores[0][s], ka, h3_f16_pair(qreg[0][b][t]));
-                    h3_mma_acc(scores[1][s], ka, h3_f16_pair(qreg[1][b][t]));
+                    const vec<half, 2> ka = h3_f16_halves_h(wa, wb, t & 1);
+                    h3_mma_acc<half>(scores[0][s], ka,
+                                     h3_f16_pair_h(qreg[0][b][t]));
+                    h3_mma_acc<half>(scores[1][s], ka,
+                                     h3_f16_pair_h(qreg[1][b][t]));
                 }
             }
 
@@ -1351,7 +1359,10 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
         // contribute, whatever the staged buffers hold.
         bool seen[4];
         float2 local_max[2], local_sum[2];
-        float2 next_max[2], weights[2][4], rescale[2];
+        float2 next_max[2], rescale[2];
+        // E6: probabilities cast to packed half for the PV MMA (the
+        // fp32 row sum below still accumulates the uncast values).
+        vec<half, 2> wh[2][4];
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
             local_max[blk] = float2(-INFINITY);
@@ -1385,7 +1396,8 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
             // P^T tile s is the score tile's own fragment:
-            // B[k = fm][n = fn]. Probabilities stay fp32.
+            // B[k = fm][n = fn]. E6: the fp32 probability feeds the
+            // row sum; its packed-half cast feeds the PV MMA.
 #pragma unroll
             for (uint s = 0; s < 4; ++s) {
                 const float2 p(
@@ -1393,7 +1405,7 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                             : 0.0f,
                     seen[s] ? exp2(scores[blk][s].y - next_max[blk].y)
                             : 0.0f);
-                weights[blk][s] = p;
+                wh[blk][s] = vec<half, 2>(half(p.x), half(p.y));
                 local_sum[blk] += p;
             }
             local_sum[blk] += simd_shuffle_xor(local_sum[blk], 2);
@@ -1422,28 +1434,30 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
         // 4 fn + 7) at dimension 8 d + fm are one aligned uint4 read,
         // unpacked in registers into the same four MMA-step pairs
         // (splash: a nested loop leaves the step index dynamic, which
-        // costs up to 20% in bf16).
+        // costs up to 20% in bf16). E6: operands stay packed half
+        // (hardware half x half MMA, fp32 accumulate); P is the
+        // wh[] cast from the softmax block.
 #pragma unroll
         for (uint d = 0; d < D / 8; ++d) {
             const uint dim = 8 * d + fm;
             const uint t0 = 4 * fn;
             const uint4 v = tg_VT[(dim * N + t0) / 8];
-            const float2 va(float(as_type<half>(ushort(v.x))),
-                            float(as_type<half>(ushort(v.y))));
-            const float2 vb(float(as_type<half>(ushort(v.x >> 16))),
-                            float(as_type<half>(ushort(v.y >> 16))));
-            const float2 vc(float(as_type<half>(ushort(v.z))),
-                            float(as_type<half>(ushort(v.w))));
-            const float2 vd(float(as_type<half>(ushort(v.z >> 16))),
-                            float(as_type<half>(ushort(v.w >> 16))));
-            h3_mma_acc(output_acc[0][d], va, weights[0][0]);
-            h3_mma_acc(output_acc[0][d], vb, weights[0][1]);
-            h3_mma_acc(output_acc[0][d], vc, weights[0][2]);
-            h3_mma_acc(output_acc[0][d], vd, weights[0][3]);
-            h3_mma_acc(output_acc[1][d], va, weights[1][0]);
-            h3_mma_acc(output_acc[1][d], vb, weights[1][1]);
-            h3_mma_acc(output_acc[1][d], vc, weights[1][2]);
-            h3_mma_acc(output_acc[1][d], vd, weights[1][3]);
+            const vec<half, 2> va(as_type<half>(ushort(v.x)),
+                                  as_type<half>(ushort(v.y)));
+            const vec<half, 2> vb(as_type<half>(ushort(v.x >> 16)),
+                                  as_type<half>(ushort(v.y >> 16)));
+            const vec<half, 2> vc(as_type<half>(ushort(v.z)),
+                                  as_type<half>(ushort(v.w)));
+            const vec<half, 2> vd(as_type<half>(ushort(v.z >> 16)),
+                                  as_type<half>(ushort(v.w >> 16)));
+            h3_mma_acc<half>(output_acc[0][d], va, wh[0][0]);
+            h3_mma_acc<half>(output_acc[0][d], vb, wh[0][1]);
+            h3_mma_acc<half>(output_acc[0][d], vc, wh[0][2]);
+            h3_mma_acc<half>(output_acc[0][d], vd, wh[0][3]);
+            h3_mma_acc<half>(output_acc[1][d], va, wh[1][0]);
+            h3_mma_acc<half>(output_acc[1][d], vb, wh[1][1]);
+            h3_mma_acc<half>(output_acc[1][d], vc, wh[1][2]);
+            h3_mma_acc<half>(output_acc[1][d], vd, wh[1][3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
