@@ -374,6 +374,77 @@ kernel void h3_add_f16(device const half *left [[buffer(0)]],
     output[gid] = half(float(left[gid]) + float(right[gid]));
 }
 
+// ------------------------------------------------------------------
+// K7 increment 5 (2026-12-12): the LUP temporal ops as custom
+// kernels — the first of the remaining simple MPSGraph conversions
+// (user direction: convert simple ops before any fusion work). Both
+// ops are pure data movement on [b, c, t, h, w] contiguous layout,
+// so the kernel body is a bit copy shared by all three dtypes; the
+// host entry keeps the MPSGraph path for the cross-dtype cast case,
+// which LUP never exercises (every LUP tensor carries the checkpoint
+// dtype).
+// ------------------------------------------------------------------
+
+struct temporal_slice_args {
+    uint t;       // input temporal length
+    uint t_out;   // output temporal length (end - start)
+    uint hw;      // h * w
+    uint start;   // first input frame copied
+    uint count;   // output element count
+};
+
+#define H3_TEMPORAL_SLICE_KERNEL(NAME, T)                                     \
+kernel void NAME(device const T *input [[buffer(0)]],                         \
+                 device T *output [[buffer(1)]],                              \
+                 constant temporal_slice_args &args [[buffer(2)]],            \
+                 uint gid [[thread_position_in_grid]]) {                      \
+    if (gid >= args.count) return;                                            \
+    /* Decompose the flat output index as [planar, t_out, hw] — the        \
+     * planar index spans the (b, c) planes — and read the same (b, c)   \
+     * plane at frame t_out + start. */                                       \
+    const uint s = gid % args.hw;                                             \
+    const uint rest = gid / args.hw;                                          \
+    const uint t_idx = rest % args.t_out;                                     \
+    const uint planar = rest / args.t_out;                                    \
+    output[gid] = input[planar * args.t * args.hw +                           \
+                        (t_idx + args.start) * args.hw + s];                  \
+}
+
+H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_f32, float)
+H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_bf16, ushort)
+H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_f16, half)
+
+struct temporal_pad_args {
+    uint t;        // input temporal length
+    uint t_pad;    // output temporal length (t + overlap * 2)
+    uint hw;       // h * w
+    uint overlap;  // frames clamped on each side
+    uint count;    // output element count
+};
+
+#define H3_TEMPORAL_PAD_KERNEL(NAME, T)                                       \
+kernel void NAME(device const T *input [[buffer(0)]],                          \
+                 device T *output [[buffer(1)]],                               \
+                 constant temporal_pad_args &args [[buffer(2)]],              \
+                 uint gid [[thread_position_in_grid]]) {                       \
+    if (gid >= args.count) return;                                             \
+    const uint s = gid % args.hw;                                              \
+    const uint rest = gid / args.hw;                                           \
+    const uint t_idx = rest % args.t_pad;                                      \
+    const uint planar = rest / args.t_pad;                                     \
+    /* Clamp-to-edge on the temporal axis (the graph's padding mode): the \
+     * source frame is t_idx - overlap clamped into [0, t). */                 \
+    int src_t = (int)t_idx - (int)args.overlap;                                \
+    if (src_t < 0) src_t = 0;                                                  \
+    if (src_t > (int)args.t - 1) src_t = (int)args.t - 1;                      \
+    output[gid] = input[planar * args.t * args.hw +                            \
+                        (uint)src_t * args.hw + s];                            \
+}
+
+H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_f32, float)
+H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_bf16, ushort)
+H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_f16, half)
+
 struct patchify_params {
     uint p_w;    // w / 2
     uint f2_hw;  // h * p_w

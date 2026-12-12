@@ -725,6 +725,13 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_audio_qkv_split_f32", @"h3_audio_attention_pool_f32",
             @"h3_geglu_f32", @"h3_clip_f32",
             @"h3_vae_encoder_pad_f32",
+            // K7 increment 5: LUP temporal ops (slice/pad) as custom
+            // kernels — pure data movement, dtype-suffixed like the
+            // elementwise family.
+            @"h3_temporal_slice_f32", @"h3_temporal_slice_bf16",
+            @"h3_temporal_slice_f16",
+            @"h3_temporal_pad_f32", @"h3_temporal_pad_bf16",
+            @"h3_temporal_pad_f16",
             @"h3_vae_encoder_group_norm_silu_f32",
             @"h3_standardize_f32", @"h3_unstandardize_f32",
             @"h3_linear_scale_64_f16",
@@ -6311,6 +6318,11 @@ int h3_gpu_scale_embed(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inp
     return 1;
 }
 
+// K7 increment 5: host-side mirrors of the MSL arg structs (h3_shaders.metal)
+// for the LUP temporal slice/pad kernels.
+typedef struct { uint32_t t, t_out, hw, start, count; } temporal_slice_args;
+typedef struct { uint32_t t, t_pad, hw, overlap, count; } temporal_pad_args;
+
 static inline H3Pad *h3_gpu_temporal_pad_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
                                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
                                     uint32_t overlap) {
@@ -6347,6 +6359,22 @@ int h3_gpu_temporal_pad(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tens
     if (!h3_gpu_require_elements(gpu, output, output_count, @"pad output") ||
         !h3_gpu_require_elements(gpu, input, input_count, @"pad input") ||
         !h3_gpu_require_command(gpu)) return 0;
+    /* K7 increment 5: same-dtype pad is a custom kernel (clamp-to-edge
+     * temporal copy); the MPSGraph path stays for the cross-dtype cast,
+     * which LUP never exercises (every LUP tensor carries the checkpoint
+     * dtype). */
+    if (output_dtype == input_dtype) {
+        NSString *name = [NSString stringWithFormat:@"h3_temporal_pad_%@",
+                                    gpu_dtypes[output_dtype].str];
+        temporal_pad_args args = {t, t + overlap * 2, h * w, overlap,
+                                  (uint32_t)output_count};
+        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+                [encoder setBytes:&args length:sizeof(args) atIndex:2];
+            });
+    }
     H3Pad *pad = h3_gpu_temporal_pad_graph(gpu, output_dtype, input_dtype, b, c, t, h, w, overlap);
     if (!pad) return 0;
     @autoreleasepool {
@@ -6410,6 +6438,21 @@ int h3_gpu_temporal_slice(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_te
     if (!h3_gpu_require_elements(gpu, output, output_count, @"slice output") ||
         !h3_gpu_require_elements(gpu, input, input_count, @"slice input") ||
         !h3_gpu_require_command(gpu)) return 0;
+    /* K7 increment 5: same-dtype slice is a custom kernel (temporal
+     * gather); the MPSGraph path stays for the cross-dtype cast, which
+     * LUP never exercises. */
+    if (output_dtype == input_dtype) {
+        NSString *name = [NSString stringWithFormat:@"h3_temporal_slice_%@",
+                                    gpu_dtypes[output_dtype].str];
+        temporal_slice_args args = {t, end - start, h * w, start,
+                                    (uint32_t)output_count};
+        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+                [encoder setBytes:&args length:sizeof(args) atIndex:2];
+            });
+    }
     H3Slice *slice = h3_gpu_temporal_slice_graph(gpu, output_dtype, input_dtype, b, c, t, h, w, start, end);
     if (!slice) return 0;
     @autoreleasepool {

@@ -1,6 +1,7 @@
 /* GPU layout and host-transfer round-trip tests: video patchify/unpatchify,
- * audio pack/unpack, spatial interpolation, LoRA merge scaling, and tensor
- * read/write for every supported dtype. These re-home the CPU row-conversion
+ * audio pack/unpack, spatial interpolation, LUP temporal slice/pad, LoRA
+ * merge scaling, and tensor read/write for every supported dtype. These
+ * re-home the CPU row-conversion
  * coverage deleted from test_h3.c during the refactor. The kernels hard-code
  * 24 video channels and 32-channel/2-stream audio, and the transfers only
  * move bytes without arithmetic, so every comparison below is exact — except
@@ -392,6 +393,91 @@ static void test_interpolate(test_context *test) {
                    "uniform hi-res latent differs");
 }
 
+/* K7 increment 5: the LUP temporal ops. Slice and pad are pure data
+ * movement on [b, c, t, h, w] contiguous layout, so the f32 checks are
+ * exact; the bf16 check writes raw bit patterns and compares raw bytes
+ * (a bit copy must not reinterpret them, and the case also proves the
+ * bf16 pipeline registers). */
+static void test_temporal_ops(test_context *test) {
+    enum { B = 1, C = 3, T = 7, H = 2, W = 5 };
+    const size_t hw = (size_t)H * W;
+    const size_t count = (size_t)B * C * T * hw;
+    float *input = malloc(count * sizeof(*input));
+    if (!input) die("host allocation failed");
+    for (size_t index = 0; index < count; index++)
+        input[index] = (float)(int)index * 0.03125f;
+    h3_gpu_tensor *gpu_input = own(test, h3_gpu_tensor_load(
+        test->gpu, input, count, H3_GPU_F32));
+
+    /* temporal_slice: frames [2, 5) of a 7-frame clip. */
+    enum { START = 2, END = 5, OVERLAP = 2 };
+    const size_t t_out = END - START;
+    const size_t slice_count = (size_t)B * C * t_out * hw;
+    float *slice_ref = malloc(slice_count * sizeof(*slice_ref));
+    if (!slice_ref) die("host allocation failed");
+    for (size_t planar = 0; planar < (size_t)B * C; planar++)
+        for (size_t t = 0; t < t_out; t++)
+            for (size_t s = 0; s < hw; s++)
+                slice_ref[(planar * t_out + t) * hw + s] =
+                    input[(planar * T + t + START) * hw + s];
+    h3_gpu_tensor *slice = own(test, h3_gpu_tensor_new(
+        test->gpu, slice_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin temporal slice");
+    gpu_ok(test, h3_gpu_temporal_slice(test->gpu, slice, gpu_input,
+                                       B, C, T, H, W, START, END),
+           "temporal slice");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit temporal slice");
+    expect_exact(slice, slice_ref, slice_count, "temporal slice differs");
+
+    /* temporal_pad: overlap 2 clamps the edge frames on both sides. */
+    const size_t t_pad = T + OVERLAP * 2;
+    const size_t pad_count = (size_t)B * C * t_pad * hw;
+    float *pad_ref = malloc(pad_count * sizeof(*pad_ref));
+    if (!pad_ref) die("host allocation failed");
+    for (size_t planar = 0; planar < (size_t)B * C; planar++)
+        for (size_t t = 0; t < t_pad; t++) {
+            int src = (int)t - OVERLAP;
+            if (src < 0) src = 0;
+            if (src > T - 1) src = T - 1;
+            for (size_t s = 0; s < hw; s++)
+                pad_ref[(planar * t_pad + t) * hw + s] =
+                    input[(planar * T + (size_t)src) * hw + s];
+        }
+    h3_gpu_tensor *pad = own(test, h3_gpu_tensor_new(
+        test->gpu, pad_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin temporal pad");
+    gpu_ok(test, h3_gpu_temporal_pad(test->gpu, pad, gpu_input,
+                                     B, C, T, H, W, OVERLAP),
+           "temporal pad");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit temporal pad");
+    expect_exact(pad, pad_ref, pad_count, "temporal pad differs");
+
+    /* bf16 slice: raw bit patterns in, the same bits out. */
+    enum { BT = 4, BW = 4 };
+    uint16_t pattern[BT * BW], got[2 * BW];
+    for (size_t index = 0; index < BT * BW; index++)
+        pattern[index] = (uint16_t)(index * 13 + 7);
+    h3_gpu_tensor *gpu_bf16 = own(test, h3_gpu_tensor_new(
+        test->gpu, BT * BW, H3_GPU_BF16));
+    gpu_ok(test, h3_gpu_tensor_write(gpu_bf16, pattern, BT * BW),
+           "bf16 pattern write");
+    h3_gpu_tensor *bf16_slice = own(test, h3_gpu_tensor_new(
+        test->gpu, 2 * BW, H3_GPU_BF16));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin bf16 temporal slice");
+    gpu_ok(test, h3_gpu_temporal_slice(test->gpu, bf16_slice, gpu_bf16,
+                                       1, 1, BT, 1, BW, 1, 3),
+           "bf16 temporal slice");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit bf16 temporal slice");
+    gpu_ok(test, h3_gpu_tensor_read(bf16_slice, got, 2 * BW),
+           "bf16 slice read");
+    for (size_t index = 0; index < 2 * BW; index++)
+        require(got[index] == pattern[index + BW],
+                "bf16 temporal slice differs");
+    free(input);
+    free(slice_ref);
+    free(pad_ref);
+}
+
 /* LoRA merge scaling: inout += scale * (lora_b @ lora_a) for exact binary
  * scales, a zero scale is a no-op, and two scales on the same shape get
  * distinct cached graphs (each result matches its own scale). */
@@ -466,10 +552,11 @@ int main(void) {
     test_audio_pack(&test);
     test_tensor_read_write(&test);
     test_interpolate(&test);
+    test_temporal_ops(&test);
     test_gpu_lora(&test);
     for (size_t index = 0; index < test.count; index++)
         h3_gpu_tensor_free(test.owned[index]);
     h3_gpu_free(test.gpu);
-    puts("ok: GPU layout round-trips, interpolation, LoRA scaling, and host transfers match references");
+    puts("ok: GPU layout round-trips, interpolation, temporal ops, LoRA scaling, and host transfers match references");
     return 0;
 }
