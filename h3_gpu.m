@@ -753,21 +753,24 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 increment 4: register-MMA flash attention for the DiT
             // full (non-causal) SDPA, adapted from splash-m1's Apple7/8
             // register-matrix paged attention; dispatched from
-            // h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_f16 (gate:
-            // head_dim 128, family 7+, H3_DISABLE_SDPA_FLASH opts out).
-            // The bf16 direct kernel is the emulated (fp32-widened)
-            // form; E12 adds the native-bf16 kernel for family 9+, the
-            // first generation with a working bfloat simdgroup MMA.
-            [names addObject:@"h3_sdpa_flash_bf16"];
+            // h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_bf16_emu /
+            // h3_gpu_sdpa_flash_f16 (gate: head_dim 128, family 7+,
+            // H3_DISABLE_SDPA_FLASH opts out). The bf16 kernels here are
+            // the emulated (fp32-widened) forms; E12/E13 add the
+            // native-bf16 pair for family 9+, the first generation with
+            // a working bfloat simdgroup MMA.
+            [names addObject:@"h3_sdpa_flash_bf16_emu_direct"];
             [names addObject:@"h3_sdpa_flash_f16"];
             // E8.1/E8.2: the two second structures the sequence routing
             // picks — f16 device-direct below the crossover, bf16
             // staged above it.
             [names addObject:@"h3_sdpa_flash_f16_direct"];
-            [names addObject:@"h3_sdpa_flash_bf16_staged"];
+            [names addObject:@"h3_sdpa_flash_bf16_emu_staged"];
             [names addObject:@"h3_sdpa_vt_u16"];
-            if (family >= 9)
-                [names addObject:@"h3_sdpa_flash_bf16_native"];
+            if (family >= 9) {
+                [names addObject:@"h3_sdpa_flash_bf16_direct"];
+                [names addObject:@"h3_sdpa_flash_bf16_staged"];
+            }
         }
         if (gpu.tensorOpsEnabled) {
             [names addObject:@"h3_attention_sparse_128_mpp"];
@@ -1334,9 +1337,10 @@ void h3_gpu_profile_mark(h3_gpu *opaque, const char *phase) {
 }
 
 typedef struct { uint32_t rows, input_dim, output_dim, has_bias; } linear_args;
-// K7 increment 4: register-MMA flash attention (h3_sdpa_flash_bf16 /
-// h3_sdpa_flash_f16 / h3_sdpa_vt_u16 in h3_shaders.metal; dispatched
-// from h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_f16).
+// K7 increment 4: register-MMA flash attention (the bf16 emulated /
+// native and f16 kernels + h3_sdpa_vt_u16 in h3_shaders.metal;
+// dispatched from h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_bf16_emu
+// / h3_gpu_sdpa_flash_f16).
 typedef struct {
     uint32_t sequence, q_row_stride, q_head_stride, k_row_stride,
         k_head_stride, vt_dim_stride, o_row_stride, o_head_stride;
@@ -2701,54 +2705,67 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
     return 1;
 }
 
+// Native bf16 flash (the default DiT dtype on family 9+): hardware
+// bfloat x bfloat MMA in both structures. Two structures, routed on
+// sequence — the crossover history is E11.1's: the EMULATED direct
+// kernel declines monotonically (6.73 at 16,384 to 2.78 at 131,072)
+// while the emulated staged kernel holds 4.57 flat, so they cross near
+// 70,000 and H3_FLASH_BF16_DIRECT_MAX = 65,536 routes the long tail to
+// staged. The native staged twin (E13) exists to lift that floor: with
+// hardware MMA the staged structure should reach f16-class rates and
+// the native crossover should land near f16's ~16,384 — unmeasured
+// until an M3/M4+ machine, so the shared constant keeps E11.1's value
+// until the A/B says otherwise. H3_FLASH_BF16_MODE=direct|staged pins
+// one for benchmarking.
+//
+// Family 9+ only: the native bfloat simdgroup path silently corrupts
+// on Apple7 (2026-12-11 probe), so families 7-8 run
+// h3_gpu_sdpa_flash_bf16_emu instead — the caller's cascade
+// (run_sdpa_flash in h3_dit.c) checks the family first. This entry
+// gates out below 9 rather than silently substituting.
 int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                            const h3_gpu_tensor *query,
                            const h3_gpu_tensor *key,
                            const h3_gpu_tensor *value, uint32_t sequence,
                            uint32_t heads, uint32_t head_dim, float scale,
                            int output_head_major) {
-    /* Two structures, routed on sequence — but the crossover is four
-     * times further out than f16's, and E8.2 had it wrong in the other
-     * direction. E8.2 ported the staged f16 shape here and measured it
-     * flat at 4.55 TF at every length, then concluded bf16 should stay
-     * direct-only; that was right for every length anyone runs (the
-     * comment it replaced claimed the staged ceiling was ~6.7, which is
-     * f16's, not bf16's). E11.1 measures where direct actually falls
-     * off: it declines monotonically (6.73 at 16,384 to 2.78 at
-     * 131,072) while staged holds 4.57 flat, so they cross near 70,000
-     * and staged wins by 64% at 131,072. Routing therefore sends
-     * everything up to 65,536 to direct and only the very long tail to
-     * staged. H3_FLASH_BF16_MODE=direct|staged pins one for
-     * benchmarking.
-     *
-     * E12: on family 9+ the direct structure runs the native-bf16
-     * kernel (hardware bfloat x bfloat MMA); families 7-8 keep the
-     * emulated form (fp32 widening, fp32 MMAs), the only correct
-     * option there — the native bfloat simdgroup path silently
-     * corrupts on Apple7 (2026-12-11 probe). The staged kernel stays
-     * emulated on every family (its MMAs are fp32 everywhere).
-     * H3_FLASH_BF16_EMULATE=1 forces the emulated direct kernel on
-     * family 9+ for A/B; there is no way to force native below 9. */
+    const H3GPU *gpu = GPU(opaque);
+    if (gpu.gpuFamily < 9) return 0;
     const char *mode = getenv("H3_FLASH_BF16_MODE");
-    /* E11.1: bf16 crosses over four times further out than f16 - see
-     * H3_FLASH_BF16_DIRECT_MAX. */
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
-    int native = 0;
-    if (!staged) {
-        const H3GPU *gpu = GPU(opaque);
-        native = gpu.gpuFamily >= 9 &&
-                 getenv("H3_FLASH_BF16_EMULATE") == NULL;
-    }
-    NSString *kernel_name =
-        staged ? @"h3_sdpa_flash_bf16_staged"
-               : (native ? @"h3_sdpa_flash_bf16_native"
-                         : @"h3_sdpa_flash_bf16");
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  kernel_name, staged ? 1 : 0);
+                                  staged ? @"h3_sdpa_flash_bf16_staged"
+                                         : @"h3_sdpa_flash_bf16_direct",
+                                  staged ? 1 : 0);
+}
+
+// Emulated bf16 flash (families 7-8, and the H3_FLASH_BF16_EMULATE
+// A/B fallback on 9+): the fp32-widened kernels — operands widen by
+// bit shift and the MMAs run fp32, the only correct bf16 path below
+// family 9 where the native bfloat simdgroup path silently corrupts.
+// Same two-structure sequence routing and the same
+// H3_FLASH_BF16_DIRECT_MAX crossover as the native entry (the 65,536
+// boundary was measured on exactly these kernels, E11.1).
+int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *opaque, h3_gpu_tensor *output,
+                               const h3_gpu_tensor *query,
+                               const h3_gpu_tensor *key,
+                               const h3_gpu_tensor *value, uint32_t sequence,
+                               uint32_t heads, uint32_t head_dim, float scale,
+                               int output_head_major) {
+    const char *mode = getenv("H3_FLASH_BF16_MODE");
+    int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
+    if (mode && strcmp(mode, "direct") == 0) staged = 0;
+    else if (mode && strcmp(mode, "staged") == 0) staged = 1;
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  sequence, heads, head_dim, scale,
+                                  output_head_major, H3_GPU_BF16,
+                                  staged ? @"h3_sdpa_flash_bf16_emu_staged"
+                                         : @"h3_sdpa_flash_bf16_emu_direct",
+                                  staged ? 1 : 0);
 }
 
 // f16 twin (the --use-f16-dit path): E5 staged-K/V variant (gemini

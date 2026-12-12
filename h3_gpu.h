@@ -212,11 +212,17 @@ int h3_gpu_sdpa_head_major_output(h3_gpu *gpu, h3_gpu_tensor *output,
 /* Register-MMA flash attention (bf16 or f16, head_dim 128, non-causal)
   * for the DiT full self-attention on family 7+, replacing the
   * MPSGraph SDPA encode with two GPU dispatches (a V^T staging
-  * transpose plus the flash kernel). The bf16 path is emulated
-  * (exact-fp32 widening, fp32 MMAs) below family 9 and runs the
-  * native-bf16 kernel on family 9+, the first generation with a
-  * working bfloat simdgroup MMA; the f16 entry serves the
-  * --use-f16-dit path and wins whenever it is enabled.
+  * transpose plus the flash kernel). The bf16 dtype has two entries:
+  * h3_gpu_sdpa_flash_bf16 runs the native-bf16 kernels (hardware
+  * bfloat x bfloat MMA) and is family 9+ only — the first generation
+  * with a working bfloat simdgroup MMA — while
+  * h3_gpu_sdpa_flash_bf16_emu runs the emulated kernels (exact-fp32
+  * widening, fp32 MMAs), the only correct bf16 path below family 9
+  * and the H3_FLASH_BF16_EMULATE A/B fallback on 9+. The caller's
+  * cascade checks use_f16_dit first, then family 9+, then falls back
+  * to emulated; each entry routes direct vs staged on sequence itself.
+  * The f16 entry serves the --use-f16-dit path and wins whenever it is
+  * enabled.
   * Input layout follows the headMajorSDPAInputs flag set
   * by the fused QKV producers, like h3_gpu_sdpa; output_head_major keeps
   * the native [head,row,dimension] output like
@@ -229,6 +235,12 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                            const h3_gpu_tensor *value, uint32_t sequence,
                            uint32_t heads, uint32_t head_dim, float scale,
                            int output_head_major);
+int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *gpu, h3_gpu_tensor *output,
+                               const h3_gpu_tensor *query,
+                               const h3_gpu_tensor *key,
+                               const h3_gpu_tensor *value, uint32_t sequence,
+                               uint32_t heads, uint32_t head_dim, float scale,
+                               int output_head_major);
 int h3_gpu_sdpa_flash_f16(h3_gpu *gpu, h3_gpu_tensor *output,
                           const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                           const h3_gpu_tensor *value, uint32_t sequence,

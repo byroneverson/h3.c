@@ -291,12 +291,13 @@ static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
     return 0;
 }
 
-/* K7 increments 4/4b, E8.1: full (non-causal) SDPA goes through the
- * flash kernels only — the MPSGraph fallback is gone. The f16 path
- * carries two structures and the host routes between them on sequence
- * length (device-direct below the crossover, staged above); bf16
- * carries one. A gated-out or failed flash call is now a hard error
- * naming the gate: the DiT attention contract is family 7+,
+/* K7 increments 4/4b, E8.1/E13: full (non-causal) SDPA goes through
+ * the flash kernels only — the MPSGraph fallback is gone. The dtype
+ * cascade settles first (f16 when --use-f16-dit, else native bf16 on
+ * family 9+, else emulated bf16), and each entry then routes its own
+ * two structures on sequence length (device-direct below the
+ * crossover, staged above). A gated-out or failed flash call is now a
+ * hard error naming the gate: the DiT attention contract is family 7+,
  * head_dim 128 and the DiT's own dtype. H3_DISABLE_SDPA_FLASH
  * therefore turns DiT attention into an error instead of a silent
  * graph dispatch — which is exactly what makes it useful for proving
@@ -314,13 +315,26 @@ static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
                           char *error, size_t error_size,
                           const char *operation) {
     const float scale = 1.0f / sqrtf((float)HEAD_DIM);
+    /* E13 cascade: use_f16_dit wins over everything; then family 9+
+     * gets the native-bf16 kernels (hardware bfloat x bfloat MMA);
+     * otherwise emulated bf16 (fp32 widening) — the only correct path
+     * below 9, where the native bfloat simdgroup path silently
+     * corrupts (2026-12-11 probe), and the H3_FLASH_BF16_EMULATE
+     * A/B fallback on 9+. Each entry does its own direct-vs-staged
+     * sequence routing. */
+    const int native_bf16 = h3_gpu_family(dit->gpu) >= 9 &&
+                            getenv("H3_FLASH_BF16_EMULATE") == NULL;
     const int flash = dit->use_f16_dit
         ? h3_gpu_sdpa_flash_f16(dit->gpu, output, query, key, value,
                                 sequence, heads, HEAD_DIM, scale,
                                 output_head_major)
-        : h3_gpu_sdpa_flash_bf16(dit->gpu, output, query, key, value,
-                                 sequence, heads, HEAD_DIM, scale,
-                                 output_head_major);
+        : native_bf16
+            ? h3_gpu_sdpa_flash_bf16(dit->gpu, output, query, key, value,
+                                     sequence, heads, HEAD_DIM, scale,
+                                     output_head_major)
+            : h3_gpu_sdpa_flash_bf16_emu(dit->gpu, output, query, key,
+                                         value, sequence, heads, HEAD_DIM,
+                                         scale, output_head_major);
     if (flash) return 1;
     const char *flash_error = h3_gpu_error(dit->gpu);
     if (flash_error && *flash_error) {

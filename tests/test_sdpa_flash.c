@@ -117,8 +117,29 @@ typedef struct {
     const char *label;
 } flash_flavor;
 
+// E13: the bf16 entry under test follows the DiT cascade — native on
+// family 9+ (and not overridden), emulated below 9 where the native
+// kernels are not even compiled. The wrapper keeps the flavor table
+// const and lets the gate exercise the entry the production cascade
+// picks on whatever machine it runs.
+static int flash_bf16_auto(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *query,
+                           const h3_gpu_tensor *key,
+                           const h3_gpu_tensor *value, uint32_t sequence,
+                           uint32_t heads, uint32_t head_dim, float scale,
+                           int output_head_major) {
+    const int native = h3_gpu_family(gpu) >= 9 &&
+                       getenv("H3_FLASH_BF16_EMULATE") == NULL;
+    return native
+        ? h3_gpu_sdpa_flash_bf16(gpu, output, query, key, value, sequence,
+                                 heads, head_dim, scale, output_head_major)
+        : h3_gpu_sdpa_flash_bf16_emu(gpu, output, query, key, value,
+                                     sequence, heads, head_dim, scale,
+                                     output_head_major);
+}
+
 static const flash_flavor k_flavors[] = {
-    {H3_GPU_BF16, f32_to_bf16, bf16_to_f32, h3_gpu_sdpa_flash_bf16, "bf16"},
+    {H3_GPU_BF16, f32_to_bf16, bf16_to_f32, flash_bf16_auto, "bf16"},
     {H3_GPU_F16, f32_to_f16, f16_to_f32, h3_gpu_sdpa_flash_f16, "f16"},
 };
 
