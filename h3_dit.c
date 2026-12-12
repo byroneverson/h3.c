@@ -913,14 +913,17 @@ static int read_stream_layer(h3_dit_stream_job *job) {
                 h3_gpu_lora(gpu, tensor, lora_b, lora_a, (uint32_t)source->weight.rows, (uint32_t)rank, (uint32_t)source->weight.cols, dit->lora_strengths[i]);
                 h3_gpu_submit(gpu);
                 size_t lora_elements = elements_lora_a + elements_lora_b;
-                job->bytes += (uint64_t)lora_elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
+                job->bytes += (uint64_t)lora_elements *
+                          (use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t));
             }
-            job->bytes += (uint64_t)elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
+            job->bytes += (uint64_t)elements *
+                          (use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t));
         } else {
             h3_gpu_begin(gpu);
             if (use_f16_dit) h3_gpu_cast_bf16_to_f16_inplace(gpu, tensor, (uint32_t)elements);
             h3_gpu_submit(gpu);
-            job->bytes += (uint64_t)elements * use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t);
+            job->bytes += (uint64_t)elements *
+                          (use_f16_dit ? sizeof(float16_t) : sizeof(uint16_t));
         }
     }
     job->seconds = stream_now() - started;

@@ -734,10 +734,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_sol_pool", @"h3_sol_center_keys", @"h3_sol_route",
             @"h3_sol_attention",
         ] mutableCopy];
-        if (family >= 7 && family <= 8) {
+        if (family >= 7 && family <= 9) {
             // Register-streaming simdgroup MMA dense linear for
-            // Apple7/8 (see h3_shaders.metal; dispatched from
-            // h3_gpu_linear).
+            // Apple7-9 (see h3_shaders.metal; dispatched from
+            // h3_gpu_linear). K2 2026-12-12: f16's cap widened 8 -> 9
+            // to match bf16 — the kernels are family-agnostic.
             [names addObject:@"h3_linear_m32n256_f16"];
             [names addObject:@"h3_linear_m64n128_f16"];
         }
@@ -1770,10 +1771,13 @@ static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
 
 // Pure predicate for the register-streaming MMA linear gate: would
 // h3_gpu_linear dispatch the MMA kernel for this shape, and which tile?
-// F16: family 7-8. BF16: family 7-9 (family 7 added 2026-12-09 with
-// user approval; the bf16 kernel is family-agnostic and was measured on
-// M1 Max via a forced family-8 compile). rows >= 4096 (the measured
-// regime), K % 32 == 0, N % TileN == 0; tile pick m32n256 for K >= 4096 with
+// F16: family 7-9. BF16: family 7-9 (family 7 added 2026-12-09 with
+// user approval; f16's cap widened 8 -> 9 2026-12-12 as K2 — both
+// kernels are family-agnostic simdgroup code, the f16 pair measured on
+// M1 Max via a forced family-8 compile; below 9 the f16 DiT's linears
+// were falling back to MPSGraph while bf16's rode the MMA tiles).
+// rows >= 4096 (the measured regime), K % 32 == 0, N % TileN == 0;
+// tile pick m32n256 for K >= 4096 with
 // N % 256 == 0, else m64n128. H3_DISABLE_MMA_LINEAR opts out. Shared
 // with the un-fused MLP paths so both routes agree on what "MMA
 // territory" means.
@@ -1800,8 +1804,7 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     const int bf16 = dtype == H3_GPU_BF16;
     if (!f16 && !bf16) return 0;
     const int family = gpu.gpuFamily;
-    if (f16 ? (family < 7 || family > 8) : (family < 7 || family > 9))
-        return 0;
+    if (family < 7 || family > 9) return 0;
     if (rows < 4096 || (k % 32) != 0) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16" : "h3_linear_m32n256_bf16";
