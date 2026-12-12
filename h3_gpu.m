@@ -513,6 +513,33 @@ static inline int h3_gpu_dispatch_custom(H3GPU *gpu, NSString *name, MTLSize gri
  * cache. See docs/kernel-rewrite-plan.md §4b E8.1. */
 #define H3_FLASH_F16_DIRECT_MAX 16384u
 
+/* E11.1: the same boundary for bf16, and it is four times further out.
+ * The two direct kernels are structurally identical (256 threads, K
+ * from device, V from the V^T pre-pass) and start at nearly the same
+ * rate (f16 7.53 TF at 4,096, bf16 6.78), so what differs is the floor
+ * they fall to: Apple7 has no bf16 matrix unit, so bf16 runs fp32 FMA
+ * and its staged kernel ceiling is 4.56 TF against f16's 6.73. Direct
+ * surrenders that 1.48x factor by ~18k for f16 and by ~70k for bf16.
+ * Measured (TF, best of 1 submit at 65,536+):
+ *
+ *      S        direct   staged
+ *    16,384      6.73     4.55
+ *    32,768      6.26     4.55
+ *    57,600      4.83     4.57
+ *    65,536      4.78     4.57   <- direct still +4.6% here
+ *    81,920      4.27     4.57   <- staged takes it
+ *   131,072      2.78     4.57   <- staged +64%
+ *
+ * 65,536 is deliberately a little early, exactly as 16,384 is for f16
+ * (whose true crossing sits between 17,408 and 18,432): a round power
+ * of two, ~7% below the measured one, so the boundary never hands a
+ * long sequence to the slower structure by much. Production S is 8,009
+ * and this routing does not fire on the current model; it is insurance
+ * for long sequences, where direct's per-simdgroup K/V re-reads fall
+ * out of cache and cost it 2.4x by 131,072. See docs/kernel-
+ * rewrite-plan.md §4b E11.1. */
+#define H3_FLASH_BF16_DIRECT_MAX 65536u
+
 static NSLock *library_cache_lock(void) {
     static NSLock *lock;
     static dispatch_once_t once;
@@ -2670,16 +2697,23 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                            const h3_gpu_tensor *value, uint32_t sequence,
                            uint32_t heads, uint32_t head_dim, float scale,
                            int output_head_major) {
-    /* E8.2: same two-structure routing as f16, and it matters more
-     * here because bf16 is the engine's default DiT
-     * (H3_CONFIG_DEFAULT.use_f16_dit = false). The device-direct
-     * structure re-reads K/V once per simdgroup, so at 57,600 it runs
-     * 4.83 TF against the staged structure's ~6.7 — a 28% attention
-     * loss on the default path. Below the crossover direct still wins
-     * (eight warps, no barriers); above it the staged twin takes over.
-     * H3_FLASH_BF16_MODE=direct|staged pins one for benchmarking. */
+    /* Two structures, routed on sequence — but the crossover is four
+     * times further out than f16's, and E8.2 had it wrong in the other
+     * direction. E8.2 ported the staged f16 shape here and measured it
+     * flat at 4.55 TF at every length, then concluded bf16 should stay
+     * direct-only; that was right for every length anyone runs (the
+     * comment it replaced claimed the staged ceiling was ~6.7, which is
+     * f16's, not bf16's). E11.1 measures where direct actually falls
+     * off: it declines monotonically (6.73 at 16,384 to 2.78 at
+     * 131,072) while staged holds 4.57 flat, so they cross near 70,000
+     * and staged wins by 64% at 131,072. Routing therefore sends
+     * everything up to 65,536 to direct and only the very long tail to
+     * staged. H3_FLASH_BF16_MODE=direct|staged pins one for
+     * benchmarking. */
     const char *mode = getenv("H3_FLASH_BF16_MODE");
-    int staged = sequence > H3_FLASH_F16_DIRECT_MAX;
+    /* E11.1: bf16 crosses over four times further out than f16 - see
+     * H3_FLASH_BF16_DIRECT_MAX. */
+    int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
