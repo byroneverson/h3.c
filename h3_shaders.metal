@@ -623,7 +623,7 @@ kernel void h3_linear_f16(device const half *input [[buffer(0)]],
 // fn_max + 8*(FM-1) + 1 = TileM - 1 past its base — so no input
 // padding is required.
 // =====================================================================
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 
 // simdgroup_matrix lane -> element mapping: a lane's thread_elements()
 // are M[fm][fn] and M[fm][fn + 1].
@@ -659,7 +659,7 @@ inline void h3_mma_acc(thread float2 &c, vec<T, 2> a, vec<T, 2> b) {
     c = h3_sg_te(D);
 }
 
-#endif /* H3_GPU_FAMILY 7..9 (shared MMA helpers) */
+#endif /* H3_GPU_FAMILY >= 7 (shared MMA helpers) */
 
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 8
 
@@ -890,11 +890,11 @@ H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 
 #endif /* H3_GPU_FAMILY 7..9 (bf16 tiles) */
 
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 
 // =====================================================================
 // K7 increment 4: register-MMA flash attention for the DiT full
-// (non-causal) SDPA, bf16, family 7-9 — adapted from splash-m1's
+// (non-causal) SDPA, bf16, family 7+ — adapted from splash-m1's
 // Apple7/8 register-matrix paged attention (paged_attention_sgf.h).
 //
 // The fragment algebra is the one h3_linear_tile_bf16 already runs on
@@ -1411,6 +1411,242 @@ kernel void h3_sdpa_flash_f16_direct(device const ushort *query [[buffer(0)]],
                 h3_f32_to_f16(output_acc[d].y * inv1);
     }
 }
+
+// E12 (2026-12-11): the native-bf16 twin — same device-direct
+// structure as h3_sdpa_flash_f16_direct (Q^T staged per lane in
+// threadgroup memory, K read straight from device, V from the u16 V^T
+// pre-pass, eight simdgroups = 256 threads, one row pair per lane),
+// but the operands stay packed bfloat and the MMAs are hardware
+// bfloat x bfloat with fp32 accumulation (h3_mma_acc<bfloat>, the same
+// instantiation pattern the f16 kernel runs with h3_mma_acc<half>).
+// P is cast to bfloat for PV (as f16 casts P to half); the online
+// softmax, row sums and O accumulation stay fp32; finished rows
+// normalize and store bf16. Natural-exp softmax with the plain scale
+// (host contract for the non-staged path, same as the emulated bf16
+// direct kernel).
+//
+// FAMILY GATE >= 9, HARD. On Apple7 (family 7) the native bfloat
+// simdgroup path compiles and runs without a Metal error but silently
+// corrupts: simdgroup_matrix<bfloat,8,8> + simdgroup_multiply_accumulate
+// with all-ones A,B returns 28.125 instead of 8.0, and A=2,B=3 returns
+// 34.0 instead of 48.0 (2026-12-11 probe; f32 and f16 controls with
+// identical filling are exact). Family 9 is the first generation with
+// a working native bfloat MMA, and this kernel cannot be verified on
+// the Apple7 dev machine — it ships compile-verified/theoretical per
+// the family-detection routing decision. Families 7-8 keep the
+// emulated bf16 direct kernel (h3_sdpa_flash_bf16: operands widen to
+// exact fp32, fp32 MMAs); the host picks by gpuFamily.
+// Threadgroup memory is 16 KiB (8 x 32 x D/8 words); never exceed 12
+// simdgroups for this family (the Apple7 driver silently drops the
+// dispatch at thirteen, measured 2026-12-10).
+
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 9
+
+// One word holding two bf16 values, as the packed bfloat pair a lane's
+// MMA operand consumes (same bit positions as the widening form the
+// emulated bf16 kernel uses).
+inline vec<bfloat, 2> h3_bf16_pair_b(uint word) {
+    return vec<bfloat, 2>(as_type<bfloat>(ushort(word)),
+                          as_type<bfloat>(ushort(word >> 16)));
+}
+
+// The low (high = false) or high bf16 of two words, kept packed.
+inline vec<bfloat, 2> h3_bf16_halves_b(uint a, uint b, bool high) {
+    return high ? vec<bfloat, 2>(as_type<bfloat>(ushort(a >> 16)),
+                                 as_type<bfloat>(ushort(b >> 16)))
+                : vec<bfloat, 2>(as_type<bfloat>(ushort(a)),
+                                 as_type<bfloat>(ushort(b)));
+}
+
+kernel void h3_sdpa_flash_bf16_native(device const ushort *query [[buffer(0)]],
+                               device const ushort *key [[buffer(1)]],
+                               device const ushort *vt [[buffer(2)]],
+                               device ushort *output [[buffer(3)]],
+                               constant sdpa_flash_args &args [[buffer(4)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint D = 128; // head_dim (host gate)
+    constexpr uint N = 32;  // key tile
+    // Per-lane Q^T staging words: 8 simdgroups x 32 lanes x D/8 steps
+    // (16 KiB at head_dim 128; the Apple7 32 KiB threadgroup budget).
+    threadgroup uint qstage[8 * 32 * (D / 8)];
+
+    const uint S = args.sequence;
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint head = tg.y;
+    // This lane's fused query rows are row and row + 1, the columns of
+    // its fragments (as splash's tile). Padded rows (row >= S) read the
+    // last real row; their outputs are never stored.
+    const uint row = tg.x * 64 + sg * 8 + fn;
+    const uint qrow0 = min(row, S - 1);
+    const uint qrow1 = min(row + 1, S - 1);
+
+    device const ushort *q_base = query + ulong(head) * args.q_head_stride;
+    device const ushort *k_base = key + ulong(head) * args.k_head_stride;
+    device const ushort *vt_base =
+        vt + ulong(head) * (D * args.vt_dim_stride);
+    device ushort *o_base = output + ulong(head) * args.o_head_stride;
+
+    // Q^T fragments for all D/8 QK steps, bf16 (row, row+1) pairs,
+    // staged step-major in this lane's own threadgroup words to keep
+    // them out of registers.
+    uint *queries = qstage + sg * (32 * (D / 8));
+    {
+        device const ushort *q0 = q_base + qrow0 * args.q_row_stride;
+        device const ushort *q1 = q_base + qrow1 * args.q_row_stride;
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint t = 0; t < 8; ++t) {
+                const uint d = 64 * b + h3_attn_block_dimension(fm, t);
+                queries[(b * 8 + t) * 32 + lane] =
+                    uint(q0[d]) | (uint(q1[d]) << 16);
+            }
+    }
+
+    // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
+    float2 output_acc[D / 8];
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d)
+        output_acc[d] = float2(0.0f);
+    float2 row_max(-INFINITY), row_sum(0.0f);
+
+    const uint tiles = (S + N - 1) / N;
+    for (uint tile = 0; tile < tiles; ++tile) {
+        const uint token_start = tile * N;
+        // S^T tile s: tokens token_start + page_token(fm, s) x rows
+        // (row, row+1), each tile summing its (b, t) steps in order.
+        float2 scores[4];
+#pragma unroll
+        for (uint s = 0; s < 4; ++s)
+            scores[s] = float2(0.0f);
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b)
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                // This lane's sixteen key elements of one 64-dimension
+                // block: dimensions 8 fn .. 8 fn + 15 of one key token,
+                // consumed two per QK step. The token clamps to the last
+                // real row; a masked key's values never reach the
+                // softmax.
+                const uint token =
+                    min(token_start + h3_attn_page_token(fm, s), S - 1);
+                device const ushort *keys =
+                    k_base + ulong(token) * args.k_row_stride + 64 * b +
+                    8 * fn;
+                const uint4 low =
+                    *reinterpret_cast<device const uint4 *>(keys);
+                const uint4 high =
+                    *reinterpret_cast<device const uint4 *>(keys + 8);
+#pragma unroll
+                for (uint t = 0; t < 8; ++t) {
+                    const uint4 words = t < 4 ? low : high;
+                    const uint j = 2 * ((t >> 1) & 1);
+                    const uint wa = j == 0 ? words.x : words.z;
+                    const uint wb = j == 0 ? words.y : words.w;
+                    h3_mma_acc<bfloat>(scores[s],
+                               h3_bf16_halves_b(wa, wb, t & 1),
+                               h3_bf16_pair_b(queries[(b * 8 + t) * 32 +
+                                                    lane]));
+                }
+            }
+
+        // Online softmax: scale, then mask the sequence tail; masked
+        // tokens never contribute, whatever the buffers hold.
+        bool seen[4];
+        float2 local_max(-INFINITY);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            const uint token = token_start + h3_attn_page_token(fm, s);
+            seen[s] = token < S;
+            float2 score = scores[s] * float2(args.scale, args.scale);
+            scores[s] = float2(seen[s] ? score.x : -INFINITY,
+                               seen[s] ? score.y : -INFINITY);
+            local_max = max(local_max, scores[s]);
+        }
+        // Lane bits 1, 2 and 4 select fm: the other 28 tokens of these
+        // rows live on those lanes.
+        local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+        const float2 next_max = max(row_max, local_max);
+        vec<bfloat, 2> weights[4];
+        float2 local_sum(0.0f);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            // P^T tile s is the score tile's own fragment:
+            // B[k = fm][n = fn]. The row sum accumulates the uncast
+            // fp32 probability; PV consumes the packed bfloat pair, so
+            // the hardware bfloat x bfloat MMA is what runs here.
+            const float2 p(
+                seen[s] ? fast::exp(scores[s].x - next_max.x) : 0.0f,
+                seen[s] ? fast::exp(scores[s].y - next_max.y) : 0.0f);
+            weights[s] = vec<bfloat, 2>(bfloat(p.x), bfloat(p.y));
+            local_sum += p;
+        }
+        local_sum += simd_shuffle_xor(local_sum, 2);
+        local_sum += simd_shuffle_xor(local_sum, 4);
+        local_sum += simd_shuffle_xor(local_sum, 16);
+        const float2 rescale(
+            next_max.x == -INFINITY || next_max.x == row_max.x
+                ? 1.0f : fast::exp(row_max.x - next_max.x),
+            next_max.y == -INFINITY || next_max.y == row_max.y
+                ? 1.0f : fast::exp(row_max.y - next_max.y));
+        row_sum = row_sum * rescale + local_sum;
+        row_max = next_max;
+        if (simd_any(rescale.x != 1.0f || rescale.y != 1.0f)) {
+#pragma unroll
+            for (uint d = 0; d < D / 8; ++d)
+                output_acc[d] *= rescale;
+        }
+
+        // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T; V^T is
+        // [head, dim, token] with dim stride vt_dim_stride, so this
+        // lane's eight value tokens are one contiguous run. The steps
+        // are spelled out (splash: a nested loop leaves the step index
+        // dynamic, which costs up to 20% in bf16).
+        device const ushort *value_row =
+            vt_base + ulong(fm) * args.vt_dim_stride + token_start +
+            4 * fn;
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+            const uint4 words = *reinterpret_cast<device const uint4 *>(
+                value_row + ulong(d * 8) * args.vt_dim_stride);
+            h3_mma_acc<bfloat>(output_acc[d],
+                       h3_bf16_halves_b(words.x, words.y, false),
+                       weights[0]);
+            h3_mma_acc<bfloat>(output_acc[d],
+                       h3_bf16_halves_b(words.x, words.y, true), weights[1]);
+            h3_mma_acc<bfloat>(output_acc[d],
+                       h3_bf16_halves_b(words.z, words.w, false),
+                       weights[2]);
+            h3_mma_acc<bfloat>(output_acc[d],
+                       h3_bf16_halves_b(words.z, words.w, true), weights[3]);
+        }
+    }
+
+    // Normalize the finished rows and store bf16. A valid row always
+    // sees at least one key, so row_sum is positive; the guard only
+    // covers the padded rows, which are never stored anyway.
+    const float inv0 = row_sum.x > 0.0f ? 1.0f / row_sum.x : 0.0f;
+    const float inv1 = row_sum.y > 0.0f ? 1.0f / row_sum.y : 0.0f;
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d) {
+        const uint dim = 8 * d + fm;
+        if (row < S)
+            o_base[ulong(row) * args.o_row_stride + dim] =
+                h3_f32_to_bf16(output_acc[d].x * inv0);
+        if (row + 1 < S)
+            o_base[ulong(row + 1) * args.o_row_stride + dim] =
+                h3_f32_to_bf16(output_acc[d].y * inv1);
+    }
+}
+
+#endif /* H3_GPU_FAMILY >= 9 (native bf16 flash) */
+
 kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                               device const ushort *key [[buffer(1)]],
                               device const ushort *value [[buffer(2)]],
@@ -2081,7 +2317,7 @@ kernel void h3_sdpa_vt_u16(device const ushort *value [[buffer(0)]],
     }
 }
 
-#endif /* H3_GPU_FAMILY 7..9 (SDPA flash) */
+#endif /* H3_GPU_FAMILY >= 7 (SDPA flash) */
 
 kernel void h3_transpose_f32(device const float *input [[buffer(0)]],
                              device float *output [[buffer(1)]],

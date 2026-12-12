@@ -748,11 +748,16 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // forced family-8 compile).
             [names addObject:@"h3_linear_m32n256_bf16"];
             [names addObject:@"h3_linear_m64n128_bf16"];
+        }
+        if (family >= 7) {
             // K7 increment 4: register-MMA flash attention for the DiT
             // full (non-causal) SDPA, adapted from splash-m1's Apple7/8
             // register-matrix paged attention; dispatched from
             // h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_f16 (gate:
-            // head_dim 128, family 7-9, H3_DISABLE_SDPA_FLASH opts out).
+            // head_dim 128, family 7+, H3_DISABLE_SDPA_FLASH opts out).
+            // The bf16 direct kernel is the emulated (fp32-widened)
+            // form; E12 adds the native-bf16 kernel for family 9+, the
+            // first generation with a working bfloat simdgroup MMA.
             [names addObject:@"h3_sdpa_flash_bf16"];
             [names addObject:@"h3_sdpa_flash_f16"];
             // E8.1/E8.2: the two second structures the sequence routing
@@ -761,6 +766,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_sdpa_flash_f16_direct"];
             [names addObject:@"h3_sdpa_flash_bf16_staged"];
             [names addObject:@"h3_sdpa_vt_u16"];
+            if (family >= 9)
+                [names addObject:@"h3_sdpa_flash_bf16_native"];
         }
         if (gpu.tensorOpsEnabled) {
             [names addObject:@"h3_attention_sparse_128_mpp"];
@@ -2558,15 +2565,18 @@ int h3_gpu_sdpa_head_major_output(
 }
 
 // K7 increment 4 gate: the register-MMA flash attention covers bf16
-// and f16 full (non-causal) SDPA at head_dim 128 on family 7-9 — the
-// same MMA territory as the linear tiles (both dtypes widen to exact
-// fp32 and run fp32 MMAs). H3_DISABLE_SDPA_FLASH opts out for A/B
-// against the MPSGraph path.
+// and f16 full (non-causal) SDPA at head_dim 128 on family 7+ — the
+// emulated bf16 path widens to exact fp32 and runs fp32 MMAs (the
+// only correct option below family 9, where the native bfloat simdgroup
+// path silently corrupts — 2026-12-11 probe); family 9+ routes the
+// direct structure to the native-bf16 kernel. H3_DISABLE_SDPA_FLASH
+// opts out (the MPSGraph fallback is gone, so this is now a hard
+// error, kept for proving the flash kernel is load-bearing).
 static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
                                 uint32_t heads, uint32_t head_dim) {
     if (getenv("H3_DISABLE_SDPA_FLASH") != NULL) return 0;
     const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (family < 7) return 0;
     if (head_dim != 128 || !sequence || !heads) return 0;
     return 1;
 }
@@ -2709,19 +2719,36 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
      * and staged wins by 64% at 131,072. Routing therefore sends
      * everything up to 65,536 to direct and only the very long tail to
      * staged. H3_FLASH_BF16_MODE=direct|staged pins one for
-     * benchmarking. */
+     * benchmarking.
+     *
+     * E12: on family 9+ the direct structure runs the native-bf16
+     * kernel (hardware bfloat x bfloat MMA); families 7-8 keep the
+     * emulated form (fp32 widening, fp32 MMAs), the only correct
+     * option there — the native bfloat simdgroup path silently
+     * corrupts on Apple7 (2026-12-11 probe). The staged kernel stays
+     * emulated on every family (its MMAs are fp32 everywhere).
+     * H3_FLASH_BF16_EMULATE=1 forces the emulated direct kernel on
+     * family 9+ for A/B; there is no way to force native below 9. */
     const char *mode = getenv("H3_FLASH_BF16_MODE");
     /* E11.1: bf16 crosses over four times further out than f16 - see
      * H3_FLASH_BF16_DIRECT_MAX. */
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
+    int native = 0;
+    if (!staged) {
+        const H3GPU *gpu = GPU(opaque);
+        native = gpu.gpuFamily >= 9 &&
+                 getenv("H3_FLASH_BF16_EMULATE") == NULL;
+    }
+    NSString *kernel_name =
+        staged ? @"h3_sdpa_flash_bf16_staged"
+               : (native ? @"h3_sdpa_flash_bf16_native"
+                         : @"h3_sdpa_flash_bf16");
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  staged ? @"h3_sdpa_flash_bf16_staged"
-                                         : @"h3_sdpa_flash_bf16",
-                                  staged ? 1 : 0);
+                                  kernel_name, staged ? 1 : 0);
 }
 
 // f16 twin (the --use-f16-dit path): E5 staged-K/V variant (gemini

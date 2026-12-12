@@ -296,7 +296,7 @@ static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
  * carries two structures and the host routes between them on sequence
  * length (device-direct below the crossover, staged above); bf16
  * carries one. A gated-out or failed flash call is now a hard error
- * naming the gate: the DiT attention contract is family 7-9,
+ * naming the gate: the DiT attention contract is family 7+,
  * head_dim 128 and the DiT's own dtype. H3_DISABLE_SDPA_FLASH
  * therefore turns DiT attention into an error instead of a silent
  * graph dispatch — which is exactly what makes it useful for proving
@@ -329,7 +329,8 @@ static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
     }
     fail(error, error_size,
          "%s: flash SDPA is unavailable for sequence %u x %u heads "
-         "(needs a GPU family 7-9, head_dim 128 and the DiT's dtype; "
+         "(needs a GPU family 7 or newer, head_dim 128 and the DiT's "
+         "dtype; "
          "H3_DISABLE_SDPA_FLASH opts out) — the MPSGraph fallback was "
          "removed, so this shape cannot run attention",
          operation, sequence, heads);
