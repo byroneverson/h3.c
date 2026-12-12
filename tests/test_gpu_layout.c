@@ -1,5 +1,5 @@
 /* GPU layout and host-transfer round-trip tests: video patchify/unpatchify,
- * audio pack/unpack, spatial interpolation, LUP temporal slice/pad, LoRA
+ * audio pack/unpack, spatial interpolation, LUP temporal ops, LoRA
  * merge scaling, and tensor read/write for every supported dtype. These
  * re-home the CPU row-conversion
  * coverage deleted from test_h3.c during the refactor. The kernels hard-code
@@ -53,6 +53,19 @@ static void expect_exact(h3_gpu_tensor *tensor, const float *expected,
     if (!got || !h3_gpu_tensor_read(tensor, got, count))
         die("cannot read result");
     if (memcmp(got, expected, count * sizeof(*got)) != 0) die(label);
+    free(got);
+}
+
+/* Tolerance-based companion for the arithmetic kernels (K7 inc 5b):
+ * the custom kernels compute in f32 and round once, the MPSGraph they
+ * replaced rounded three times in the storage dtype. */
+static void expect_close(h3_gpu_tensor *tensor, const float *expected,
+                         size_t count, const char *label) {
+    float *got = malloc(count * sizeof(*got));
+    if (!got || !h3_gpu_tensor_read(tensor, got, count))
+        die("cannot read result");
+    for (size_t index = 0; index < count; index++)
+        if (fabsf(got[index] - expected[index]) > 1e-5f) die(label);
     free(got);
 }
 
@@ -397,7 +410,8 @@ static void test_interpolate(test_context *test) {
  * movement on [b, c, t, h, w] contiguous layout, so the f32 checks are
  * exact; the bf16 check writes raw bit patterns and compares raw bytes
  * (a bit copy must not reinterpret them, and the case also proves the
- * bf16 pipeline registers). */
+ * bf16 pipeline registers). Scale_embed and blend are elementwise
+ * arithmetic and compare against CPU references with a tolerance. */
 static void test_temporal_ops(test_context *test) {
     enum { B = 1, C = 3, T = 7, H = 2, W = 5 };
     const size_t hw = (size_t)H * W;
@@ -473,9 +487,100 @@ static void test_temporal_ops(test_context *test) {
     for (size_t index = 0; index < 2 * BW; index++)
         require(got[index] == pattern[index + BW],
                 "bf16 temporal slice differs");
+
+    /* scale_embed: out = in * (1 + scale) + shift, scale/shift sliced
+     * from a [1, 2c, 1, 1, 1] embed (scale in [0, c), shift in
+     * [c, 2c)). Tolerance-based: the kernel computes in f32 and rounds
+     * once; the graph rounded three times in bf16. */
+    enum { EC = 4, ET = 2, EH = 2, EW = 2 };
+    const size_t e_hw = (size_t)EH * EW;
+    const size_t e_plane = (size_t)ET * e_hw;
+    const size_t e_count = (size_t)B * EC * e_plane;
+    float *e_input = malloc(e_count * sizeof(*e_input));
+    float *e_embed = malloc((size_t)EC * 2 * sizeof(*e_embed));
+    float *e_ref = malloc(e_count * sizeof(*e_ref));
+    if (!e_input || !e_embed || !e_ref) die("host allocation failed");
+    for (size_t index = 0; index < e_count; index++)
+        e_input[index] = (float)(int)index * 0.03125f;
+    for (size_t index = 0; index < (size_t)EC * 2; index++)
+        e_embed[index] = ((float)(int)index - 3.0f) * 0.0625f;
+    for (size_t index = 0; index < e_count; index++) {
+        const size_t channel = (index / e_plane) % EC;
+        e_ref[index] = e_input[index] * (1.0f + e_embed[channel]) +
+                       e_embed[EC + channel];
+    }
+    h3_gpu_tensor *e_gpu_input = own(test, h3_gpu_tensor_load(
+        test->gpu, e_input, e_count, H3_GPU_F32));
+    h3_gpu_tensor *e_gpu_embed = own(test, h3_gpu_tensor_load(
+        test->gpu, e_embed, (size_t)EC * 2, H3_GPU_F32));
+    h3_gpu_tensor *e_output = own(test, h3_gpu_tensor_new(
+        test->gpu, e_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin scale embed");
+    gpu_ok(test, h3_gpu_scale_embed(test->gpu, e_output, e_gpu_input,
+                                    e_gpu_embed, B, EC, ET, EH, EW),
+           "scale embed");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit scale embed");
+    expect_close(e_output, e_ref, e_count, "scale embed differs");
+
+    /* temporal_blend: in-place ramp-weighted chunk accumulation. The
+     * window [offset, offset + t_chunk) has a head ramp, an
+     * unweighted middle, and a tail ramp; frames outside the window
+     * pass through unchanged. */
+    enum { NC = 2, NT = 6, NH = 1, NW = 4, NCHUNK = 5, NOFFSET = 0,
+           NSTART = 1, NEND = 2 };
+    const size_t n_hw = (size_t)NH * NW;
+    const size_t n_count = (size_t)B * NC * NT * n_hw;
+    const size_t n_chunk_elems = (size_t)B * NC * NCHUNK * n_hw;
+    float *n_inout = malloc(n_count * sizeof(*n_inout));
+    float *n_chunk = malloc(n_chunk_elems * sizeof(*n_chunk));
+    float *n_ref = malloc(n_count * sizeof(*n_ref));
+    if (!n_inout || !n_chunk || !n_ref) die("host allocation failed");
+    for (size_t index = 0; index < n_count; index++)
+        n_inout[index] = (float)(int)index * 0.03125f;
+    for (size_t index = 0; index < n_chunk_elems; index++)
+        n_chunk[index] = (float)(48 - (int)index) * 0.0625f;
+    for (size_t planar = 0; planar < (size_t)B * NC; planar++)
+        for (size_t t = 0; t < NT; t++) {
+            const int j = (int)t - NOFFSET;
+            const int in_window = j >= 0 && j < NCHUNK;
+            float weight = 1.0f;
+            if (in_window) {
+                if (NEND > 0 && j >= NCHUNK - NEND) {
+                    const float i = (float)(j - (NCHUNK - NEND));
+                    weight = 1.0f - (i + 1.0f) / (float)(NEND + 1);
+                } else if (NSTART > 0 && j < NSTART) {
+                    weight = ((float)j + 1.0f) / (float)(NSTART + 1);
+                }
+            }
+            for (size_t s = 0; s < n_hw; s++) {
+                const size_t out_idx = (planar * NT + t) * n_hw + s;
+                n_ref[out_idx] = n_inout[out_idx];
+                if (in_window)
+                    n_ref[out_idx] +=
+                        n_chunk[(planar * NCHUNK + j) * n_hw + s] * weight;
+            }
+        }
+    h3_gpu_tensor *n_gpu_inout = own(test, h3_gpu_tensor_load(
+        test->gpu, n_inout, n_count, H3_GPU_F32));
+    h3_gpu_tensor *n_gpu_chunk = own(test, h3_gpu_tensor_load(
+        test->gpu, n_chunk, n_chunk_elems, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin temporal blend");
+    gpu_ok(test, h3_gpu_temporal_blend(test->gpu, n_gpu_inout, n_gpu_chunk,
+                                       B, NC, NT, NH, NW, NCHUNK,
+                                       NSTART, NEND, NOFFSET),
+           "temporal blend");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit temporal blend");
+    expect_close(n_gpu_inout, n_ref, n_count, "temporal blend differs");
+
     free(input);
     free(slice_ref);
     free(pad_ref);
+    free(e_input);
+    free(e_embed);
+    free(e_ref);
+    free(n_inout);
+    free(n_chunk);
+    free(n_ref);
 }
 
 /* LoRA merge scaling: inout += scale * (lora_b @ lora_a) for exact binary

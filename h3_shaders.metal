@@ -445,6 +445,93 @@ H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_f32, float)
 H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_bf16, ushort)
 H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_f16, half)
 
+// K7 increment 5b: scale_embed (the AdaLN-style modulation
+// out = in * (1 + scale) + shift, scale/shift sliced from a
+// [1, 2c, 1, 1, 1] embed) and temporal_blend (the ramp-weighted chunk
+// accumulation with the graph's linear overlap windows). Both are
+// elementwise; the arithmetic widens to f32 and rounds once at the
+// store — the graph rounded three times in the storage dtype, so the
+// kernel is strictly more accurate (the tests pin the difference).
+
+struct scale_embed_args {
+    uint plane_stride;  // t * h * w (elements per (b, c) plane)
+    uint c;             // channel count
+    uint count;         // element count
+};
+
+#define H3_SCALE_EMBED_KERNEL(NAME, T, F32, STORE)                            \
+kernel void NAME(device const T *input [[buffer(0)]],                          \
+                 device const T *embed [[buffer(1)]],                          \
+                 device T *output [[buffer(2)]],                               \
+                 constant scale_embed_args &args [[buffer(3)]],                \
+                 uint gid [[thread_position_in_grid]]) {                       \
+    if (gid >= args.count) return;                                             \
+    /* The layout is [b, c, t, h, w], so the channel of a flat index is  \
+     * (gid / plane_stride) % c; embed holds scale in [0, c) and shift  \
+     * in [c, 2c). */                                                           \
+    const uint channel = (gid / args.plane_stride) % args.c;                    \
+    const float value = F32(input[gid]);                                        \
+    const float scale = F32(embed[channel]);                                    \
+    const float shift = F32(embed[args.c + channel]);                           \
+    output[gid] = STORE(value * (1.0f + scale) + shift);                        \
+}
+
+H3_SCALE_EMBED_KERNEL(h3_scale_embed_f32, float, float, float)
+H3_SCALE_EMBED_KERNEL(h3_scale_embed_bf16, ushort, h3_bf16_to_f32,
+                      h3_f32_to_bf16)
+H3_SCALE_EMBED_KERNEL(h3_scale_embed_f16, half, float, half)
+
+struct temporal_blend_args {
+    uint t;              // inout temporal length
+    uint t_chunk;        // chunk temporal length
+    uint hw;             // h * w
+    uint offset;         // window start inside the inout
+    uint overlap_start;  // frames ramped at the chunk head
+    uint overlap_end;    // frames ramped at the chunk tail
+    uint count;          // output element count
+};
+
+// The in-out window [offset, offset + t_chunk) accumulates the chunk
+// with linear ramp weights on the overlaps: head frame j gets
+// (j + 1) / (overlap_start + 1), tail frame j (counted from the chunk
+// head) gets 1 - (j + 1) / (overlap_end + 1); the tail ramp overwrites
+// the head ramp where the two meet, matching the graph's slice-update
+// order. input and output are the same tensor (in-place, like the
+// graph), and each thread reads then writes its own element only.
+#define H3_TEMPORAL_BLEND_KERNEL(NAME, T, F32, STORE)                          \
+kernel void NAME(device const T *input [[buffer(0)]],                          \
+                 device const T *chunk [[buffer(1)]],                          \
+                 device T *output [[buffer(2)]],                               \
+                 constant temporal_blend_args &args [[buffer(3)]],             \
+                 uint gid [[thread_position_in_grid]]) {                       \
+    if (gid >= args.count) return;                                             \
+    const uint s = gid % args.hw;                                              \
+    const uint rest = gid / args.hw;                                           \
+    const uint t_idx = rest % args.t;                                          \
+    const uint planar = rest / args.t;                                         \
+    float acc = F32(input[gid]);                                               \
+    if (t_idx >= args.offset && t_idx < args.offset + args.t_chunk) {          \
+        const uint j = t_idx - args.offset;                                    \
+        float weight = 1.0f;                                                   \
+        if (args.overlap_end && j >= args.t_chunk - args.overlap_end) {        \
+            const float i = (float)(j - (args.t_chunk - args.overlap_end));   \
+            weight = 1.0f - (i + 1.0f) / (float)(args.overlap_end + 1);        \
+        } else if (args.overlap_start && j < args.overlap_start) {             \
+            const float i = (float)j;                                          \
+            weight = (i + 1.0f) / (float)(args.overlap_start + 1);             \
+        }                                                                      \
+        const uint chunk_idx = planar * args.t_chunk * args.hw +               \
+                                j * args.hw + s;                               \
+        acc += F32(chunk[chunk_idx]) * weight;                                 \
+    }                                                                          \
+    output[gid] = STORE(acc);                                                  \
+}
+
+H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_f32, float, float, float)
+H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_bf16, ushort, h3_bf16_to_f32,
+                         h3_f32_to_bf16)
+H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_f16, half, float, half)
+
 struct patchify_params {
     uint p_w;    // w / 2
     uint f2_hw;  // h * p_w
