@@ -765,6 +765,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_group_norm_f16",
             @"h3_interpolate_f32", @"h3_interpolate_bf16",
             @"h3_interpolate_f16",
+            // K7 increment 7: LoRA weight merge (inout += scale*B@A).
+            @"h3_lora_merge_f32", @"h3_lora_merge_bf16",
+            @"h3_lora_merge_f16",
             @"h3_vae_encoder_group_norm_silu_f32",
             @"h3_standardize_f32", @"h3_unstandardize_f32",
             @"h3_linear_scale_64_f16",
@@ -1391,6 +1394,9 @@ typedef struct { uint32_t t, t_chunk, hw, offset, overlap_start, overlap_end,
 typedef struct { uint32_t group_size, batch_stride, plane_stride, groups; }
     group_norm_args;
 typedef struct { uint32_t h, w, h_out, w_out, count; } interpolate_args;
+// K7 increment 7: LoRA merge arg mirror (rank, input_dim, count, scale).
+typedef struct { uint32_t rank, input_dim, count; float scale; }
+    lora_merge_args;
 // K7 increment 4: register-MMA flash attention (the bf16 emulated /
 // native and f16 kernels + h3_sdpa_vt_u16 in h3_shaders.metal;
 // dispatched from h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_bf16_emu
@@ -6008,6 +6014,25 @@ int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
         !h3_gpu_require_elements(gpu, inout, tensor_count, @"lora tensor") ||
         !h3_gpu_require_command(gpu)) return 0;
     int scale_milli = (int)lrintf(scale * 1024.0f);
+    /* K7 increment 7: same-dtype merge is a custom kernel (the graph
+     * rounded the matmul result to the storage dtype before scaling and
+     * adding; the kernel widens to f32 and rounds once on store, so it is
+     * strictly more accurate). The quantized scale (scale_milli/1024) is
+     * passed so the multiplier matches the graph exactly. The MPSGraph
+     * path stays for the cross-dtype cast, which no caller exercises. */
+    if (inout_dtype == lora_dtype) {
+        NSString *name = [NSString stringWithFormat:@"h3_lora_merge_%@",
+                                    gpu_dtypes[inout_dtype].str];
+        lora_merge_args args = {rank, input_dim, (uint32_t)tensor_count,
+                                (float)scale_milli / 1024.0f};
+        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)tensor_count,
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(lora_b).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(lora_a).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(inout).buffer offset:0 atIndex:2];
+                [encoder setBytes:&args length:sizeof(args) atIndex:3];
+            });
+    }
     H3Linear *lora = h3_gpu_lora_graph(gpu, inout_dtype, lora_dtype, output_dim, rank, input_dim, scale_milli);
     if (!lora) return 0;
     @autoreleasepool {

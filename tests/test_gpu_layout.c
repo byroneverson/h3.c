@@ -85,6 +85,22 @@ static float bf16_bits_to_f32(uint16_t bits) {
     return value;
 }
 
+/* K7 inc 7: f16 bit-pattern helpers. _Float16 gives the conversion
+ * (round-to-nearest-even); the values used in the LoRA test are exactly
+ * representable, so the round trip is lossless. */
+static uint16_t f32_to_f16_bits(float value) {
+    _Float16 half = (_Float16)value;
+    uint16_t bits;
+    memcpy(&bits, &half, sizeof(bits));
+    return bits;
+}
+
+static float f16_bits_to_f32(uint16_t bits) {
+    _Float16 half;
+    memcpy(&half, &bits, sizeof(half));
+    return (float)half;
+}
+
 static void expect_uniform(h3_gpu_tensor *tensor, float value, size_t count,
                            const char *label) {
     float *got = malloc(count * sizeof(*got));
@@ -814,9 +830,75 @@ static void test_temporal_ops(test_context *test) {
     free(n_ref);
 }
 
-/* LoRA merge scaling: inout += scale * (lora_b @ lora_a) for exact binary
- * scales, a zero scale is a no-op, and two scales on the same shape get
- * distinct cached graphs (each result matches its own scale). */
+/* K7 inc 7: bf16/f16 same-dtype LoRA merge through the custom kernel.
+ * The inputs are exactly representable in the storage dtype, so the
+ * encoded bits are lossless; the reference is computed in f32 from the
+ * stored inputs (matching the kernel's widen-and-round-once path) and
+ * the result is compared at storage resolution. */
+static void lora_merge_half_case(test_context *test, h3_gpu_dtype dtype,
+                                 const float *base, const float *lora_b,
+                                 const float *lora_a, uint32_t out_dim,
+                                 uint32_t rank, uint32_t in_dim, float scale,
+                                 const char *label) {
+    uint16_t (*encode)(float);
+    float (*decode)(uint16_t);
+    if (dtype == H3_GPU_BF16) {
+        encode = f32_to_bf16_bits;
+        decode = bf16_bits_to_f32;
+    } else {
+        encode = f32_to_f16_bits;
+        decode = f16_bits_to_f32;
+    }
+    size_t out_count = (size_t)out_dim * in_dim;
+    size_t b_count = (size_t)out_dim * rank;
+    size_t a_count = (size_t)rank * in_dim;
+    uint16_t *base_bits = malloc(out_count * sizeof(*base_bits));
+    uint16_t *b_bits = malloc(b_count * sizeof(*b_bits));
+    uint16_t *a_bits = malloc(a_count * sizeof(*a_bits));
+    uint16_t *out_bits = malloc(out_count * sizeof(*out_bits));
+    if (!base_bits || !b_bits || !a_bits || !out_bits)
+        die("host allocation failed");
+    for (size_t i = 0; i < out_count; i++) base_bits[i] = encode(base[i]);
+    for (size_t i = 0; i < b_count; i++) b_bits[i] = encode(lora_b[i]);
+    for (size_t i = 0; i < a_count; i++) a_bits[i] = encode(lora_a[i]);
+    h3_gpu_tensor *t_base = own(test, h3_gpu_tensor_new(test->gpu, out_count,
+                                                        dtype));
+    h3_gpu_tensor *t_b = own(test, h3_gpu_tensor_new(test->gpu, b_count,
+                                                      dtype));
+    h3_gpu_tensor *t_a = own(test, h3_gpu_tensor_new(test->gpu, a_count,
+                                                      dtype));
+    gpu_ok(test, h3_gpu_tensor_write(t_base, base_bits, out_count),
+           "lora base write");
+    gpu_ok(test, h3_gpu_tensor_write(t_b, b_bits, b_count), "lora b write");
+    gpu_ok(test, h3_gpu_tensor_write(t_a, a_bits, a_count), "lora a write");
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin half lora merge");
+    gpu_ok(test, h3_gpu_lora(test->gpu, t_base, t_b, t_a, out_dim, rank,
+                             in_dim, scale), "half lora merge");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit half lora merge");
+    gpu_ok(test, h3_gpu_tensor_read(t_base, out_bits, out_count),
+           "half lora read");
+    for (uint32_t i = 0; i < out_dim; i++) {
+        for (uint32_t j = 0; j < in_dim; j++) {
+            float sum = 0.0f;
+            for (uint32_t k = 0; k < rank; k++)
+                sum += decode(b_bits[i * rank + k]) *
+                       decode(a_bits[k * in_dim + j]);
+            float want = decode(base_bits[i * in_dim + j]) + scale * sum;
+            float got = decode(out_bits[i * in_dim + j]);
+            if (fabsf(got - want) > 0.01f * fabsf(want) + 0.001f) die(label);
+        }
+    }
+    free(base_bits);
+    free(b_bits);
+    free(a_bits);
+    free(out_bits);
+}
+
+/* LoRA merge: inout += scale * (lora_b @ lora_a). The f32 case uses
+ * exactly representable values and binary scales, so it matches the host
+ * reference bit-for-bit across all three scales. The bf16/f16 cases ride
+ * the same-dtype kernel and are compared at storage resolution. A zero
+ * scale is a successful no-op, and negative or NaN scales are rejected. */
 static void test_gpu_lora(test_context *test) {
     enum { OUT = 4, RANK = 2, IN = 3 };
     size_t out_count = (size_t)OUT * IN;
@@ -857,6 +939,16 @@ static void test_gpu_lora(test_context *test) {
         expect_exact(inouts[s], expected, out_count,
                      "scaled lora merge differs from the host reference");
     }
+
+    /* The bf16 and f16 same-dtype paths ride the custom kernel; the
+     * values are exactly representable in each storage dtype, so the
+     * reference is the f32 merge of the stored inputs. */
+    lora_merge_half_case(test, H3_GPU_BF16, base, lora_b, lora_a,
+                         OUT, RANK, IN, 0.5f,
+                         "bf16 lora merge differs from the host reference");
+    lora_merge_half_case(test, H3_GPU_F16, base, lora_b, lora_a,
+                         OUT, RANK, IN, 0.5f,
+                         "f16 lora merge differs from the host reference");
 
     /* A zero scale is a successful no-op: the tensor is untouched. */
     h3_gpu_tensor *untouched = own(test, h3_gpu_tensor_load(

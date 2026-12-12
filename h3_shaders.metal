@@ -676,6 +676,45 @@ H3_INTERPOLATE_KERNEL(h3_interpolate_bf16, ushort, h3_bf16_to_f32,
                       h3_f32_to_bf16)
 H3_INTERPOLATE_KERNEL(h3_interpolate_f16, half, float, half)
 
+// K7 increment 7: the LoRA weight merge — inout += scale * (lora_b @
+// lora_a), in place. lora_b is [output_dim, rank], lora_a is [rank,
+// input_dim], inout is the [output_dim, input_dim] base weight being
+// merged into. One thread per output element: the rank-long dot product
+// widens to f32, scales, and adds to the base in f32, rounding once on
+// store (the graph rounded the matmul result to the storage dtype before
+// scaling, so the kernel is strictly more accurate). Same-dtype only; the
+// MPSGraph path stays for the cross-dtype cast, which no caller
+// exercises. The lora_a reads are coalesced across n and the lora_b row
+// is a broadcast within a warp.
+struct lora_merge_args {
+    uint rank;       // K
+    uint input_dim;  // N
+    uint count;      // output_dim * input_dim
+    float scale;     // the graph's quantized multiplier (scale_milli/1024)
+};
+
+#define H3_LORA_MERGE_KERNEL(NAME, T, F32, STORE)                            \
+kernel void NAME(device const T *lora_b [[buffer(0)]],                        \
+                 device const T *lora_a [[buffer(1)]],                        \
+                 device T *inout [[buffer(2)]],                               \
+                 constant lora_merge_args &args [[buffer(3)]],                \
+                 uint gid [[thread_position_in_grid]]) {                      \
+    if (gid >= args.count) return;                                            \
+    const uint m = gid / args.input_dim;                                      \
+    const uint n = gid % args.input_dim;                                      \
+    const uint b_base = m * args.rank;                                        \
+    float acc = 0.0f;                                                         \
+    for (uint k = 0; k < args.rank; k++)                                      \
+        acc += F32(lora_b[b_base + k]) *                                      \
+               F32(lora_a[k * args.input_dim + n]);                           \
+    inout[gid] = STORE(F32(inout[gid]) + acc * args.scale);                   \
+}
+
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f32, float, float, float)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16, ushort, h3_bf16_to_f32,
+                     h3_f32_to_bf16)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f16, half, float, half)
+
 struct patchify_params {
     uint p_w;    // w / 2
     uint f2_hw;  // h * p_w
