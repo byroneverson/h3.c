@@ -532,6 +532,150 @@ H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_bf16, ushort, h3_bf16_to_f32,
                          h3_f32_to_bf16)
 H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_f16, half, float, half)
 
+// K7 increment 6: LUP group_norm + interpolate — the last two LUP
+// simple/medium MPSGraph ops.
+//
+// group_norm: one threadgroup per (batch, group). A group is a
+// contiguous span of the [b, c, t, h, w] layout (c splitting into
+// (groups, c_per_group) is a reinterpretation, no reshape), so each
+// threadgroup reduces its own span. The stats are two-pass — mean
+// first, then Σ(x - mean)² — because the graph's varianceOfTensor is
+// centered, and single-pass sumsq/n - mean² is ill-conditioned in f32
+// for inputs with a DC offset (the subtraction's operands carry
+// ~1e-3 ulp at magnitude 1e4 regardless of how carefully the sums are
+// accumulated). The per-thread sums are Kahan-compensated anyway —
+// the kernel is bandwidth-bound, so the extra adds are free — and the
+// offset case in the tests pins this choice. eps is the graph's 1e-5.
+//
+// interpolate: the graph's bilinear resize (centerResult:NO,
+// alignCorners:NO), which — measured against MPSGraph on a ramp — maps
+// output pixel dst to input coordinate dst * (in / out), clamped to
+// the input; there is no half-pixel center despite the usual
+// convention. One output element per thread, f32 weights. Identity
+// geometry stays bit-exact (scale 1 gives integer coordinates and
+// zero weights).
+
+struct group_norm_args {
+    uint group_size;    // c_per_group * t * h * w (contiguous per group)
+    uint batch_stride;  // c * t * h * w (elements per batch)
+    uint plane_stride;  // t * h * w (elements per channel — the
+                        // weight/bias index divisor)
+    uint groups;        // groups per batch
+};
+
+#define H3_GROUP_NORM_KERNEL(NAME, T, F32, STORE)                             \
+kernel void NAME(device const T *input [[buffer(0)]],                          \
+                 device const T *weight [[buffer(1)]],                         \
+                 device const T *bias [[buffer(2)]],                           \
+                 device T *output [[buffer(3)]],                               \
+                 constant group_norm_args &args [[buffer(4)]],                 \
+                 uint3 tg [[threadgroup_position_in_grid]],                    \
+                 uint lane [[thread_index_in_threadgroup]]) {                  \
+    threadgroup float shared[256];                                             \
+    const uint bi = tg.x / args.groups;                                        \
+    const uint g = tg.x % args.groups;                                         \
+    const uint base = bi * args.batch_stride + g * args.group_size;            \
+    /* Pass 1: Kahan sum over the group, strided by the thread count. */       \
+    float sum = 0.0f, sum_c = 0.0f;                                            \
+    for (uint e = lane; e < args.group_size; e += 256) {                       \
+        const float v = F32(input[base + e]);                                  \
+        const float y = v - sum_c;                                             \
+        const float t = sum + y;                                               \
+        sum_c = (t - sum) - y;                                                 \
+        sum = t;                                                               \
+    }                                                                          \
+    shared[lane] = sum;                                                        \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+    for (uint s = 128; s > 0; s >>= 1) {                                       \
+        if (lane < s) shared[lane] += shared[lane + s];                        \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+    }                                                                          \
+    const float inv_n = 1.0f / (float)args.group_size;                         \
+    const float mean = shared[0] * inv_n;                                      \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+    /* Pass 2: centered squared deviations (Kahan again). */                   \
+    float sq = 0.0f, sq_c = 0.0f;                                              \
+    for (uint e = lane; e < args.group_size; e += 256) {                       \
+        const float d = F32(input[base + e]) - mean;                           \
+        const float v2 = d * d;                                                \
+        const float y2 = v2 - sq_c;                                            \
+        const float t2 = sq + y2;                                              \
+        sq_c = (t2 - sq) - y2;                                                 \
+        sq = t2;                                                               \
+    }                                                                          \
+    shared[lane] = sq;                                                         \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                           \
+    for (uint s = 128; s > 0; s >>= 1) {                                       \
+        if (lane < s) shared[lane] += shared[lane + s];                        \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                       \
+    }                                                                          \
+    float var = shared[0] * inv_n;                                             \
+    if (var < 0.0f) var = 0.0f;                                                \
+    const float inv_std = 1.0f / sqrt(var + 1e-5f);                            \
+    /* Pass 3: normalize; the weight/bias channel of a group element is
+     * its offset within the batch divided by the per-channel plane
+     * size (the batch offset in `base` must not leak into the index —
+     * weight/bias only span the c channels of one batch). */                 \
+    for (uint e = lane; e < args.group_size; e += 256) {                        \
+        const uint channel =                                                    \
+            g * (args.group_size / args.plane_stride) +                         \
+            e / args.plane_stride;                                              \
+        const float v = F32(input[base + e]);                                   \
+        output[base + e] =                                                     \
+            STORE((v - mean) * inv_std * F32(weight[channel]) +                 \
+                  F32(bias[channel]));                                          \
+    }                                                                          \
+}
+
+H3_GROUP_NORM_KERNEL(h3_group_norm_f32, float, float, float)
+H3_GROUP_NORM_KERNEL(h3_group_norm_bf16, ushort, h3_bf16_to_f32,
+                     h3_f32_to_bf16)
+H3_GROUP_NORM_KERNEL(h3_group_norm_f16, half, float, half)
+
+struct interpolate_args {
+    uint h, w;         // input spatial size
+    uint h_out, w_out; // output spatial size
+    uint count;        // output element count (c * h_out * w_out)
+};
+
+#define H3_INTERPOLATE_KERNEL(NAME, T, F32, STORE)                            \
+kernel void NAME(device const T *input [[buffer(0)]],                          \
+                 device T *output [[buffer(1)]],                               \
+                 constant interpolate_args &args [[buffer(2)]],                \
+                 uint gid [[thread_position_in_grid]]) {                       \
+    if (gid >= args.count) return;                                             \
+    const uint x_out = gid % args.w_out;                                       \
+    const uint rest = gid / args.w_out;                                        \
+    const uint y_out = rest % args.h_out;                                      \
+    const uint ci = rest / args.h_out;                                         \
+    const float fy = clamp((float)y_out *                                \
+                               ((float)args.h / (float)args.h_out),      \
+                           0.0f, (float)args.h - 1.0f);                        \
+    const float fx = clamp((float)x_out *                                \
+                               ((float)args.w / (float)args.w_out),      \
+                           0.0f, (float)args.w - 1.0f);                        \
+    const uint y0 = (uint)fy;                                                  \
+    const uint x0 = (uint)fx;                                                  \
+    const uint y1 = min(y0 + 1, args.h - 1);                                   \
+    const uint x1 = min(x0 + 1, args.w - 1);                                   \
+    const float wy = fy - (float)y0;                                           \
+    const float wx = fx - (float)x0;                                           \
+    const uint base = ci * args.h * args.w;                                    \
+    const float v00 = F32(input[base + y0 * args.w + x0]);                     \
+    const float v01 = F32(input[base + y0 * args.w + x1]);                     \
+    const float v10 = F32(input[base + y1 * args.w + x0]);                     \
+    const float v11 = F32(input[base + y1 * args.w + x1]);                     \
+    output[gid] = STORE(v00 * (1.0f - wy) * (1.0f - wx) +                      \
+                        v01 * (1.0f - wy) * wx +                               \
+                        v10 * wy * (1.0f - wx) +                               \
+                        v11 * wy * wx);                                        \
+}
+
+H3_INTERPOLATE_KERNEL(h3_interpolate_f32, float, float, float)
+H3_INTERPOLATE_KERNEL(h3_interpolate_bf16, ushort, h3_bf16_to_f32,
+                      h3_f32_to_bf16)
+H3_INTERPOLATE_KERNEL(h3_interpolate_f16, half, float, half)
+
 struct patchify_params {
     uint p_w;    // w / 2
     uint f2_hw;  // h * p_w

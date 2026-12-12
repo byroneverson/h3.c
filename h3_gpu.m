@@ -474,6 +474,30 @@ static inline int h3_gpu_dispatch_custom(H3GPU *gpu, NSString *name, MTLSize gri
     return 1;
 }
 
+/* K7 increment 6: the threadgroup-count sibling of h3_gpu_dispatch_custom
+ * for kernels that reduce within a threadgroup (the first arg is a
+ * threadgroup count, not a total thread count — dispatch_custom's
+ * dispatchThreads is total-thread semantics and must not be reused for
+ * these). */
+static inline int h3_gpu_dispatch_threadgroups(H3GPU *gpu, NSString *name,
+                              MTLSize threadgroups, MTLSize threads,
+                              void (^bindings)(id<MTLComputeCommandEncoder>)) {
+    if (!h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
+    if (!pipeline) return 0;
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder = [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        bindings(encoder);
+        [encoder dispatchThreadgroups:threadgroups threadsPerThreadgroup:threads];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.direct_dispatches++;
+    gpu.stats = stats;
+    return 1;
+}
+
 /* --------------------------------------------------------------------- */
 /* GPU family detection and the compile-once kernel library.               */
 /*                                                                         */
@@ -637,6 +661,17 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
         gpu.mmaInputPadCache = [NSMutableDictionary dictionary];
         gpu.convCache = [NSMutableDictionary dictionary];
+        // K7 increment 6: the LUP-side caches were declared but never
+        // allocated — nil dictionaries, so graph lookups always missed
+        // and every one of those graphs was rebuilt per call. The
+        // inc 5/6 kernels bypass these mechanisms for same-dtype
+        // traffic; the initializations below make the remaining
+        // cross-dtype fallbacks actually cache.
+        gpu.normCache = [NSMutableDictionary dictionary];
+        gpu.embedCache = [NSMutableDictionary dictionary];
+        gpu.padCache = [NSMutableDictionary dictionary];
+        gpu.sliceCache = [NSMutableDictionary dictionary];
+        gpu.interpCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
             return NULL;
@@ -725,6 +760,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_scale_embed_f16",
             @"h3_temporal_blend_f32", @"h3_temporal_blend_bf16",
             @"h3_temporal_blend_f16",
+            // K7 increment 6: LUP group_norm + interpolate.
+            @"h3_group_norm_f32", @"h3_group_norm_bf16",
+            @"h3_group_norm_f16",
+            @"h3_interpolate_f32", @"h3_interpolate_bf16",
+            @"h3_interpolate_f16",
             @"h3_vae_encoder_group_norm_silu_f32",
             @"h3_standardize_f32", @"h3_unstandardize_f32",
             @"h3_linear_scale_64_f16",
@@ -1347,6 +1387,10 @@ typedef struct { uint32_t t, t_pad, hw, overlap, count; } temporal_pad_args;
 typedef struct { uint32_t plane_stride, c, count; } scale_embed_args;
 typedef struct { uint32_t t, t_chunk, hw, offset, overlap_start, overlap_end,
                  count; } temporal_blend_args;
+// K7 increment 6: group_norm + interpolate arg mirrors.
+typedef struct { uint32_t group_size, batch_stride, plane_stride, groups; }
+    group_norm_args;
+typedef struct { uint32_t h, w, h_out, w_out, count; } interpolate_args;
 // K7 increment 4: register-MMA flash attention (the bf16 emulated /
 // native and f16 kernels + h3_sdpa_vt_u16 in h3_shaders.metal;
 // dispatched from h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_bf16_emu
@@ -6035,6 +6079,21 @@ int h3_gpu_interpolate(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tenso
     if (!h3_gpu_require_elements(gpu, output, output_count, @"interpolate output") ||
         !h3_gpu_require_elements(gpu, input, input_count, @"interpolate input") ||
         !h3_gpu_require_command(gpu)) return 0;
+    /* K7 increment 6: same-dtype bilinear resize is a custom kernel
+     * (the graph's centerResult:NO alignCorners:NO convention); the
+     * MPSGraph path stays for the cross-dtype cast. */
+    if (output_dtype == input_dtype) {
+        NSString *name = [NSString stringWithFormat:@"h3_interpolate_%@",
+                                    gpu_dtypes[output_dtype].str];
+        interpolate_args args = {h, w, h_out, w_out,
+                                 (uint32_t)output_count};
+        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+                [encoder setBytes:&args length:sizeof(args) atIndex:2];
+            });
+    }
     H3Interpolate *interp = h3_gpu_interpolate_graph(gpu, output_dtype, input_dtype, c, h, w, h_out, w_out);
     if (!interp) return 0;
     @autoreleasepool {
@@ -6109,6 +6168,26 @@ int h3_gpu_group_norm(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inpu
         !h3_gpu_require_elements(gpu, weight, c, @"group_norm weight") ||
         !h3_gpu_require_elements(gpu, bias, c, @"group_norm bias") ||
         !h3_gpu_require_command(gpu)) return 0;
+    /* K7 increment 6: same-dtype group norm is a custom kernel (one
+     * threadgroup per (batch, group), two-pass Kahan stats); the
+     * MPSGraph path stays for the cross-dtype cast, which LUP never
+     * exercises. c % groups == 0 is assumed, exactly like the graph. */
+    if (output_dtype == input_dtype) {
+        NSString *name = [NSString stringWithFormat:@"h3_group_norm_%@",
+                                    gpu_dtypes[input_dtype].str];
+        const uint32_t plane = t * h * w;
+        group_norm_args args = {(c / groups) * plane, c * plane, plane,
+                                groups};
+        return h3_gpu_dispatch_threadgroups(gpu, name,
+            MTLSizeMake(b * groups, 1, 1), MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+                [encoder setBytes:&args length:sizeof(args) atIndex:4];
+            });
+    }
     H3Norm *norm = h3_gpu_group_norm_graph(gpu, output_dtype, input_dtype, b, c, t, h, w, groups);
     if (!norm) return 0;
     @autoreleasepool {

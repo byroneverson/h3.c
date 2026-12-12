@@ -16,7 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MAX_TENSORS = 64 };
+enum { MAX_TENSORS = 256 };
 
 typedef struct {
     h3_gpu *gpu;
@@ -67,6 +67,22 @@ static void expect_close(h3_gpu_tensor *tensor, const float *expected,
     for (size_t index = 0; index < count; index++)
         if (fabsf(got[index] - expected[index]) > 1e-5f) die(label);
     free(got);
+}
+
+/* K7 inc 6: bf16 bit-pattern helpers for the norm/resize tests —
+ * truncation is exact for the exactly-representable values used
+ * here. */
+static uint16_t f32_to_bf16_bits(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    return (uint16_t)(bits >> 16);
+}
+
+static float bf16_bits_to_f32(uint16_t bits) {
+    uint32_t word = (uint32_t)bits << 16;
+    float value;
+    memcpy(&value, &word, sizeof(value));
+    return value;
 }
 
 static void expect_uniform(h3_gpu_tensor *tensor, float value, size_t count,
@@ -406,6 +422,221 @@ static void test_interpolate(test_context *test) {
                    "uniform hi-res latent differs");
 }
 
+/* K7 increment 6: the LUP group norm and bilinear resize. The group
+ * norm case carries a DC offset (~100): single-pass sumsq/n - mean^2
+ * is ill-conditioned in f32 at that magnitude, so this case exists to
+ * pin the kernel's two-pass centered stats against a double reference.
+ * The bf16 case uses exactly-representable values written as raw bits,
+ * checked at bf16 storage resolution. Interpolate is checked against a
+ * pinned CPU reference that mirrors the kernel's dst * scale convention
+ * (measured against MPSGraph on a ramp), and against MPSGraph itself
+ * through the cross-dtype (f32 -> bf16) path the custom kernel does not
+ * take. */
+static void test_group_norm_interp(test_context *test) {
+    /* group norm, f32 with a DC offset: b=1 c=8 groups=2, t*h*w=12,
+     * so each group spans 48 elements. */
+    enum { GB = 1, GC = 8, GT = 2, GH = 2, GW = 3, GGROUPS = 2 };
+    const size_t g_plane = (size_t)GT * GH * GW;
+    const size_t g_count = (size_t)GB * GC * g_plane;
+    const size_t g_group = (size_t)(GC / GGROUPS) * g_plane;
+    float *g_input = malloc(g_count * sizeof(*g_input));
+    float *g_weight = malloc((size_t)GC * sizeof(*g_weight));
+    float *g_bias = malloc((size_t)GC * sizeof(*g_bias));
+    double *g_ref = malloc(g_count * sizeof(*g_ref));
+    if (!g_input || !g_weight || !g_bias || !g_ref) die("host allocation failed");
+    for (size_t index = 0; index < g_count; index++)
+        g_input[index] = (float)(100.0 + (double)index * 0.03125);
+    for (size_t index = 0; index < GC; index++) {
+        g_weight[index] = (float)(1.0 + (double)(index % 3) * 0.125);
+        g_bias[index] = (index % 2) ? 0.25 : -0.125;
+    }
+    for (size_t bi = 0; bi < GB; bi++)
+        for (size_t g = 0; g < GGROUPS; g++) {
+            size_t base = bi * GC * g_plane + g * g_group;
+            double sum = 0.0;
+            for (size_t e = 0; e < g_group; e++) sum += g_input[base + e];
+            double mean = sum / (double)g_group;
+            double sq = 0.0;
+            for (size_t e = 0; e < g_group; e++) {
+                double d = g_input[base + e] - mean;
+                sq += d * d;
+            }
+            double inv = 1.0 / sqrt(sq / (double)g_group + 1e-5);
+            for (size_t e = 0; e < g_group; e++) {
+                size_t channel = (base + e) / g_plane;
+                g_ref[base + e] =
+                    (g_input[base + e] - mean) * inv * g_weight[channel] +
+                    g_bias[channel];
+            }
+        }
+    float *g_ref_f32 = malloc(g_count * sizeof(*g_ref_f32));
+    if (!g_ref_f32) die("host allocation failed");
+    for (size_t index = 0; index < g_count; index++)
+        g_ref_f32[index] = (float)g_ref[index];
+    h3_gpu_tensor *g_in = own(test, h3_gpu_tensor_load(
+        test->gpu, g_input, g_count, H3_GPU_F32));
+    h3_gpu_tensor *g_wn = own(test, h3_gpu_tensor_load(
+        test->gpu, g_weight, GC, H3_GPU_F32));
+    h3_gpu_tensor *g_bn = own(test, h3_gpu_tensor_load(
+        test->gpu, g_bias, GC, H3_GPU_F32));
+    h3_gpu_tensor *g_out = own(test, h3_gpu_tensor_new(
+        test->gpu, g_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin group norm");
+    gpu_ok(test, h3_gpu_group_norm(test->gpu, g_out, g_in, g_wn, g_bn,
+                                   GB, GC, GT, GH, GW, GGROUPS),
+           "group norm");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit group norm");
+    expect_close(g_out, g_ref_f32, g_count, "group norm DC offset differs");
+
+    /* group norm, bf16: exactly-representable values, raw-bit round
+     * trip; the reference is computed from the rounded inputs and the
+     * comparison is at bf16 storage resolution. */
+    enum { BC = 4, BT = 1, BH = 2, BW = 2, BGROUPS = 2 };
+    const size_t b_plane = (size_t)BT * BH * BW;
+    const size_t b_count = (size_t)BC * b_plane;
+    const size_t b_group = (size_t)(BC / BGROUPS) * b_plane;
+    float *b_input = malloc(b_count * sizeof(*b_input));
+    float *b_weight = malloc((size_t)BC * sizeof(*b_weight));
+    float *b_bias = malloc((size_t)BC * sizeof(*b_bias));
+    uint16_t *b_in_bits = malloc(b_count * sizeof(*b_in_bits));
+    uint16_t *b_wn_bits = malloc((size_t)BC * sizeof(*b_wn_bits));
+    uint16_t *b_bn_bits = malloc((size_t)BC * sizeof(*b_bn_bits));
+    uint16_t *b_out_bits = malloc(b_count * sizeof(*b_out_bits));
+    if (!b_input || !b_weight || !b_bias || !b_in_bits || !b_wn_bits ||
+        !b_bn_bits || !b_out_bits)
+        die("host allocation failed");
+    for (size_t index = 0; index < b_count; index++)
+        b_input[index] = (float)(int)(index % 7) * 0.25f - 1.5f;
+    for (size_t index = 0; index < BC; index++) {
+        b_weight[index] = 0.5f + (float)index * 0.25f;
+        b_bias[index] = 0.125f * (float)index;
+    }
+    for (size_t index = 0; index < b_count; index++)
+        b_in_bits[index] = f32_to_bf16_bits(b_input[index]);
+    for (size_t index = 0; index < BC; index++) {
+        b_wn_bits[index] = f32_to_bf16_bits(b_weight[index]);
+        b_bn_bits[index] = f32_to_bf16_bits(b_bias[index]);
+    }
+    h3_gpu_tensor *b_in = own(test, h3_gpu_tensor_new(
+        test->gpu, b_count, H3_GPU_BF16));
+    h3_gpu_tensor *b_wn = own(test, h3_gpu_tensor_new(
+        test->gpu, BC, H3_GPU_BF16));
+    h3_gpu_tensor *b_bn = own(test, h3_gpu_tensor_new(
+        test->gpu, BC, H3_GPU_BF16));
+    h3_gpu_tensor *b_out = own(test, h3_gpu_tensor_new(
+        test->gpu, b_count, H3_GPU_BF16));
+    gpu_ok(test, h3_gpu_tensor_write(b_in, b_in_bits, b_count),
+           "bf16 group norm input write");
+    gpu_ok(test, h3_gpu_tensor_write(b_wn, b_wn_bits, BC),
+           "bf16 group norm weight write");
+    gpu_ok(test, h3_gpu_tensor_write(b_bn, b_bn_bits, BC),
+           "bf16 group norm bias write");
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin bf16 group norm");
+    gpu_ok(test, h3_gpu_group_norm(test->gpu, b_out, b_in, b_wn, b_bn,
+                                   1, BC, BT, BH, BW, BGROUPS),
+           "bf16 group norm");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit bf16 group norm");
+    gpu_ok(test, h3_gpu_tensor_read(b_out, b_out_bits, b_count),
+           "bf16 group norm read");
+    for (size_t g = 0; g < BGROUPS; g++) {
+        double sum = 0.0;
+        for (size_t e = 0; e < b_group; e++)
+            sum += (double)bf16_bits_to_f32(b_in_bits[g * b_group + e]);
+        double mean = sum / (double)b_group;
+        double sq = 0.0;
+        for (size_t e = 0; e < b_group; e++) {
+            double d = (double)bf16_bits_to_f32(b_in_bits[g * b_group + e]) -
+                       mean;
+            sq += d * d;
+        }
+        double inv = 1.0 / sqrt(sq / (double)b_group + 1e-5);
+        for (size_t e = 0; e < b_group; e++) {
+            size_t flat = g * b_group + e;
+            size_t channel = flat / b_plane;
+            double want = ((double)bf16_bits_to_f32(b_in_bits[flat]) - mean) *
+                              inv * b_weight[channel] + b_bias[channel];
+            float got = bf16_bits_to_f32(b_out_bits[flat]);
+            float scale = (float)fabs(want);
+            if (fabsf(got - (float)want) > 0.01f * scale + 0.001f)
+                die("bf16 group norm values differ");
+        }
+    }
+
+    /* interpolate: 2 channels, 3x4 -> 6x8 (both scales are exactly
+     * 0.5, so the pinned reference and the kernel agree to the last
+     * f32 bit on the weights; the last row and column exercise the
+     * clamp, since dst * scale overshoots in_size - 1 there). */
+    enum { IC = 2, IH = 3, IW = 4, IHO = 6, IWO = 8 };
+    const size_t i_count = (size_t)IC * IH * IW;
+    const size_t i_out_count = (size_t)IC * IHO * IWO;
+    float *i_input = malloc(i_count * sizeof(*i_input));
+    float *i_ref = malloc(i_out_count * sizeof(*i_ref));
+    if (!i_input || !i_ref) die("host allocation failed");
+    for (size_t index = 0; index < i_count; index++)
+        i_input[index] = sinf((float)index * 0.7f) * 2.0f + 1.0f;
+    const float scale_y = (float)IH / (float)IHO;
+    const float scale_x = (float)IW / (float)IWO;
+    for (size_t ci = 0; ci < IC; ci++)
+        for (size_t y = 0; y < IHO; y++)
+            for (size_t x = 0; x < IWO; x++) {
+                float fy = (float)y * scale_y;
+                if (fy < 0.0f) fy = 0.0f;
+                if (fy > (float)IH - 1.0f) fy = (float)IH - 1.0f;
+                float fx = (float)x * scale_x;
+                if (fx < 0.0f) fx = 0.0f;
+                if (fx > (float)IW - 1.0f) fx = (float)IW - 1.0f;
+                size_t y0 = (size_t)fy, x0 = (size_t)fx;
+                size_t y1 = y0 + 1 < IH ? y0 + 1 : IH - 1;
+                size_t x1 = x0 + 1 < IW ? x0 + 1 : IW - 1;
+                float wy = fy - (float)y0, wx = fx - (float)x0;
+                const float *plane = i_input + ci * IH * IW;
+                i_ref[ci * IHO * IWO + y * IWO + x] =
+                    plane[y0 * IW + x0] * (1.0f - wy) * (1.0f - wx) +
+                    plane[y0 * IW + x1] * (1.0f - wy) * wx +
+                    plane[y1 * IW + x0] * wy * (1.0f - wx) +
+                    plane[y1 * IW + x1] * wy * wx;
+            }
+    h3_gpu_tensor *i_in = own(test, h3_gpu_tensor_load(
+        test->gpu, i_input, i_count, H3_GPU_F32));
+    h3_gpu_tensor *i_out = own(test, h3_gpu_tensor_new(
+        test->gpu, i_out_count, H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin interpolate pinned");
+    gpu_ok(test, h3_gpu_interpolate(test->gpu, i_out, i_in, IC, IH, IW,
+                                    IHO, IWO), "interpolate pinned");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit interpolate pinned");
+    expect_close(i_out, i_ref, i_out_count, "interpolate values differ");
+
+    /* MPS A/B in one window: the custom f32 -> f32 path against the
+     * graph's f32 -> bf16 path (cross-dtype forces the graph). Both
+     * resample in f32; the comparison absorbs the bf16 storage
+     * rounding. */
+    h3_gpu_tensor *i_bf16 = own(test, h3_gpu_tensor_new(
+        test->gpu, i_out_count, H3_GPU_BF16));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin interpolate A/B");
+    gpu_ok(test, h3_gpu_interpolate(test->gpu, i_out, i_in, IC, IH, IW,
+                                    IHO, IWO), "interpolate A/B custom");
+    gpu_ok(test, h3_gpu_interpolate(test->gpu, i_bf16, i_in, IC, IH, IW,
+                                    IHO, IWO), "interpolate A/B graph");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit interpolate A/B");
+    float *custom_f32 = malloc(i_out_count * sizeof(*custom_f32));
+    uint16_t *graph_bits = malloc(i_out_count * sizeof(*graph_bits));
+    if (!custom_f32 || !graph_bits) die("host allocation failed");
+    gpu_ok(test, h3_gpu_tensor_read(i_out, custom_f32, i_out_count),
+           "interpolate A/B custom read");
+    gpu_ok(test, h3_gpu_tensor_read(i_bf16, graph_bits, i_out_count),
+           "interpolate A/B graph read");
+    for (size_t index = 0; index < i_out_count; index++) {
+        float graph = bf16_bits_to_f32(graph_bits[index]);
+        float custom = custom_f32[index];
+        if (fabsf(graph - custom) > 0.01f * fabsf(custom) + 0.001f)
+            die("interpolate custom vs graph differ");
+    }
+    free(g_input); free(g_weight); free(g_bias); free(g_ref); free(g_ref_f32);
+    free(b_input); free(b_weight); free(b_bias); free(b_in_bits);
+    free(b_wn_bits); free(b_bn_bits); free(b_out_bits);
+    free(i_input); free(i_ref); free(custom_f32); free(graph_bits);
+}
+
 /* K7 increment 5: the LUP temporal ops. Slice and pad are pure data
  * movement on [b, c, t, h, w] contiguous layout, so the f32 checks are
  * exact; the bf16 check writes raw bit patterns and compares raw bytes
@@ -657,11 +888,12 @@ int main(void) {
     test_audio_pack(&test);
     test_tensor_read_write(&test);
     test_interpolate(&test);
+    test_group_norm_interp(&test);
     test_temporal_ops(&test);
     test_gpu_lora(&test);
     for (size_t index = 0; index < test.count; index++)
         h3_gpu_tensor_free(test.owned[index]);
     h3_gpu_free(test.gpu);
-    puts("ok: GPU layout round-trips, interpolation, temporal ops, LoRA scaling, and host transfers match references");
+    puts("ok: GPU layout round-trips, interpolation, group norm, temporal ops, LoRA scaling, and host transfers match references");
     return 0;
 }
