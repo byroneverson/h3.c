@@ -1,6 +1,8 @@
 // Kernel-level test for the register-streaming simdgroup MMA linear
 // tiles in h3_shaders.metal: h3_linear_m32n256_f16 / h3_linear_m64n128_f16
-// and their bf16 twins h3_linear_m32n256_bf16 / h3_linear_m64n128_bf16.
+// and their bf16-emu twins h3_linear_m32n256_bf16_emu /
+// h3_linear_m64n128_bf16_emu (bf16 widened to f32; Apple7 has no
+// bf16 matrix unit — see the shader header naming rule).
 //
 // The production shader is compiled with a forced H3_GPU_FAMILY=8 macro
 // — the kernel code is family-agnostic and the macro only selects what
@@ -266,8 +268,8 @@ int main(void) {
         const tile_t tiles[] = {
             {"h3_linear_m64n128_f16", 64, 128, 0},
             {"h3_linear_m32n256_f16", 32, 256, 0},
-            {"h3_linear_m64n128_bf16", 64, 128, 1},
-            {"h3_linear_m32n256_bf16", 32, 256, 1},
+            {"h3_linear_m64n128_bf16_emu", 64, 128, 1},
+            {"h3_linear_m32n256_bf16_emu", 32, 256, 1},
         };
         // rows=128 keeps both tiles' grids exact (128 % 64 == 0,
         // 128 % 32 == 0) and the run fast; K=64 spans two K blocks;

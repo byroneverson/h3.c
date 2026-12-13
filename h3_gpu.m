@@ -789,9 +789,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // bf16 twin of the above (gate in h3_gpu_mma_linear_tile:
             // family 7 added 2026-12-09 with user approval — the kernel
             // code is family-agnostic and was measured on M1 Max via a
-            // forced family-8 compile).
-            [names addObject:@"h3_linear_m32n256_bf16"];
-            [names addObject:@"h3_linear_m64n128_bf16"];
+            // forced family-8 compile). The bf16 route is f32-emu
+            // (operands widen, hardware f32 MMAs): Apple7 has no bf16
+            // matrix unit; native bfloat MMA is family >= 9. Hence the
+            // _bf16_emu names (shader header naming rule).
+            [names addObject:@"h3_linear_m32n256_bf16_emu"];
+            [names addObject:@"h3_linear_m64n128_bf16_emu"];
         }
         if (family >= 7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -1875,12 +1878,14 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     // fall-through.
     if ((k % 32) != 0) return 0;
     if (k >= 4096 && (n % 256) == 0) {
-        *tile = f16 ? "h3_linear_m32n256_f16" : "h3_linear_m32n256_bf16";
+        *tile = f16 ? "h3_linear_m32n256_f16"
+              : "h3_linear_m32n256_bf16_emu";
         *tile_m = 32;
         *tile_n = 256;
         return 1;
     }
-    *tile = f16 ? "h3_linear_m64n128_f16" : "h3_linear_m64n128_bf16";
+    *tile = f16 ? "h3_linear_m64n128_f16"
+          : "h3_linear_m64n128_bf16_emu";
     *tile_m = 64;
     *tile_n = 128;
     return 1;

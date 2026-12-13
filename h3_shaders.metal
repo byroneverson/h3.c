@@ -2,8 +2,22 @@
 //   h3_<op>_<modifiers>_<dtype>          single dtype
 //   h3_<op>_<modifiers>_<src>_to_<dst>   two-dtype cast, output last
 //                                         (matches h3_cast_f32_to_bf16)
+//   h3_<op>_<modifiers>_<dtype>_emu      one dtype's semantics computed
+//                                         through f32 (h3_linear_m32n256_
+//                                         bf16_emu widens bf16 and runs
+//                                         hardware f32 MMAs — Apple7 has
+//                                         no bf16 matrix unit; native
+//                                         bfloat MMA is family >= 9).
+//                                         "emu" marks the semantics,
+//                                         not the math: f32 MMA is
+//                                         hardware. Native-bf16 kernels
+//                                         take plain _bf16. The sdpa
+//                                         flash family's older
+//                                         emu-as-modifier names
+//                                         (h3_sdpa_flash_emu_direct_bf16)
+//                                         are grandfathered.
 // Modifiers (tiled, nax, r128, morton, rows, groups, scalar, direct,
-// staged, emu, exact_simd, impl, ...) sit between the op and the
+// staged, exact_simd, impl, ...) sit between the op and the
 // dtype. Template type aliases (the `_t` suffix) are internal and
 // exempt; host-visible names are what h3_gpu_pipeline looks up.
 #include <metal_stdlib>
@@ -1160,9 +1174,11 @@ inline float h3_bf16_pick2(uint2 v, uint e) {
 
 // bf16 twin of h3_linear_tile above: identical loads (2-byte elements),
 // K blocks, and operand reuse; operands widen to fp32 and the MMAs are
-// fp32. The widen is a bit shift, and the products (8-bit mantissas)
-// and the accumulation are exact in fp32 — the cleanest numerics of
-// the two dtypes.
+// hardware fp32 — the bf16-emu route (Apple7 has no bf16 matrix unit;
+// native bfloat MMA corrupts below family 9), hence the _bf16_emu
+// kernel names. The widen is a bit shift, and the products (8-bit
+// mantissas) and the accumulation are exact in fp32 — the cleanest
+// numerics of the two dtypes.
 template <ushort TileM, ushort TileN>
 inline void h3_linear_tile_bf16(device const ushort *input,
                                  device const ushort *weight,
@@ -1260,8 +1276,8 @@ inline void h3_linear_tile_bf16(device const ushort *input,
         h3_linear_tile_bf16<tile_m, tile_n>(input, weight, bias, output, args, tg, sg, lane);   \
     }
 
-H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m32n256_bf16, 32, 256)
-H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
+H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m32n256_bf16_emu, 32, 256)
+H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16_emu, 64, 128)
 
 #endif /* H3_GPU_FAMILY 7..9 (bf16 tiles) */
 
@@ -1588,9 +1604,10 @@ inline ushort h3_f32_to_f16(float value) {
 // device-direct structure (Q^T staged per lane in threadgroup memory,
 // K read straight from device, V from the u16 V^T pre-pass, eight
 // simdgroups = 256 threads, one row pair per lane) but with E6's
-// hardware half x half MMA and f16 output. The bf16 twin runs fp32
-// FMA math (h3_bf16_* widen to float and h3_mma_acc<float> is not a
-// matrix unit) yet still beats the 128-thread staged f16 kernel below
+// hardware half x half MMA and f16 output. The bf16 twin runs the
+// bf16-emu route (h3_bf16_* widen to float and h3_mma_acc<float> is
+// hardware f32 MMA — Apple7 has no bf16 matrix unit) yet still beats
+// the 128-thread staged f16 kernel below
 // ~12k: eight warps and no K/V staging barrier in the tile chain are
 // worth more than the staged kernel's shared K/V traffic until the
 // sequence is long enough for that traffic to dominate. This variant
@@ -2666,8 +2683,9 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 // E8.2 (2026-12-11): the staged bf16 twin — the staged f16 kernel's
 // structure (128 threads, four simdgroups, 64 query rows as two 8-row
 // blocks per lane, K/V staged per 32-key tile in 17,408 B, two
-// barriers per tile) carrying the fp32 FMA math of the device-direct
-// bf16 kernel. bf16 has no matrix unit on Apple7, so there is nothing
+// barriers per tile) carrying the fp32-MMA math (the bf16-emu route)
+// of the device-direct bf16 kernel. bf16 has no matrix unit on Apple7,
+// so there is nothing
 // to gain from packed operands: h3_bf16_pair/h3_bf16_halves widen by
 // shifting the exponent into place, and the softmax runs fp32 with
 // exp2 (the host pre-multiplies the scale by log2(e) on the staged-V
@@ -2838,9 +2856,10 @@ kernel void h3_sdpa_flash_emu_staged_bf16(device const ushort *query [[buffer(0)
         // path. Mask the sequence tail; masked tokens never
         // contribute, whatever the staged buffers hold.
         bool seen[4];
-        // bf16 has no matrix unit on Apple7, so this kernel is fp32 FMA
-        // end to end (h3_bf16_* widen by shifting the exponent into
-        // place). The packed-half reductions E6.3 added exist to halve
+        // bf16 has no matrix unit on Apple7, so this kernel is fp32 MMA
+        // end to end — the bf16-emu route (h3_bf16_* widen by shifting
+        // the exponent into place). The packed-half reductions E6.3
+        // added exist to halve
         // the shuffle count feeding half x half MMA; there is no packed
         // operand here, so the softmax is plain fp32 — the same choice
         // the device-direct bf16 kernel makes, which keeps the two bf16
