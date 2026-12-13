@@ -277,14 +277,28 @@ int main(int argc, char **argv) {
 
     h3_gpu_stats stats;
     require(h3_gpu_get_stats(test.gpu, &stats), "cannot read Metal counters");
-    printf("Qwen dispatches: %llu MPS linear, %llu direct; %.2f MiB, "
-           "%llu submission\n",
+    const int family = h3_gpu_family(test.gpu);
+    printf("Qwen dispatches: %llu MMA linear, %llu MPS linear, %llu direct; "
+           "%.2f MiB, %llu submission\n",
+           (unsigned long long)stats.mma_linear_dispatches,
            (unsigned long long)stats.mps_linear_dispatches,
            (unsigned long long)stats.direct_dispatches,
            (double)stats.allocated_bytes / (1024.0 * 1024.0),
            (unsigned long long)stats.submissions);
-    require(stats.mps_linear_dispatches == 5,
-            "wide Qwen linears did not use cached MPSGraph");
+    // K7 increment 8: the MMA gate is universal over rows (family 7-9,
+    // bf16, K % 32 == 0), so all seven linears of this SEQUENCE=32
+    // layer — including the two N=64 KV projections — ride the MMA
+    // tiles. Below family 7 the old routing stands (five wide
+    // MPSGraph linears, the two KV projections on the 16x16 kernel).
+    if (family >= 7 && family <= 9) {
+        require(stats.mma_linear_dispatches == 7 &&
+                    stats.mps_linear_dispatches == 0 &&
+                    stats.direct_dispatches == 0,
+                "Qwen linears did not all ride the universal MMA path");
+    } else {
+        require(stats.mps_linear_dispatches == 5,
+                "wide Qwen linears did not use cached MPSGraph");
+    }
     require(stats.submissions == 1,
             "Qwen layer used more than one command submission");
     cleanup(&test);

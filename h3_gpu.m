@@ -1835,14 +1835,16 @@ static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
 // kernels are family-agnostic simdgroup code, the f16 pair measured on
 // M1 Max via a forced family-8 compile; below 9 the f16 DiT's linears
 // were falling back to MPSGraph while bf16's rode the MMA tiles).
-// rows >= 4096 (the measured regime), K % 32 == 0, N % TileN == 0;
-// tile pick m32n256 for K >= 4096 with
-// N % 256 == 0, else m64n128. H3_DISABLE_MMA_LINEAR opts out. Shared
-// with the un-fused MLP paths so both routes agree on what "MMA
-// territory" means.
+// K7 increment 8: universal over rows and N (K must still be % 32 —
+// the register-stream K-block layout; K % 32 != 0 keeps its older
+// fall-through). N tails are handled by clamped weight-row pointers
+// plus the store guard, so the tile pick is a pure perf preference:
+// m32n256 for K >= 4096 with N % 256 == 0, else m64n128.
+// H3_DISABLE_MMA_LINEAR opts out. Shared with the un-fused MLP paths
+// so both routes agree on what "MMA territory" means.
 //
-// Row tails: any rows >= 4096 passes — the kernels read input rows up
-// to align64(rows) unconditionally and their store guard (args.rows)
+// Row tails: any rows passes — the kernels read input rows up to
+// align64(rows) unconditionally and their store guard (args.rows)
 // keeps writes inside the caller's exact-sized output, the same
 // contract splash's DenseLinear runs under (paddedRows in
 // DenseLinear.cpp). h3_gpu_linear supplies the padded input capacity
@@ -1864,20 +1866,24 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     if (!f16 && !bf16) return 0;
     const int family = gpu.gpuFamily;
     if (family < 7 || family > 9) return 0;
-    if (rows < 4096 || (k % 32) != 0) return 0;
+    // rows == 0 would dispatch zero threadgroups anyway; decline so
+    // the shape keeps its previous fall-through behavior.
+    if (rows == 0) return 0;
+    // K % 32: the register-stream layout consumes K in 32-column
+    // blocks; a remainder would read past each row. Not a production
+    // shape (every model dim here is % 256); those keep the older
+    // fall-through.
+    if ((k % 32) != 0) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16" : "h3_linear_m32n256_bf16";
         *tile_m = 32;
         *tile_n = 256;
         return 1;
     }
-    if ((n % 128) == 0) {
-        *tile = f16 ? "h3_linear_m64n128_f16" : "h3_linear_m64n128_bf16";
-        *tile_m = 64;
-        *tile_n = 128;
-        return 1;
-    }
-    return 0;
+    *tile = f16 ? "h3_linear_m64n128_f16" : "h3_linear_m64n128_bf16";
+    *tile_m = 64;
+    *tile_n = 128;
+    return 1;
 }
 
 int h3_gpu_linear(h3_gpu *opaque,
@@ -2002,12 +2008,14 @@ skip_tensor_ops:
         return 1;
     }
 skip_tiled:
-    // Register-streaming simdgroup MMA dense linear (Apple7/8 F16,
-    // Apple7-9 BF16; kernels and measured rates in h3_shaders.metal).
-    // The gate and tile pick live in h3_gpu_mma_linear_tile so the
-    // un-fused MLP path agrees with this dispatch on what "MMA
-    // territory" means; everything that does not pass falls through to
-    // MPSGraph. H3_DISABLE_MMA_LINEAR opts out for A/B runs.
+    // Register-streaming simdgroup MMA dense linear (Apple7-9 F16 and
+    // BF16; kernels and measured rates in h3_shaders.metal). Universal
+    // over rows and N since K7 increment 8 (K still % 32). The gate
+    // and tile pick live in h3_gpu_mma_linear_tile so the un-fused
+    // MLP path agrees with this dispatch on what "MMA territory"
+    // means; only f32, K % 32 != 0, families outside 7-9, and
+    // H3_DISABLE_MMA_LINEAR (A/B runs) fall through to the 16x16
+    // kernels / MPSGraph.
     {
         const char *tile_name = NULL;
         uint32_t tile_m = 0, tile_n = 0;
@@ -2068,11 +2076,12 @@ skip_tiled:
                 [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
                 [encoder setBytes:&args length:sizeof(args) atIndex:4];
                 // Both wide tiles run 8 simdgroups (256 threads). The
-                // row grid covers the tail tile; for rows % tile_m == 0
-                // it is identical to rows / tile_m.
+                // grid covers both tail tiles (K7 increment 8: N tails
+                // mask inside the kernel); for rows % tile_m == 0 and
+                // N % tile_n == 0 it is identical to exact division.
                 [encoder dispatchThreadgroups:
                         MTLSizeMake((rows + tile_m - 1) / tile_m,
-                                    output_dim / tile_n, 1)
+                                    (output_dim + tile_n - 1) / tile_n, 1)
                              threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
                 [encoder endEncoding];
             }

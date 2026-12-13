@@ -1,5 +1,5 @@
 // Register-streaming simdgroup MMA dense linear dispatch test (the
-// Apple7/8 F16 and Apple8/9 BF16 paths in h3_gpu_linear).
+// Apple7-9 F16 and BF16 paths in h3_gpu_linear).
 //
 // Synthetic shapes at the dispatch gate that hit both tiles:
 // rows=4096, K=32, N=128 -> m64n128 (checked against a CPU fp32
@@ -7,8 +7,8 @@
 // MPSGraph via the H3_DISABLE_MMA_LINEAR toggle). All input values are
 // exact in the element dtype (small integer multiples of powers of
 // two); the CPU reference accumulates in fp32. On gated machines the
-// test also asserts the MMA dispatch counter actually advanced (F16:
-// family 7-8, BF16: family 8-9); elsewhere the gate correctly falls
+// test also asserts the MMA dispatch counter actually advanced (F16
+// and BF16: family 7-9); elsewhere the gate correctly falls
 // through to MPSGraph/the naive shader, the output checks still hold,
 // and the counter assertions are skipped. No fixture needed — runs
 // unconditionally under make test.
@@ -159,7 +159,7 @@ static void test_mma_linear(h3_gpu *gpu) {
         printf("mma m64n128 (4096x32x128, bias): max abs %.4g vs CPU fp32\n",
                worst);
         require(worst < 0.02, "mma m64n128 output exceeds f16 rounding bound");
-        if (family >= 7 && family <= 8) {
+        if (family >= 7 && family <= 9) {
             require(h3_gpu_get_stats(gpu, &after),
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches ==
@@ -228,7 +228,7 @@ static void test_mma_linear(h3_gpu *gpu) {
                "(scale %.4g)\n", worst, scale);
         require(worst <= 0.01 * (scale > 1.0 ? scale : 1.0),
                 "mma m32n256 output diverges from MPSGraph");
-        if (family >= 7 && family <= 8) {
+        if (family >= 7 && family <= 9) {
             require(h3_gpu_get_stats(gpu, &after),
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches ==
@@ -400,7 +400,7 @@ static void test_linear_bf16(h3_gpu *gpu) {
 //          bf16 output) and against the graph-forced run.
 //   prod   4096x5376x14336x5376 — m32n256 region; split-vs-graph
 //          agreement only (a CPU reference at this size is too slow).
-// On f16-gated machines (family 7-8) the default call advances the MMA
+// On f16-gated machines (family 7-9) the default call advances the MMA
 // counter by 2 per MLP; everywhere else (and with H3_DISABLE_MMA_LINEAR)
 // both calls take the graph and the counter must not advance. Exact
 // small-integer data keeps the matmul parts exact in fp32; only the
@@ -408,7 +408,7 @@ static void test_linear_bf16(h3_gpu *gpu) {
 // a few percent of the output scale, not exactness.
 static void test_mlp_split_f16(h3_gpu *gpu) {
     const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 8;
+    const int gated = family >= 7 && family <= 9;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
 
@@ -853,12 +853,12 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
 //          graph-forced run.
 //   prod   4096x7168x5376 no bias — the production attn-out shape
 //          (m32n256 region); split-vs-graph only.
-// On f16-gated machines (family 7-8) the default call advances the MMA
+// On f16-gated machines (family 7-9) the default call advances the MMA
 // counter by 1; everywhere else (and with H3_DISABLE_MMA_LINEAR) the
 // graph runs and the counter must not advance.
 static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
     const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 8;
+    const int gated = family >= 7 && family <= 9;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
 
@@ -1047,9 +1047,10 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
     }
 }
 
-// Row-tail coverage (splash's paddedRows contract): any rows >= 4096
-// passes the MMA gate; the kernels read input up to align64(rows) and
-// their store guard keeps writes inside the exact-sized output. The
+// Row-tail coverage (splash's paddedRows contract): any rows passes
+// the MMA gate (universal since K7 increment 8); the kernels read
+// input up to align64(rows) and their store guard keeps writes inside
+// the exact-sized output. The
 // host supplies the padded capacity — a cached zero-tailed scratch
 // copy for exact-sized caller tensors, pre-padded internal MLP
 // scratch. Four cases:
@@ -1063,7 +1064,7 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
 // take the MMA path rather than silently falling back.
 static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
     const int family = h3_gpu_family(gpu);
-    const int f16_gated = family >= 7 && family <= 8;
+    const int f16_gated = family >= 7 && family <= 9;
     const int bf16_gated = family >= 7 && family <= 9;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
@@ -1350,6 +1351,265 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
     }
 }
 
+// K7 increment 8: the universal-gate contract. The MMA tiles are the
+// universal linear kernel (family 7-9, f16/bf16, K % 32 == 0, any
+// rows/N), so shapes the old gate rejected (rows < 4096, N % tile_n
+// remainder) ride the MMA path natively. Three dispatch-level cases:
+//   U1  bf16 m32n256  513x4096x256 bias — off-gate rows plus the
+//       row-tail pad blit (align64(513) = 576), vs MPSGraph through
+//       the H3_DISABLE_MMA_LINEAR toggle; MMA counter +1.
+//   U2  bf16 m64n128  129x64x100 bias — N tail (100 = 128 - 28:
+//       clamped weight rows feed only outputs the store guard drops)
+//       plus a row-tail blit, vs the CPU fp32 reference; exact on
+//       small-integer data; MMA counter +1.
+//   U3  16x16 kernel  64x33x128 bias — K % 32 == 1 declines the gate;
+//       K < 256 skips MPS, so the shape falls through to the 16x16
+//       direct kernel; direct counter +1, MMA/MPS must not advance.
+// Output checks hold on every family; the U1/U2 counter checks
+// require the gate (family 7-9). Each case reads its own stats
+// snapshot so the assertions stay self-contained. No fixture needed —
+// runs unconditionally under make test.
+static void test_mma_linear_universal(h3_gpu *gpu) {
+    const int family = h3_gpu_family(gpu);
+    const int gated = family >= 7 && family <= 9;
+    h3_gpu_stats before, after;
+
+    // ---- U1: off-gate rows, m32n256 pick (K >= 4096, N % 256 == 0) ----
+    {
+        const uint32_t rows = 513, k = 4096, n = 256;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+        uint16_t *bias = malloc((size_t)n * sizeof(*bias));
+        uint16_t *graph_out = malloc((size_t)rows * n * sizeof(*graph_out));
+        uint16_t *mma_out = malloc((size_t)rows * n * sizeof(*mma_out));
+        require(input && weight && bias && graph_out && mma_out,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 11 + c * 7) % 19)) - 9) * 0.0625f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                weight[c * k + k2] = f32_to_bf16(
+                    (float)(((int)((c * 13 + k2 * 5) % 23)) - 11) *
+                    0.03125f);
+        for (size_t c = 0; c < n; c++)
+            bias[c] = f32_to_bf16(
+                (float)(((int)((c * 3) % 7)) - 3) * 0.0625f);
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_weight =
+            h3_gpu_tensor_load(gpu, weight, (size_t)n * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_bias =
+            h3_gpu_tensor_load(gpu, bias, n, H3_GPU_BF16);
+        h3_gpu_tensor *t_graph =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        h3_gpu_tensor *t_mma =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_weight && t_bias && t_graph && t_mma,
+                "tensor allocation failed");
+        require(h3_gpu_get_stats(gpu, &before),
+                "cannot read Metal statistics");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        putenv("H3_DISABLE_MMA_LINEAR=1");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_graph, t_input, t_weight,
+                                       t_bias, rows, k, n),
+                    "MPS linear universal U1 reference");
+        unsetenv("H3_DISABLE_MMA_LINEAR");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_graph, graph_out, (size_t)rows * n),
+                "read failed");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_mma, t_input, t_weight,
+                                       t_bias, rows, k, n),
+                    "mma linear universal U1");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_mma, mma_out, (size_t)rows * n),
+                "read failed");
+        double worst = 0.0, scale = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double want = bf16_to_f32(graph_out[i]);
+            if (!isfinite(bf16_to_f32(mma_out[i])))
+                fail("bf16 off-gate rows produced non-finite output");
+            const double delta = fabs(bf16_to_f32(mma_out[i]) - want);
+            if (delta > worst) worst = delta;
+            if (fabs(want) > scale) scale = fabs(want);
+        }
+        printf("mma bf16 off-gate rows (513x4096x256, bias): max abs %.4g "
+               "vs MPSGraph (scale %.4g)\n", worst, scale);
+        require(worst <= 0.01 * (scale > 1.0 ? scale : 1.0),
+                "bf16 off-gate rows diverge from MPSGraph");
+        if (gated) {
+            require(h3_gpu_get_stats(gpu, &after),
+                    "cannot read Metal statistics");
+            require(after.mma_linear_dispatches ==
+                        before.mma_linear_dispatches + 1,
+                    "off-gate rows did not take the MMA dispatch path");
+        }
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_weight);
+        h3_gpu_tensor_free(t_bias);
+        h3_gpu_tensor_free(t_graph);
+        h3_gpu_tensor_free(t_mma);
+        free(input); free(weight); free(bias);
+        free(graph_out); free(mma_out);
+    }
+
+    // ---- U2: N tail + row tail, m64n128, vs CPU fp32 ----
+    {
+        const uint32_t rows = 129, k = 64, n = 100;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+        uint16_t *bias = malloc((size_t)n * sizeof(*bias));
+        uint16_t *reference = malloc((size_t)rows * n * sizeof(*reference));
+        uint16_t *got = malloc((size_t)rows * n * sizeof(*got));
+        require(input && weight && bias && reference && got,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                weight[c * k + k2] = f32_to_bf16(
+                    (float)(((int)((c * 5 + k2 * 11) % 13)) - 6) *
+                    0.03125f);
+        for (size_t c = 0; c < n; c++)
+            bias[c] = f32_to_bf16(
+                (float)(((int)((c * 3) % 7)) - 3) * 0.0625f);
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < n; c++) {
+                float sum = bf16_to_f32(bias[c]);
+                for (size_t k2 = 0; k2 < k; k2++)
+                    sum += bf16_to_f32(input[r * k + k2]) *
+                           bf16_to_f32(weight[c * k + k2]);
+                reference[r * n + c] = f32_to_bf16(sum);
+            }
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_weight =
+            h3_gpu_tensor_load(gpu, weight, (size_t)n * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_bias =
+            h3_gpu_tensor_load(gpu, bias, n, H3_GPU_BF16);
+        h3_gpu_tensor *t_output =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_weight && t_bias && t_output,
+                "tensor allocation failed");
+        require(h3_gpu_get_stats(gpu, &before),
+                "cannot read Metal statistics");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_output, t_input, t_weight,
+                                       t_bias, rows, k, n),
+                    "mma linear universal U2");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_output, got, (size_t)rows * n),
+                "read failed");
+        double worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double g = bf16_to_f32(got[i]);
+            if (!isfinite(g))
+                fail("bf16 N-tail rows produced non-finite output");
+            const double delta = fabs(g - bf16_to_f32(reference[i]));
+            if (delta > worst) worst = delta;
+        }
+        printf("mma bf16 N tail (129x64x100, bias): max abs %.4g vs CPU fp32\n",
+               worst);
+        // Small-integer data: every product and partial sum is exact
+        // in fp32, so the kernel must match the reference bit for bit.
+        require(worst == 0.0, "bf16 N-tail rows diverge from the CPU reference");
+        if (gated) {
+            require(h3_gpu_get_stats(gpu, &after),
+                    "cannot read Metal statistics");
+            require(after.mma_linear_dispatches ==
+                        before.mma_linear_dispatches + 1,
+                    "N-tail rows did not take the MMA dispatch path");
+        }
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_weight);
+        h3_gpu_tensor_free(t_bias);
+        h3_gpu_tensor_free(t_output);
+        free(input); free(weight); free(bias); free(reference); free(got);
+    }
+
+    // ---- U3: K % 32 != 0 declines the gate -> 16x16 direct ----
+    {
+        const uint32_t rows = 64, k = 33, n = 128;
+        uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+        uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
+        uint16_t *bias = malloc((size_t)n * sizeof(*bias));
+        uint16_t *reference = malloc((size_t)rows * n * sizeof(*reference));
+        uint16_t *got = malloc((size_t)rows * n * sizeof(*got));
+        require(input && weight && bias && reference && got,
+                "host allocation failed");
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < k; c++)
+                input[r * k + c] = f32_to_bf16(
+                    (float)(((int)((r * 7 + c * 3) % 17)) - 8) * 0.0625f);
+        for (size_t c = 0; c < n; c++)
+            for (size_t k2 = 0; k2 < k; k2++)
+                weight[c * k + k2] = f32_to_bf16(
+                    (float)(((int)((c * 5 + k2 * 11) % 13)) - 6) *
+                    0.03125f);
+        for (size_t c = 0; c < n; c++)
+            bias[c] = f32_to_bf16(
+                (float)(((int)((c * 3) % 7)) - 3) * 0.0625f);
+        for (size_t r = 0; r < rows; r++)
+            for (size_t c = 0; c < n; c++) {
+                float sum = bf16_to_f32(bias[c]);
+                for (size_t k2 = 0; k2 < k; k2++)
+                    sum += bf16_to_f32(input[r * k + k2]) *
+                           bf16_to_f32(weight[c * k + k2]);
+                reference[r * n + c] = f32_to_bf16(sum);
+            }
+        h3_gpu_tensor *t_input =
+            h3_gpu_tensor_load(gpu, input, (size_t)rows * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_weight =
+            h3_gpu_tensor_load(gpu, weight, (size_t)n * k, H3_GPU_BF16);
+        h3_gpu_tensor *t_bias =
+            h3_gpu_tensor_load(gpu, bias, n, H3_GPU_BF16);
+        h3_gpu_tensor *t_output =
+            h3_gpu_tensor_new(gpu, (size_t)rows * n, H3_GPU_BF16);
+        require(t_input && t_weight && t_bias && t_output,
+                "tensor allocation failed");
+        require(h3_gpu_get_stats(gpu, &before),
+                "cannot read Metal statistics");
+        require(h3_gpu_begin(gpu), "begin command stream failed");
+        require_gpu(gpu, h3_gpu_linear(gpu, t_output, t_input, t_weight,
+                                       t_bias, rows, k, n),
+                    "16x16 linear universal U3");
+        require(h3_gpu_submit(gpu), "submit failed");
+        require(h3_gpu_tensor_read(t_output, got, (size_t)rows * n),
+                "read failed");
+        double worst = 0.0;
+        for (size_t i = 0; i < (size_t)rows * n; i++) {
+            const double g = bf16_to_f32(got[i]);
+            if (!isfinite(g))
+                fail("16x16 K%32!=0 rows produced non-finite output");
+            const double delta = fabs(g - bf16_to_f32(reference[i]));
+            if (delta > worst) worst = delta;
+        }
+        printf("16x16 K%%32!=0 fall-through (64x33x128, bias): max abs %.4g "
+               "vs CPU fp32\n", worst);
+        require(worst == 0.0,
+                "16x16 K%32!=0 rows diverge from the CPU reference");
+        // Family-independent: the gate declines K % 32 != 0 everywhere,
+        // so the shape must ride the 16x16 direct kernel on any family.
+        require(h3_gpu_get_stats(gpu, &after),
+                "cannot read Metal statistics");
+        require(after.direct_dispatches == before.direct_dispatches + 1 &&
+                    after.mma_linear_dispatches ==
+                        before.mma_linear_dispatches &&
+                    after.mps_linear_dispatches ==
+                        before.mps_linear_dispatches,
+                "K%32!=0 shape did not take the 16x16 fall-through path");
+        h3_gpu_tensor_free(t_input);
+        h3_gpu_tensor_free(t_weight);
+        h3_gpu_tensor_free(t_bias);
+        h3_gpu_tensor_free(t_output);
+        free(input); free(weight); free(bias); free(reference); free(got);
+    }
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
@@ -1363,9 +1623,11 @@ int main(void) {
     test_mlp_split_bf16(gpu);
     test_linear_split_scale_64_f16(gpu);
     test_mma_linear_unaligned_rows(gpu);
+    test_mma_linear_universal(gpu);
     h3_gpu_free(gpu);
     puts("ok: simdgroup MMA F16/BF16 linear and the un-fused f16/bf16 MLPs "
          "and scale-64 linear match references at both tiles, including "
-         "unaligned row tails");
+         "unaligned row tails and the universal off-gate / N-tail / K%32!=0 "
+         "routing contract");
     return 0;
 }

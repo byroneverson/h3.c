@@ -949,20 +949,24 @@ kernel void h3_linear_f16(device const half *input [[buffer(0)]],
 // formulation (A = weights, B = input^T), fp32 accumulation, fused
 // bias, row-guarded store.
 //
-// f16 kernels (family 7-8): half x half MMAs. On M1 Max this runs
+// f16 kernels (family 7-9): half x half MMAs. On M1 Max this runs
 // +41-43% over MPSGraph on the deep-K FC2 shape, ahead on every
 // production shape including the f16 cliff shape, and deterministically
 // (no kernel-selection cliff or slow pick); -2.3 to -2.6% behind
 // MPSGraph on QKV/FC1.
 //
-// bf16 kernels (family 8-9): bf16 operands widen to fp32 by bit shift
+// bf16 kernels (family 7-9): bf16 operands widen to fp32 by bit shift
 // (exact), fp32 MMAs. Same structure and shape gates as the f16 pair.
 //
-// Host gate (h3_gpu_linear): rows >= 4096, rows % 64 == 0,
-// K % 32 == 0, N % TileN == 0. The rows gate keeps every load inside
-// the input buffer — the largest row any tile reads is
-// fn_max + 8*(FM-1) + 1 = TileM - 1 past its base — so no input
-// padding is required.
+// Host gate (h3_gpu_linear): universal over rows and N since K7
+// increment 8. K must still be a multiple of 32 (the register-stream
+// K-block layout); K % 32 != 0 shapes keep the older fall-through.
+// Row tails ride the align64 pad-scratch contract
+// (h3_gpu_mma_padded_elements): the largest row any tile reads is
+// fn_max + 8*(FM-1) + 1 = TileM - 1 past its base, inside the padded
+// input. N tails clamp the weight-row pointers to the last valid row
+// — what they feed reaches only outputs the store guard drops — and
+// the store guard covers both args.rows and N.
 // =====================================================================
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 
@@ -1040,7 +1044,17 @@ inline void h3_linear_tile(device const half *input,
     const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
     const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
     device const half *x = input + (ulong)row0 * K + 4 * fm;
-    device const half *w = weight + (ulong)col0 * K + 4 * fn;
+    // N tail: weight rows at or past N clamp to the last valid row;
+    // what they feed only reaches outputs the store guard drops
+    // (n >= N), so the K loop needs no per-load mask. Hoisted out of
+    // the loop (loop-invariant); for N % TileN == 0 the clamp never
+    // fires and the addresses are identical to the unclamped form.
+    device const half *wip[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint wrow = col0 + 8 * i;
+        wip[i] = weight + (ulong)(wrow < N ? wrow : N - 1) * K + 4 * fn;
+    }
 
     float2 acc[FN][FM];
 #pragma unroll
@@ -1060,7 +1074,7 @@ inline void h3_linear_tile(device const half *input,
                     x + (ulong)(8 * j + e) * K + k);
 #pragma unroll
         for (uint i = 0; i < FN; ++i)
-            wv[i] = *reinterpret_cast<device const uint4 *>(w + (ulong)(8 * i) * K + k);
+            wv[i] = *reinterpret_cast<device const uint4 *>(wip[i] + k);
 #pragma unroll
         for (uint s = 0; s < 4; ++s) {
             vec<half, 2> b[FM];
@@ -1082,6 +1096,7 @@ inline void h3_linear_tile(device const half *input,
 #pragma unroll
     for (uint i = 0; i < FN; ++i) {
         const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
         const float b = args.has_bias ? float(bias[n]) : 0.0f;
 #pragma unroll
         for (uint j = 0; j < FM; ++j)
@@ -1159,7 +1174,17 @@ inline void h3_linear_tile_bf16(device const ushort *input,
     const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
     const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
     device const ushort *x = input + (ulong)row0 * K + 4 * fm;
-    device const ushort *w = weight + (ulong)col0 * K + 4 * fn;
+    // N tail: weight rows at or past N clamp to the last valid row;
+    // what they feed only reaches outputs the store guard drops
+    // (n >= N), so the K loop needs no per-load mask. Hoisted out of
+    // the loop (loop-invariant); for N % TileN == 0 the clamp never
+    // fires and the addresses are identical to the unclamped form.
+    device const ushort *wip[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint wrow = col0 + 8 * i;
+        wip[i] = weight + (ulong)(wrow < N ? wrow : N - 1) * K + 4 * fn;
+    }
 
     float2 acc[FN][FM];
 #pragma unroll
@@ -1179,7 +1204,7 @@ inline void h3_linear_tile_bf16(device const ushort *input,
                     x + (ulong)(8 * j + e) * K + k);
 #pragma unroll
         for (uint i = 0; i < FN; ++i)
-            wv[i] = *reinterpret_cast<device const uint4 *>(w + (ulong)(8 * i) * K + k);
+            wv[i] = *reinterpret_cast<device const uint4 *>(wip[i] + k);
 #pragma unroll
         for (uint s = 0; s < 4; ++s) {
             vec<float, 2> b[FM];
@@ -1201,6 +1226,7 @@ inline void h3_linear_tile_bf16(device const ushort *input,
 #pragma unroll
     for (uint i = 0; i < FN; ++i) {
         const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
         const float b = args.has_bias ? h3_bf16_to_f32(bias[n]) : 0.0f;
 #pragma unroll
         for (uint j = 0; j < FM; ++j)

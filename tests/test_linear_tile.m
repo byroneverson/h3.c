@@ -5,19 +5,22 @@
 // The production shader is compiled with a forced H3_GPU_FAMILY=8 macro
 // — the kernel code is family-agnostic and the macro only selects what
 // compiles — so all four tiles are verified on any machine, including
-// ones where the host dispatch gates (F16: family 7-8, BF16: family
-// 7-9) would never fire. This is the piece tests/test_mma_linear.c
-// cannot do off-gate: it checks the kernels themselves, not the
-// dispatch.
+// ones where the host dispatch (family 7-9 for both dtypes) would
+// never fire. This is the piece tests/test_mma_linear.c cannot do
+// off-gate: it checks the kernels themselves, not the dispatch.
 //
 // All values are exact in the element dtype (small integer multiples of
 // powers of two), so every product and partial sum is exact in fp32
 // regardless of accumulation order; the CPU reference rounds to the
 // output dtype with the same round-to-nearest-even the shader uses, so
 // the kernel output must match it to within a hair. Grid geometry
-// mirrors h3_gpu_linear: threadgroups (rows/tile_m, N/tile_n), 256
-// threads (8 simdgroups). No fixture needed — runs unconditionally
-// under make test.
+// mirrors h3_gpu_linear: threadgroups (ceil(rows/tile_m),
+// ceil(N/tile_n)), 256 threads (8 simdgroups). The tail shapes cover
+// the K7 increment 8 universal contract: row tails (zero-padded input
+// buffer, mirroring the host pad-scratch capacity) and N % tile_n
+// remainders (clamped weight rows + store guard); K stays a multiple
+// of 32, the kernels' block layout. No fixture needed — runs
+// unconditionally under make test.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -143,7 +146,13 @@ static void check_tile(id<MTLDevice> device, id<MTLLibrary> library,
         exit(1);
     }
 
-    uint16_t *input = malloc((size_t)rows * k * sizeof(*input));
+    // Row-tail contract (mirrors h3_gpu_linear's pad-scratch): the
+    // kernels read input rows up to align64(rows), so the input
+    // buffer carries zeroed padding to that capacity. The tail rows'
+    // outputs die in the store guard; the zeros keep the run
+    // deterministic.
+    const uint32_t in_rows = (rows + 63u) & ~63u;
+    uint16_t *input = calloc((size_t)in_rows * k, sizeof(*input));
     uint16_t *weight = malloc((size_t)n * k * sizeof(*weight));
     uint16_t *bias = malloc((size_t)n * sizeof(*bias));
     uint16_t *reference = malloc((size_t)rows * n * sizeof(*reference));
@@ -175,7 +184,7 @@ static void check_tile(id<MTLDevice> device, id<MTLLibrary> library,
         }
 
     id<MTLBuffer> input_buffer =
-        [device newBufferWithBytes:input length:(size_t)rows * k * 2
+        [device newBufferWithBytes:input length:(size_t)in_rows * k * 2
                           options:MTLResourceStorageModeShared];
     id<MTLBuffer> weight_buffer =
         [device newBufferWithBytes:weight length:(size_t)n * k * 2
@@ -201,8 +210,9 @@ static void check_tile(id<MTLDevice> device, id<MTLLibrary> library,
         [encoder setBuffer:bias_buffer offset:0 atIndex:2];
         [encoder setBuffer:output_buffer offset:0 atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
-        [encoder dispatchThreadgroups:MTLSizeMake(rows / tile->tile_m,
-                                                  n / tile->tile_n, 1)
+        [encoder dispatchThreadgroups:
+            MTLSizeMake((rows + tile->tile_m - 1) / tile->tile_m,
+                        (n + tile->tile_n - 1) / tile->tile_n, 1)
                         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder endEncoding];
         [command commit];
@@ -264,8 +274,27 @@ int main(void) {
         // N equals the tile width, the smallest grid that fits it.
         for (size_t i = 0; i < sizeof(tiles) / sizeof(tiles[0]); i++)
             check_tile(device, library, &tiles[i], 128, 64, tiles[i].tile_n);
+
+        // K7 increment 8: the universal tail shapes — row tails
+        // (padded input buffer) and N % tile_n remainders (clamped
+        // weight rows + store guard), alone and combined. K stays
+        // % 32 (the kernels' block layout). N = tile_n + n_extra.
+        const struct {
+            uint32_t rows;
+            uint32_t k;
+            uint32_t n_extra;
+        } tails[] = {
+            {65, 32, 0},   // row tail only
+            {1, 32, 0},    // minimal rows
+            {64, 64, 37},  // N tail only
+            {33, 96, 13},  // row + N tails at once
+        };
+        for (size_t i = 0; i < sizeof(tiles) / sizeof(tiles[0]); i++)
+            for (size_t t = 0; t < sizeof(tails) / sizeof(tails[0]); t++)
+                check_tile(device, library, &tiles[i], tails[t].rows,
+                           tails[t].k, tiles[i].tile_n + tails[t].n_extra);
         puts("ok: simdgroup MMA linear tiles match the CPU reference at both "
-             "tiles and both dtypes");
+             "tiles and both dtypes, including row and N tails");
     }
     return 0;
 }

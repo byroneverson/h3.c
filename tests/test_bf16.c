@@ -1700,14 +1700,32 @@ int main(int argc, char **argv) {
     require(fused_mlp_rel < 1e-2,
             "fused BF16 MLP exceeds MLX error bound");
     require(block_rel < 1e-2, "BF16 block exceeds MLX error bound");
-    printf("BF16 dispatches: %llu MPS linear, %llu MPS SDPA, %llu direct; "
-           "%.2f MiB allocated\n",
+    printf("BF16 dispatches: %llu MMA linear, %llu MPS linear, %llu MPS "
+           "SDPA, %llu direct; %.2f MiB allocated\n",
+           (unsigned long long)stats.mma_linear_dispatches,
            (unsigned long long)stats.mps_linear_dispatches,
            (unsigned long long)stats.mps_sdpa_dispatches,
            (unsigned long long)stats.direct_dispatches,
            (double)stats.allocated_bytes / (1024.0 * 1024.0));
-    require(stats.mps_linear_dispatches == 6,
-            "wide BF16 linears did not use the cached MPSGraph path");
+    // K7 increment 8: the MMA gate is universal over rows (family 7-9,
+    // bf16, K % 32 == 0). Cumulative across the whole run: the block
+    // test's nine standalone linears plus the fused MLP's two split
+    // FCs ride the MMA tiles (11); the fused MLP no longer takes the
+    // graph at SEQUENCE=32. Unchanged direct dispatches: the two f32
+    // patch linears (gate declines f32) and the token-reduction head
+    // (K=4, K % 32 != 0). Below family 7 the old routing stands
+    // (six MPS linear dispatches: four wide linears plus the fused
+    // MLP graph counting two).
+    const int family = h3_gpu_family(test.gpu);
+    if (family >= 7 && family <= 9) {
+        require(stats.mma_linear_dispatches == 11 &&
+                    stats.mps_linear_dispatches == 0 &&
+                    stats.direct_dispatches == 3,
+                "BF16 block linears did not ride the universal MMA path");
+    } else {
+        require(stats.mps_linear_dispatches == 6,
+                "wide BF16 linears did not use the cached MPSGraph path");
+    }
     require(stats.mps_sdpa_dispatches == 2, "BF16 SDPA counter mismatch");
     require(stats.submissions == setup_stats.submissions + 2,
             "split block did not use two command submissions");
