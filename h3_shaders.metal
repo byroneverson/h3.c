@@ -1,3 +1,11 @@
+// Kernel naming convention: the dtype goes last.
+//   h3_<op>_<modifiers>_<dtype>          single dtype
+//   h3_<op>_<modifiers>_<src>_to_<dst>   two-dtype cast, output last
+//                                         (matches h3_cast_f32_to_bf16)
+// Modifiers (tiled, nax, r128, morton, rows, groups, scalar, direct,
+// staged, emu, exact_simd, impl, ...) sit between the op and the
+// dtype. Template type aliases (the `_t` suffix) are internal and
+// exempt; host-visible names are what h3_gpu_pipeline looks up.
 #include <metal_stdlib>
 #ifdef H3_METAL_HAS_TENSOR
 #include <metal_tensor>
