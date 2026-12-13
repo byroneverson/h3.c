@@ -1281,6 +1281,120 @@ H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16_emu, 64, 128)
 
 #endif /* H3_GPU_FAMILY 7..9 (bf16 tiles) */
 
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+
+// f32 twin of h3_linear_tile_bf16: identical lane map, K blocks, and
+// operand reuse. Elements are 4 bytes, so each packed load doubles:
+// the former uint2/uint4 become float4 pairs (same element counts per
+// lane — 8 input and 8 weight elements per K block). There is no widen
+// step (the operands are already fp32) and the MMAs are the same
+// h3_mma_acc<float> the bf16 path uses, so the MMA pipe does identical
+// work; the cost is doubled operand registers (32+32 vs 16+16 per lane
+// per K block) — whether the fp32 MMA pipe or the extra registers bind
+// first is the measured question (K7 increment 9).
+template <ushort TileM, ushort TileN>
+inline void h3_linear_tile_f32(device const float *input,
+                               device const float *weight,
+                               device const float *bias,
+                               device float *output,
+                               constant linear_args &args,
+                               uint2 tg, uint sg, uint lane) {
+    const uint K = args.input_dim;
+    const uint N = args.output_dim;
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 4;
+    constexpr uint SGN = TileN / (FN * 8);
+    static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
+    device const float *x = input + (ulong)row0 * K + 4 * fm;
+    // N tail: weight rows at or past N clamp to the last valid row;
+    // what they feed only reaches outputs the store guard drops
+    // (n >= N), so the K loop needs no per-load mask. Hoisted out of
+    // the loop (loop-invariant); for N % TileN == 0 the clamp never
+    // fires and the addresses are identical to the unclamped form.
+    device const float *wip[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint wrow = col0 + 8 * i;
+        wip[i] = weight + (ulong)(wrow < N ? wrow : N - 1) * K + 4 * fn;
+    }
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    for (uint k = 0; k < K; k += 32) {
+        float4 xv[FM][2];
+        float4 wv[FN][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                xv[j][e] = *reinterpret_cast<device const float4 *>(
+                    x + (ulong)(8 * j + e) * K + k);
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            wv[i][0] = *reinterpret_cast<device const float4 *>(wip[i] + k);
+            wv[i][1] =
+                *reinterpret_cast<device const float4 *>(wip[i] + k + 4);
+        }
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            vec<float, 2> b[FM];
+#pragma unroll
+            for (uint j = 0; j < FM; ++j)
+                b[j] = vec<float, 2>(xv[j][0][s], xv[j][1][s]);
+#pragma unroll
+            for (uint i = 0; i < FN; ++i) {
+                const vec<float, 2> a(wv[i][0][s], wv[i][1][s]);
+#pragma unroll
+                for (uint j = 0; j < FM; ++j)
+                    h3_mma_acc<float>(acc[i][j], a, b[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
+        const float b = args.has_bias ? bias[n] : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint row = row0 + 8 * j + e;
+                if (row >= args.rows) continue;
+                const ulong o = (ulong)row * N + n;
+                output[o] = acc[i][j][e] + b;
+            }
+    }
+}
+
+#define H3_LINEAR_TILE_KERNEL_F32(name, tile_m, tile_n)                                        \
+    kernel void name(device const float *input [[buffer(0)]],                                   \
+                     device const float *weight [[buffer(1)]],                                  \
+                     device const float *bias [[buffer(2)]],                                    \
+                     device float *output [[buffer(3)]],                                        \
+                     constant linear_args &args [[buffer(4)]],                                  \
+                     uint2 tg [[threadgroup_position_in_grid]],                                 \
+                     uint sg [[simdgroup_index_in_threadgroup]],                                \
+                     uint lane [[thread_index_in_simdgroup]]) {                                 \
+        h3_linear_tile_f32<tile_m, tile_n>(input, weight, bias, output, args, tg, sg, lane);    \
+    }
+
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m32n256_f32, 32, 256)
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n128_f32, 64, 128)
+
+#endif /* H3_GPU_FAMILY 7..9 (f32 tiles; K7 increment 9 measurement) */
+
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 
 // =====================================================================

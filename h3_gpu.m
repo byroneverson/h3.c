@@ -796,6 +796,14 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m32n256_bf16_emu"];
             [names addObject:@"h3_linear_m64n128_bf16_emu"];
         }
+        if (family >= 7 && family <= 9) {
+            // K7 increment 9: f32 twin of the tiles above (same lane
+            // map / K blocks / fp32 MMAs, 4-byte elements). Registered
+            // for the measurement; the gate selects them only under
+            // H3_MMA_LINEAR_F32 until the A/B ships.
+            [names addObject:@"h3_linear_m32n256_f32"];
+            [names addObject:@"h3_linear_m64n128_f32"];
+        }
         if (family >= 7) {
             // K7 increment 4: register-MMA flash attention for the DiT
             // full (non-causal) SDPA, adapted from splash-m1's Apple7/8
@@ -1816,9 +1824,16 @@ static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
         }
         NSDictionary *results = @{linear.output: output_data};
         @try {
+            // Bypass ANE by reducing optimizationLevel (the same
+            // workaround the specialized linear/MLP/LoRA/SDPA graphs
+            // use; macOS 27 routes some MPSGraph shapes to the ANE).
+            MPSGraphCompilationDescriptor *compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
+            compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
+            MPSGraphExecutionDescriptor *executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
+            executionDescriptor.compilationDescriptor = compilationDescriptor;
             [linear.graph encodeToCommandBuffer:command feeds:feeds
                 targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
+                executionDescriptor:executionDescriptor];
         } @catch (NSException *exception) {
             h3_gpu_set_error(gpu, @"MPSGraph linear failed: %@", exception.reason);
             return 0;
@@ -1866,7 +1881,14 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     if (getenv("H3_DISABLE_MMA_LINEAR") != NULL) return 0;
     const int f16 = dtype == H3_GPU_F16;
     const int bf16 = dtype == H3_GPU_BF16;
-    if (!f16 && !bf16) return 0;
+    // K7 increment 9 measurement hatch: f32 rides the MMA tiles only
+    // when H3_MMA_LINEAR_F32 is set. The gate decision (widen to f32
+    // vs keep the MPSGraph/16x16 fall-through) follows the A/B
+    // measurement of the f32 tiles against the fallback on the cold
+    // production shapes.
+    const int f32 = dtype == H3_GPU_F32 &&
+                    getenv("H3_MMA_LINEAR_F32") != NULL;
+    if (!f16 && !bf16 && !f32) return 0;
     const int family = gpu.gpuFamily;
     if (family < 7 || family > 9) return 0;
     // rows == 0 would dispatch zero threadgroups anyway; decline so
@@ -1879,13 +1901,15 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     if ((k % 32) != 0) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16"
-              : "h3_linear_m32n256_bf16_emu";
+              : bf16 ? "h3_linear_m32n256_bf16_emu"
+              : "h3_linear_m32n256_f32";
         *tile_m = 32;
         *tile_n = 256;
         return 1;
     }
     *tile = f16 ? "h3_linear_m64n128_f16"
-          : "h3_linear_m64n128_bf16_emu";
+          : bf16 ? "h3_linear_m64n128_bf16_emu"
+          : "h3_linear_m64n128_f32";
     *tile_m = 64;
     *tile_n = 128;
     return 1;

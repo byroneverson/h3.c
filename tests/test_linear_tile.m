@@ -2,11 +2,13 @@
 // tiles in h3_shaders.metal: h3_linear_m32n256_f16 / h3_linear_m64n128_f16
 // and their bf16-emu twins h3_linear_m32n256_bf16_emu /
 // h3_linear_m64n128_bf16_emu (bf16 widened to f32; Apple7 has no
-// bf16 matrix unit — see the shader header naming rule).
+// bf16 matrix unit — see the shader header naming rule), plus the
+// f32 twins h3_linear_m32n256_f32 / h3_linear_m64n128_f32
+// (K7 increment 9).
 //
 // The production shader is compiled with a forced H3_GPU_FAMILY=8 macro
 // — the kernel code is family-agnostic and the macro only selects what
-// compiles — so all four tiles are verified on any machine, including
+// compiles — so all six tiles are verified on any machine, including
 // ones where the host dispatch (family 7-9 for both dtypes) would
 // never fire. This is the piece tests/test_mma_linear.c cannot do
 // off-gate: it checks the kernels themselves, not the dispatch.
@@ -241,6 +243,99 @@ static void check_tile(id<MTLDevice> device, id<MTLLibrary> library,
     free(input); free(weight); free(bias); free(reference);
 }
 
+// f32 twin of check_tile (K7 increment 9): the patterns are already
+// exact f32, so there are no conversion helpers — buffers, reference,
+// and comparison are all float. Same geometry and strictness: the
+// products and partial sums of the pattern values are exact in fp32,
+// so the kernel must match the CPU reference to within a hair.
+static void check_tile_f32(id<MTLDevice> device, id<MTLLibrary> library,
+                           const char *fn, uint32_t tile_m, uint32_t tile_n,
+                           uint32_t rows, uint32_t k, uint32_t n) {
+    NSError *error = nil;
+    id<MTLComputePipelineState> pipeline =
+        [device newComputePipelineStateWithFunction:
+                  [library newFunctionWithName:
+                      [NSString stringWithUTF8String:fn]]
+                                             error:&error];
+    if (!pipeline) {
+        const char *detail = error.localizedDescription.UTF8String;
+        fprintf(stderr, "FAIL tests/test_linear_tile.m: %s: %s\n", fn,
+                detail ? detail : "pipeline creation failed");
+        exit(1);
+    }
+
+    const uint32_t in_rows = (rows + 63u) & ~63u;
+    float *input = calloc((size_t)in_rows * k, sizeof(*input));
+    float *weight = malloc((size_t)n * k * sizeof(*weight));
+    float *bias = malloc((size_t)n * sizeof(*bias));
+    float *reference = malloc((size_t)rows * n * sizeof(*reference));
+    require(input && weight && bias && reference, "host allocation failed");
+    for (size_t r = 0; r < rows; r++)
+        for (size_t c = 0; c < k; c++)
+            input[r * k + c] = pattern_input(r, c);
+    for (size_t c = 0; c < n; c++)
+        for (size_t k2 = 0; k2 < k; k2++)
+            weight[c * k + k2] = pattern_weight(c, k2);
+    for (size_t c = 0; c < n; c++) bias[c] = pattern_bias(c);
+    for (size_t r = 0; r < rows; r++)
+        for (size_t c = 0; c < n; c++) {
+            float sum = bias[c];
+            for (size_t k2 = 0; k2 < k; k2++)
+                sum += input[r * k + k2] * weight[c * k + k2];
+            reference[r * n + c] = sum;
+        }
+
+    id<MTLBuffer> input_buffer =
+        [device newBufferWithBytes:input length:(size_t)in_rows * k * 4
+                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> weight_buffer =
+        [device newBufferWithBytes:weight length:(size_t)n * k * 4
+                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> bias_buffer =
+        [device newBufferWithBytes:bias length:(size_t)n * 4
+                          options:MTLResourceStorageModeShared];
+    id<MTLBuffer> output_buffer =
+        [device newBufferWithLength:(size_t)rows * n * 4
+                            options:MTLResourceStorageModeShared];
+    require(input_buffer && weight_buffer && bias_buffer && output_buffer,
+            "buffer allocation failed");
+    linear_args_t args = {rows, k, n, 1};
+    id<MTLCommandQueue> queue = [device newCommandQueue];
+    require(queue != nil, "command queue");
+    __block MTLCommandBufferStatus status = MTLCommandBufferStatusError;
+    @autoreleasepool {
+        id<MTLCommandBuffer> command = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:input_buffer offset:0 atIndex:0];
+        [encoder setBuffer:weight_buffer offset:0 atIndex:1];
+        [encoder setBuffer:bias_buffer offset:0 atIndex:2];
+        [encoder setBuffer:output_buffer offset:0 atIndex:3];
+        [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        [encoder dispatchThreadgroups:
+            MTLSizeMake((rows + tile_m - 1) / tile_m,
+                        (n + tile_n - 1) / tile_n, 1)
+                        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder endEncoding];
+        [command commit];
+        [command waitUntilCompleted];
+        status = command.status;
+    }
+    require(status == MTLCommandBufferStatusCompleted,
+            "command buffer failed");
+
+    const float *got = (const float *)[output_buffer contents];
+    double worst = 0.0;
+    for (size_t i = 0; i < (size_t)rows * n; i++) {
+        const double delta = fabs((double)got[i] - (double)reference[i]);
+        if (delta > worst) worst = delta;
+    }
+    printf("%-24s %ux%ux%u (bias): max abs %.4g vs CPU ref\n", fn,
+           rows, k, n, worst);
+    require(worst < 0.001, "f32 tile output diverges from the CPU reference");
+    free(input); free(weight); free(bias); free(reference);
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -295,8 +390,29 @@ int main(void) {
             for (size_t t = 0; t < sizeof(tails) / sizeof(tails[0]); t++)
                 check_tile(device, library, &tiles[i], tails[t].rows,
                            tails[t].k, tiles[i].tile_n + tails[t].n_extra);
+
+        // K7 increment 9: the f32 tiles — same geometry, tail shapes,
+        // and strictness as the 16-bit tiles above.
+        const struct {
+            const char *fn;
+            uint32_t tile_m;
+            uint32_t tile_n;
+        } f32_tiles[] = {
+            {"h3_linear_m64n128_f32", 64, 128},
+            {"h3_linear_m32n256_f32", 32, 256},
+        };
+        for (size_t i = 0; i < sizeof(f32_tiles) / sizeof(f32_tiles[0]); i++)
+            check_tile_f32(device, library, f32_tiles[i].fn,
+                           f32_tiles[i].tile_m, f32_tiles[i].tile_n,
+                           128, 64, f32_tiles[i].tile_n);
+        for (size_t i = 0; i < sizeof(f32_tiles) / sizeof(f32_tiles[0]); i++)
+            for (size_t t = 0; t < sizeof(tails) / sizeof(tails[0]); t++)
+                check_tile_f32(device, library, f32_tiles[i].fn,
+                               f32_tiles[i].tile_m, f32_tiles[i].tile_n,
+                               tails[t].rows, tails[t].k,
+                               f32_tiles[i].tile_n + tails[t].n_extra);
         puts("ok: simdgroup MMA linear tiles match the CPU reference at both "
-             "tiles and both dtypes, including row and N tails");
+             "tiles and all three dtypes, including row and N tails");
     }
     return 0;
 }
