@@ -708,9 +708,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.tensorOpsEnabled = tensorOps;
         gpu.tensorOpsMode = tensorMode;
         NSMutableArray<NSString *> *names = [@[
-            @"h3_linear_f32_tiled",
-            @"h3_linear_f32_tiled_bf16",
-            @"h3_linear_f32_tiled_bf16_map",
+            @"h3_linear_tiled_f32",
+            @"h3_linear_tiled_f32_to_bf16",
+            @"h3_linear_tiled_map_f32_to_bf16",
             @"h3_cast_f32_to_bf16", @"h3_cast_bf16_to_f32",
             @"h3_cast_f32_to_f16",  @"h3_cast_f16_to_f32",
             @"h3_cast_bf16_to_f16", @"h3_cast_f16_to_bf16",
@@ -732,7 +732,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_scale_f16", @"h3_scale_bias_cast_f16_to_bf16",
             @"h3_adaln_bf16", @"h3_gate_bf16",
             @"h3_rms_inverse_bf16", @"h3_adaln_linear_bf16",
-            @"h3_gate_adaln_bf16", @"h3_gate_adaln_bf16_exact_simd",
+            @"h3_gate_adaln_bf16", @"h3_gate_adaln_exact_simd_bf16",
             @"h3_swiglu_bf16",
             @"h3_layer_norm_bf16", @"h3_gelu_bf16",
             @"h3_vision_qkv_rope_bf16",
@@ -803,67 +803,67 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // the emulated (fp32-widened) forms; E12/E13 add the
             // native-bf16 pair for family 9+, the first generation with
             // a working bfloat simdgroup MMA.
-            [names addObject:@"h3_sdpa_flash_bf16_emu_direct"];
+            [names addObject:@"h3_sdpa_flash_emu_direct_bf16"];
             [names addObject:@"h3_sdpa_flash_f16"];
             // E8.1/E8.2: the two second structures the sequence routing
             // picks — f16 device-direct below the crossover, bf16
             // staged above it.
-            [names addObject:@"h3_sdpa_flash_f16_direct"];
-            [names addObject:@"h3_sdpa_flash_bf16_emu_staged"];
+            [names addObject:@"h3_sdpa_flash_direct_f16"];
+            [names addObject:@"h3_sdpa_flash_emu_staged_bf16"];
             [names addObject:@"h3_sdpa_vt_u16"];
             if (family >= 9) {
-                [names addObject:@"h3_sdpa_flash_bf16_direct"];
-                [names addObject:@"h3_sdpa_flash_bf16_staged"];
+                [names addObject:@"h3_sdpa_flash_direct_bf16"];
+                [names addObject:@"h3_sdpa_flash_staged_bf16"];
             }
         }
         if (gpu.tensorOpsEnabled) {
             [names addObject:@"h3_attention_sparse_128_mpp"];
-            [names addObject:@"h3_linear_bf16_nax_r128"];
-            [names addObject:@"h3_linear_bf16_nax_r128_morton"];
-            [names addObject:@"h3_linear_bf16_nax_r128_morton4"];
+            [names addObject:@"h3_linear_nax_r128_bf16"];
+            [names addObject:@"h3_linear_nax_r128_morton_bf16"];
+            [names addObject:@"h3_linear_nax_r128_morton4_bf16"];
             [names addObject:
-                @"h3_qkv_project_split_bf16_nax_r128_morton4"];
-            [names addObject:@"h3_qk_rope_bf16_nax_inplace"];
-            [names addObject:@"h3_fc1_swiglu_bf16_nax_r128"];
-            [names addObject:@"h3_fc1_swiglu_bf16_nax_r128_morton"];
-            [names addObject:@"h3_fc1_swiglu_bf16_nax_r128_morton4"];
-            [names addObject:@"h3_quantize_bf16_int8_rows"];
-            [names addObject:@"h3_quantize_bf16_int8_rows_scalar"];
+                @"h3_qkv_project_split_nax_r128_morton4_bf16"];
+            [names addObject:@"h3_qk_rope_nax_inplace_bf16"];
+            [names addObject:@"h3_fc1_swiglu_nax_r128_bf16"];
+            [names addObject:@"h3_fc1_swiglu_nax_r128_morton_bf16"];
+            [names addObject:@"h3_fc1_swiglu_nax_r128_morton4_bf16"];
+            [names addObject:@"h3_quantize_rows_bf16_to_int8"];
+            [names addObject:@"h3_quantize_rows_scalar_bf16_to_int8"];
             [names addObject:
-                @"h3_quantize_bf16_int8_head_major_to_rows_cached"];
-            [names addObject:@"h3_quantize_bf16_int8_groups"];
-            [names addObject:@"h3_quantize_bf16_int8_groups_scalar"];
-            [names addObject:@"h3_quantize_bf16_int8_groups_scalar128"];
+                @"h3_quantize_head_major_to_rows_cached_bf16_to_int8"];
+            [names addObject:@"h3_quantize_groups_bf16_to_int8"];
+            [names addObject:@"h3_quantize_groups_scalar_bf16_to_int8"];
+            [names addObject:@"h3_quantize_groups_scalar128_bf16_to_int8"];
             [names addObject:
-                @"h3_quantize_bf16_int8_groups_scalar128_cached"];
+                @"h3_quantize_groups_scalar128_cached_bf16_to_int8"];
             [names addObject:
-                @"h3_qkv_project_split_int8_nax_r128_morton4"];
+                @"h3_qkv_project_split_nax_r128_morton4_int8"];
             [names addObject:
-                @"h3_qkv_project_split_int8_rope_nax_r128_morton4"];
+                @"h3_qkv_project_split_rope_nax_r128_morton4_int8"];
             [names addObject:
-                @"h3_qkv_project_split_int8_rope_nax_r128_k5376_morton4"];
+                @"h3_qkv_project_split_rope_nax_r128_k5376_morton4_int8"];
             [names addObject:
-                @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4"];
+                @"h3_qkv_project_split_rope_local_scales_nax_r128_morton4_int8"];
             [names addObject:
-                @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_k5376_morton4"];
-            [names addObject:@"h3_fc1_swiglu_int8_nax_r128"];
-            [names addObject:@"h3_fc1_swiglu_int8_nax_r128_k5376"];
-            [names addObject:@"h3_fc1_swiglu_int8_nax_r128_full_k5376"];
-            [names addObject:@"h3_fc1_swiglu_int8_local_nax_r128"];
-            [names addObject:@"h3_linear_int8_nax_r128"];
+                @"h3_qkv_project_split_rope_local_scales_nax_r128_k5376_morton4_int8"];
+            [names addObject:@"h3_fc1_swiglu_nax_r128_int8"];
+            [names addObject:@"h3_fc1_swiglu_nax_r128_k5376_int8"];
+            [names addObject:@"h3_fc1_swiglu_nax_r128_full_k5376_int8"];
+            [names addObject:@"h3_fc1_swiglu_local_nax_r128_int8"];
+            [names addObject:@"h3_linear_nax_r128_int8"];
             [names addObject:
-                @"h3_linear_int8_nax_r128_full_k14336"];
+                @"h3_linear_nax_r128_full_k14336_int8"];
             [names addObject:
-                @"h3_linear_int8_nax_r128x256_full_k14336"];
-            [names addObject:@"h3_linear_int8_local_scales_nax_r128"];
-            [names addObject:@"h3_linear_int8_local_scales_nax_r128_k7168"];
+                @"h3_linear_nax_r128x256_full_k14336_int8"];
+            [names addObject:@"h3_linear_local_scales_nax_r128_int8"];
+            [names addObject:@"h3_linear_local_scales_nax_r128_k7168_int8"];
             [names addObject:@"h3_gate_adaln_quantize_int8"];
-            [names addObject:@"h3_gate_adaln_quantize_int8_scalar"];
-            [names addObject:@"h3_linear_int8_grouped_nax_r128x64"];
+            [names addObject:@"h3_gate_adaln_quantize_scalar_int8"];
+            [names addObject:@"h3_linear_grouped_nax_r128x64_int8"];
             [names addObject:
-                @"h3_linear_int8_grouped_local_nax_r128x64"];
+                @"h3_linear_grouped_local_nax_r128x64_int8"];
             [names addObject:
-                @"h3_linear_int8_grouped_local_nax_r128x128"];
+                @"h3_linear_grouped_local_nax_r128x128_int8"];
         }
         NSMutableDictionary *pipelines = [NSMutableDictionary dictionary];
         for (NSString *name in names) {
@@ -1929,8 +1929,8 @@ int h3_gpu_linear(h3_gpu *opaque,
                         !(column_tiles % 4) &&
                         getenv("H3_DISABLE_NAX_LINEAR_MORTON4") == NULL;
         id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-            gpu, morton4 ? @"h3_linear_bf16_nax_r128_morton4" :
-                            @"h3_linear_bf16_nax_r128");
+            gpu, morton4 ? @"h3_linear_nax_r128_morton4_bf16" :
+                            @"h3_linear_nax_r128_bf16");
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) {
             h3_gpu_set_error(gpu, @"device cannot dispatch M5 BF16 TensorOps");
             return 0;
@@ -1984,7 +1984,7 @@ skip_tensor_ops:
         linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
         const h3_gpu_tensor *bias_buffer = bias ? bias : input;
         if (!h3_gpu_require_command(gpu)) return 0;
-        id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, @"h3_linear_f32_tiled");
+        id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, @"h3_linear_tiled_f32");
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
             h3_gpu_set_error(gpu, @"device cannot dispatch the F32 16x16 tile");
             return 0;
@@ -2293,9 +2293,9 @@ int h3_gpu_grouped_qkv_linear_rope(h3_gpu *opaque,
             rows, input_dim, heads, head_dim, rope_half, headMajor, epsilon
         };
         id<MTLComputePipelineState> projection = h3_gpu_pipeline(
-            gpu, @"h3_qkv_project_split_bf16_nax_r128_morton4");
+            gpu, @"h3_qkv_project_split_nax_r128_morton4_bf16");
         id<MTLComputePipelineState> rope = h3_gpu_pipeline(
-            gpu, @"h3_qk_rope_bf16_nax_inplace");
+            gpu, @"h3_qk_rope_nax_inplace_bf16");
         const NSUInteger threads = 128;
         if (!projection || !rope ||
             projection.maxTotalThreadsPerThreadgroup < threads ||
@@ -2809,8 +2809,8 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  staged ? @"h3_sdpa_flash_bf16_staged"
-                                         : @"h3_sdpa_flash_bf16_direct",
+                                  staged ? @"h3_sdpa_flash_staged_bf16"
+                                         : @"h3_sdpa_flash_direct_bf16",
                                   staged ? 1 : 0);
 }
 
@@ -2834,8 +2834,8 @@ int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  staged ? @"h3_sdpa_flash_bf16_emu_staged"
-                                         : @"h3_sdpa_flash_bf16_emu_direct",
+                                  staged ? @"h3_sdpa_flash_emu_staged_bf16"
+                                         : @"h3_sdpa_flash_emu_direct_bf16",
                                   staged ? 1 : 0);
 }
 
@@ -2865,7 +2865,7 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_F16,
-                                  direct ? @"h3_sdpa_flash_f16_direct"
+                                  direct ? @"h3_sdpa_flash_direct_f16"
                                          : @"h3_sdpa_flash_f16",
                                   direct ? 0 : 1);
 }
@@ -2904,7 +2904,7 @@ int h3_gpu_patch_linear_offset_bf16(
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, @"h3_linear_f32_tiled_bf16");
+        gpu, @"h3_linear_tiled_f32_to_bf16");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu,
                          @"device cannot dispatch the fused F32/BF16 tile");
@@ -2967,7 +2967,7 @@ int h3_gpu_patch_linear_map_bf16(
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, @"h3_linear_f32_tiled_bf16_map");
+        gpu, @"h3_linear_tiled_map_f32_to_bf16");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu,
                          @"device cannot dispatch the mapped patch tile");
@@ -3854,9 +3854,9 @@ static int h3_gpu_fc1_swiglu_nax_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                    getenv("H3_DISABLE_NAX_MORTON4") == NULL &&
                    getenv("H3_DISABLE_NAX_MORTON4_FC1") == NULL;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, morton4 ? @"h3_fc1_swiglu_bf16_nax_r128_morton4" :
-        morton ? @"h3_fc1_swiglu_bf16_nax_r128_morton" :
-                 @"h3_fc1_swiglu_bf16_nax_r128");
+        gpu, morton4 ? @"h3_fc1_swiglu_nax_r128_morton4_bf16" :
+        morton ? @"h3_fc1_swiglu_nax_r128_morton_bf16" :
+                 @"h3_fc1_swiglu_nax_r128_bf16");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) {
         h3_gpu_set_error(gpu, @"device cannot dispatch fused M5 FC1/SwiGLU");
         return 0;
@@ -3918,9 +3918,9 @@ int h3_gpu_mlp_nax_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                    getenv("H3_DISABLE_NAX_MORTON4") == NULL &&
                    getenv("H3_DISABLE_NAX_MORTON4_FC2") == NULL;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, morton4 ? @"h3_linear_bf16_nax_r128_morton4" :
-        morton ? @"h3_linear_bf16_nax_r128_morton" :
-                 @"h3_linear_bf16_nax_r128");
+        gpu, morton4 ? @"h3_linear_nax_r128_morton4_bf16" :
+        morton ? @"h3_linear_nax_r128_morton_bf16" :
+                 @"h3_linear_nax_r128_bf16");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 128) {
         h3_gpu_set_error(gpu, @"device cannot dispatch M5 BF16 TensorOps FC2");
         return 0;
@@ -3974,8 +3974,8 @@ static int h3_gpu_quantize_bf16_int8_rows(
         [label isEqualToString:@"int8 MLP FC2 input"] ||
         getenv("H3_INT8_VECTOR_QUANT");
     NSString *kernel = vector_quantizer ?
-        @"h3_quantize_bf16_int8_rows" :
-        @"h3_quantize_bf16_int8_rows_scalar";
+        @"h3_quantize_rows_bf16_to_int8" :
+        @"h3_quantize_rows_scalar_bf16_to_int8";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, kernel);
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu, @"device cannot dispatch M5 int8 quantizer");
@@ -4015,7 +4015,7 @@ static int h3_gpu_quantize_bf16_int8_head_major_rows(
         !h3_gpu_require_dtype(gpu, scales, padded_rows, H3_GPU_F32, @"head-major int8 quantization scales") ||
         !h3_gpu_require_command(gpu)) return 0;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, @"h3_quantize_bf16_int8_head_major_to_rows_cached");
+        gpu, @"h3_quantize_head_major_to_rows_cached_bf16_to_int8");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(
             gpu, @"device cannot dispatch M5 head-major int8 quantizer");
@@ -4068,10 +4068,10 @@ static int h3_gpu_quantize_bf16_int8_groups(
         cached128 = cached128 && *cache_override &&
             strcmp(cache_override, "0");
     NSString *kernel = getenv("H3_INT8_VECTOR_QUANT") ?
-        @"h3_quantize_bf16_int8_groups" : cached128 ?
-        @"h3_quantize_bf16_int8_groups_scalar128_cached" : scalar128 ?
-        @"h3_quantize_bf16_int8_groups_scalar128" :
-        @"h3_quantize_bf16_int8_groups_scalar";
+        @"h3_quantize_groups_bf16_to_int8" : cached128 ?
+        @"h3_quantize_groups_scalar128_cached_bf16_to_int8" : scalar128 ?
+        @"h3_quantize_groups_scalar128_bf16_to_int8" :
+        @"h3_quantize_groups_scalar_bf16_to_int8";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, kernel);
     NSUInteger threads = scalar128 ? 128u : 256u;
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < threads) {
@@ -4144,9 +4144,9 @@ static int h3_gpu_linear_int8_bf16_layout(
         output_dim == 5376 &&
         getenv("H3_DISABLE_INT8_LINEAR_KNOWN") == NULL;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, known_linear ? @"h3_linear_int8_local_scales_nax_r128_k7168" :
-             local_scales ? @"h3_linear_int8_local_scales_nax_r128" :
-                            @"h3_linear_int8_nax_r128");
+        gpu, known_linear ? @"h3_linear_local_scales_nax_r128_k7168_int8" :
+             local_scales ? @"h3_linear_local_scales_nax_r128_int8" :
+                            @"h3_linear_nax_r128_int8");
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu, @"int8 M5 linear projection is unavailable");
         return 0;
@@ -4261,25 +4261,25 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
          !h3_gpu_require_command(gpu)) return 0;
 
     id<MTLComputePipelineState> fc1 = h3_gpu_pipeline(
-        gpu, @"h3_fc1_swiglu_int8_nax_r128");
+        gpu, @"h3_fc1_swiglu_nax_r128_int8");
     id<MTLComputePipelineState> fc1_known = h3_gpu_pipeline(
-        gpu, @"h3_fc1_swiglu_int8_nax_r128_k5376");
+        gpu, @"h3_fc1_swiglu_nax_r128_k5376_int8");
     id<MTLComputePipelineState> fc1_full = h3_gpu_pipeline(
-        gpu, @"h3_fc1_swiglu_int8_nax_r128_full_k5376");
+        gpu, @"h3_fc1_swiglu_nax_r128_full_k5376_int8");
     id<MTLComputePipelineState> fc1_local = h3_gpu_pipeline(
-        gpu, @"h3_fc1_swiglu_int8_local_nax_r128");
+        gpu, @"h3_fc1_swiglu_local_nax_r128_int8");
     id<MTLComputePipelineState> fc2 = h3_gpu_pipeline(
-        gpu, @"h3_linear_int8_nax_r128");
+        gpu, @"h3_linear_nax_r128_int8");
     id<MTLComputePipelineState> fc2_full = h3_gpu_pipeline(
-        gpu, @"h3_linear_int8_nax_r128_full_k14336");
+        gpu, @"h3_linear_nax_r128_full_k14336_int8");
     id<MTLComputePipelineState> fc2_full_n256 = h3_gpu_pipeline(
-        gpu, @"h3_linear_int8_nax_r128x256_full_k14336");
+        gpu, @"h3_linear_nax_r128x256_full_k14336_int8");
     id<MTLComputePipelineState> fc2_grouped = h3_gpu_pipeline(
-        gpu, @"h3_linear_int8_grouped_nax_r128x64");
+        gpu, @"h3_linear_grouped_nax_r128x64_int8");
     id<MTLComputePipelineState> fc2_grouped_local = h3_gpu_pipeline(
-        gpu, @"h3_linear_int8_grouped_local_nax_r128x64");
+        gpu, @"h3_linear_grouped_local_nax_r128x64_int8");
     id<MTLComputePipelineState> fc2_grouped_local128 = h3_gpu_pipeline(
-        gpu, @"h3_linear_int8_grouped_local_nax_r128x128");
+        gpu, @"h3_linear_grouped_local_nax_r128x128_int8");
     if (!fc1 || !fc1_known || !fc1_full || !fc1_local || !fc2 ||
         !fc2_full || !fc2_full_n256 ||
         fc1.maxTotalThreadsPerThreadgroup < 256 ||
@@ -4601,7 +4601,7 @@ int h3_gpu_gate_adaln_bf16(
         rows, width, slots, gate_slot, shift_slot, scale_slot, epsilon
     };
     NSString *pipeline_name = getenv("H3_DISABLE_EXACT_SIMD_GATE_ADALN") ?
-        @"h3_gate_adaln_bf16" : @"h3_gate_adaln_bf16_exact_simd";
+        @"h3_gate_adaln_bf16" : @"h3_gate_adaln_exact_simd_bf16";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, pipeline_name);
     if (!pipeline) return 0;
@@ -4682,7 +4682,7 @@ int h3_gpu_gate_adaln_quantize_int8(
     NSString *pipeline_name = width == 5376 &&
         getenv("H3_DISABLE_VECTOR_GATE_ADALN") == NULL ?
         @"h3_gate_adaln_quantize_int8" :
-        @"h3_gate_adaln_quantize_int8_scalar";
+        @"h3_gate_adaln_quantize_scalar_int8";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, pipeline_name);
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
@@ -4780,16 +4780,16 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
         getenv("H3_DISABLE_QKV_FULL_K") == NULL;
     id<MTLComputePipelineState> projection = h3_gpu_pipeline(
         gpu, local_scales && full_k ?
-            @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_k5376_morton4" :
+            @"h3_qkv_project_split_rope_local_scales_nax_r128_k5376_morton4_int8" :
             local_scales ?
-            @"h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4" :
+            @"h3_qkv_project_split_rope_local_scales_nax_r128_morton4_int8" :
             full_k ?
-            @"h3_qkv_project_split_int8_rope_nax_r128_k5376_morton4" :
+            @"h3_qkv_project_split_rope_nax_r128_k5376_morton4_int8" :
             fused_rope ?
-            @"h3_qkv_project_split_int8_rope_nax_r128_morton4" :
-            @"h3_qkv_project_split_int8_nax_r128_morton4");
+            @"h3_qkv_project_split_rope_nax_r128_morton4_int8" :
+            @"h3_qkv_project_split_nax_r128_morton4_int8");
     id<MTLComputePipelineState> rope = fused_rope ? nil : h3_gpu_pipeline(
-        gpu, @"h3_qk_rope_bf16_nax_inplace");
+        gpu, @"h3_qk_rope_nax_inplace_bf16");
     if (!projection || projection.maxTotalThreadsPerThreadgroup < 256 ||
         (!fused_rope &&
          (!rope || rope.maxTotalThreadsPerThreadgroup < 128))) {

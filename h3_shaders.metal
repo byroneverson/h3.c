@@ -66,7 +66,7 @@ struct int8_group_quant_args {
     uint groups;
 };
 
-kernel void h3_linear_f32_tiled(device const float *input [[buffer(0)]],
+kernel void h3_linear_tiled_f32(device const float *input [[buffer(0)]],
                                 device const float *weight [[buffer(1)]],
                                 device const float *bias [[buffer(2)]],
                                 device float *output [[buffer(3)]],
@@ -98,7 +98,7 @@ kernel void h3_linear_f32_tiled(device const float *input [[buffer(0)]],
         output[row * args.output_dim + column] = sum;
 }
 
-kernel void h3_linear_f32_tiled_bf16(
+kernel void h3_linear_tiled_f32_to_bf16(
                                 device const float *input [[buffer(0)]],
                                 device const float *weight [[buffer(1)]],
                                 device const float *bias [[buffer(2)]],
@@ -131,7 +131,7 @@ kernel void h3_linear_f32_tiled_bf16(
         output[row * args.output_dim + column] = h3_f32_to_bf16(sum);
 }
 
-kernel void h3_linear_f32_tiled_bf16_map(
+kernel void h3_linear_tiled_map_f32_to_bf16(
                                 device const float *input [[buffer(0)]],
                                 device const float *weight [[buffer(1)]],
                                 device const float *bias [[buffer(2)]],
@@ -1339,7 +1339,7 @@ inline float2 h3_bf16_halves(uint a, uint b, bool high) {
                          as_type<float>(b << 16));
 }
 
-kernel void h3_sdpa_flash_bf16_emu_direct(device const ushort *query [[buffer(0)]],
+kernel void h3_sdpa_flash_emu_direct_bf16(device const ushort *query [[buffer(0)]],
                                device const ushort *key [[buffer(1)]],
                                device const ushort *vt [[buffer(2)]],
                                device ushort *output [[buffer(3)]],
@@ -1524,7 +1524,7 @@ kernel void h3_sdpa_flash_bf16_emu_direct(device const ushort *query [[buffer(0)
 }
 
 
-// The f16 twin of h3_sdpa_flash_bf16_emu_direct — the --use-f16-dit path. E5
+// The f16 twin of h3_sdpa_flash_emu_direct_bf16 — the --use-f16-dit path. E5
 // variant (2026-12-10, gemini spec): staged-K/V tile structure instead
 // of device-direct K/V + the V^T pre-pass. One threadgroup: 128
 // threads, four simdgroups, 64 query rows (sixteen each — two 8-row
@@ -1576,7 +1576,7 @@ inline ushort h3_f32_to_f16(float value) {
     return ushort(as_type<uint16_t>(half(value)));
 }
 
-// E8.1 (2026-12-10): the f16 twin of h3_sdpa_flash_bf16_emu_direct — the same
+// E8.1 (2026-12-10): the f16 twin of h3_sdpa_flash_emu_direct_bf16 — the same
 // device-direct structure (Q^T staged per lane in threadgroup memory,
 // K read straight from device, V from the u16 V^T pre-pass, eight
 // simdgroups = 256 threads, one row pair per lane) but with E6's
@@ -1591,7 +1591,7 @@ inline ushort h3_f32_to_f16(float value) {
 // 16 KiB (8 x 32 x D/8 words), i.e. the same budget; never exceed 12
 // simdgroups for this family (the Apple7 driver silently drops the
 // dispatch at thirteen, measured 2026-12-10).
-kernel void h3_sdpa_flash_f16_direct(device const ushort *query [[buffer(0)]],
+kernel void h3_sdpa_flash_direct_f16(device const ushort *query [[buffer(0)]],
                                device const ushort *key [[buffer(1)]],
                                device const ushort *vt [[buffer(2)]],
                                device ushort *output [[buffer(3)]],
@@ -1780,7 +1780,7 @@ kernel void h3_sdpa_flash_f16_direct(device const ushort *query [[buffer(0)]],
 }
 
 // E12 (2026-12-11): the native-bf16 twin — same device-direct
-// structure as h3_sdpa_flash_f16_direct (Q^T staged per lane in
+// structure as h3_sdpa_flash_direct_f16 (Q^T staged per lane in
 // threadgroup memory, K read straight from device, V from the u16 V^T
 // pre-pass, eight simdgroups = 256 threads, one row pair per lane),
 // but the operands stay packed bfloat and the MMAs are hardware
@@ -1801,7 +1801,7 @@ kernel void h3_sdpa_flash_f16_direct(device const ushort *query [[buffer(0)]],
 // a working native bfloat MMA, and this kernel cannot be verified on
 // the Apple7 dev machine — it ships compile-verified/theoretical per
 // the family-detection routing decision. Families 7-8 keep the
-// emulated bf16 direct kernel (h3_sdpa_flash_bf16_emu_direct: operands widen to
+// emulated bf16 direct kernel (h3_sdpa_flash_emu_direct_bf16: operands widen to
 // exact fp32, fp32 MMAs); the host picks by gpuFamily.
 // Threadgroup memory is 16 KiB (8 x 32 x D/8 words); never exceed 12
 // simdgroups for this family (the Apple7 driver silently drops the
@@ -1825,7 +1825,7 @@ inline vec<bfloat, 2> h3_bf16_halves_b(uint a, uint b, bool high) {
                                  as_type<bfloat>(ushort(b)));
 }
 
-kernel void h3_sdpa_flash_bf16_direct(device const ushort *query [[buffer(0)]],
+kernel void h3_sdpa_flash_direct_bf16(device const ushort *query [[buffer(0)]],
                                device const ushort *key [[buffer(1)]],
                                device const ushort *vt [[buffer(2)]],
                                device ushort *output [[buffer(3)]],
@@ -2048,11 +2048,11 @@ inline vec<bfloat, 2> h3_bf16x2_max(vec<bfloat, 2> a, vec<bfloat, 2> b) {
 // Same family gate as the native direct kernel, for the same reason:
 // the native bfloat simdgroup path silently corrupts on Apple7
 // (2026-12-11 probe); families 7-8 run the emulated twin
-// (h3_sdpa_flash_bf16_emu_staged). Never exceed 12 simdgroups per
+// (h3_sdpa_flash_emu_staged_bf16). Never exceed 12 simdgroups per
 // threadgroup for this kernel family (the Apple7 driver silently drops
 // the dispatch at thirteen, measured 2026-12-10); this variant uses
 // four.
-kernel void h3_sdpa_flash_bf16_staged(device const ushort *query [[buffer(0)]],
+kernel void h3_sdpa_flash_staged_bf16(device const ushort *query [[buffer(0)]],
                               device const ushort *key [[buffer(1)]],
                               device const ushort *value [[buffer(2)]],
                               device ushort *output [[buffer(3)]],
@@ -2668,7 +2668,7 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 // traffic, which is why f16 routes above 16,384 as well. Same gate,
 // same host dispatch, same V^T pre-pass.
 
-kernel void h3_sdpa_flash_bf16_emu_staged(device const ushort *query [[buffer(0)]],
+kernel void h3_sdpa_flash_emu_staged_bf16(device const ushort *query [[buffer(0)]],
                               device const ushort *key [[buffer(1)]],
                               device const ushort *value [[buffer(2)]],
                               device ushort *output [[buffer(3)]],
@@ -3725,7 +3725,7 @@ inline uint2 h3_morton_decode_compact(uint code, uint row_tiles,
  * than copied, and TensorOps handles the final partial row tile.  Native
  * bfloat inputs avoid both a format conversion and a duplicate weight arena.
  */
-kernel void h3_linear_bf16_nax_r128(
+kernel void h3_linear_nax_r128_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *output [[buffer(3)]],
@@ -3748,7 +3748,7 @@ kernel void h3_linear_bf16_nax_r128(
     mm.run(mx, mw, my);
 }
 
-kernel void h3_linear_bf16_nax_r128_morton(
+kernel void h3_linear_nax_r128_morton_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *output [[buffer(3)]],
@@ -3778,7 +3778,7 @@ kernel void h3_linear_bf16_nax_r128_morton(
     mm.run(mx, mw, my);
 }
 
-kernel void h3_linear_bf16_nax_r128_morton4(
+kernel void h3_linear_nax_r128_morton4_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *output [[buffer(3)]],
@@ -3816,7 +3816,7 @@ struct h3_qkv_project_rope_args {
 /* Preserve the successful direct 128x64 TensorOps matmul, but route each
  * grouped checkpoint tile directly to its Q, K, or V destination. The six
  * 64-column tiles of every head align exactly with Q0/Q1/K0/K1/V0/V1. */
-kernel void h3_qkv_project_split_bf16_nax_r128_morton4(
+kernel void h3_qkv_project_split_nax_r128_morton4_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *query [[buffer(2)]],
@@ -3861,7 +3861,7 @@ kernel void h3_qkv_project_split_bf16_nax_r128_morton4(
 /* Q and K already have the requested attention layout. Cache both 128-wide
  * heads, retain the oracle's lane-zero scalar RMS order, and overwrite them
  * with the rounded normalized/RoPE result. V needs no second pass. */
-kernel void h3_qk_rope_bf16_nax_inplace(
+kernel void h3_qk_rope_nax_inplace_bf16(
                            device bfloat *query [[buffer(0)]],
                            device bfloat *key [[buffer(1)]],
                            device bfloat *q_weight [[buffer(2)]],
@@ -3939,7 +3939,7 @@ kernel void h3_qk_rope_bf16_nax_inplace(
 
 /* Pair the two FC1 halves while the TensorOps accumulators are still local.
  * Only the post-SwiGLU [rows, hidden_dim] tensor reaches device memory. */
-kernel void h3_fc1_swiglu_bf16_nax_r128(
+kernel void h3_fc1_swiglu_nax_r128_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *output [[buffer(2)]],
@@ -3996,7 +3996,7 @@ kernel void h3_fc1_swiglu_bf16_nax_r128(
     }
 }
 
-kernel void h3_fc1_swiglu_bf16_nax_r128_morton(
+kernel void h3_fc1_swiglu_nax_r128_morton_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *output [[buffer(2)]],
@@ -4060,7 +4060,7 @@ kernel void h3_fc1_swiglu_bf16_nax_r128_morton(
     }
 }
 
-kernel void h3_fc1_swiglu_bf16_nax_r128_morton4(
+kernel void h3_fc1_swiglu_nax_r128_morton4_bf16(
                            device bfloat *input [[buffer(0)]],
                            device bfloat *weight [[buffer(1)]],
                            device bfloat *output [[buffer(2)]],
@@ -4122,7 +4122,7 @@ kernel void h3_fc1_swiglu_bf16_nax_r128_morton4(
 /* Draw Things/ccv-style dynamic symmetric row quantization. Weight rows are
  * checkpoint output channels; activation rows include zero-padded M tails so
  * the int8 matmuls can keep a fully static 128x128x128 descriptor. */
-kernel void h3_quantize_bf16_int8_rows(
+kernel void h3_quantize_rows_bf16_to_int8(
                            device const bfloat *input [[buffer(0)]],
                            device int8_t *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4194,7 +4194,7 @@ kernel void h3_quantize_bf16_int8_rows(
 }
 
 /* Retained only for crossed kernel measurements against the vec4 path. */
-kernel void h3_quantize_bf16_int8_rows_scalar(
+kernel void h3_quantize_rows_scalar_bf16_to_int8(
                            device const bfloat *input [[buffer(0)]],
                            device int8_t *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4230,7 +4230,7 @@ kernel void h3_quantize_bf16_int8_rows_scalar(
 /* Convert SDPA's head-major source directly to the row-major int8 layout used
  * by the projection. The gather replaces the removed BF16 transpose while
  * preserving fully coalesced int8 stores and the proven projection kernel. */
-kernel void h3_quantize_bf16_int8_head_major_to_rows_cached(
+kernel void h3_quantize_head_major_to_rows_cached_bf16_to_int8(
                            device const bfloat4 *input [[buffer(0)]],
                            device char4 *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4283,7 +4283,7 @@ kernel void h3_quantize_bf16_int8_head_major_to_rows_cached(
     }
 }
 
-kernel void h3_quantize_bf16_int8_groups(
+kernel void h3_quantize_groups_bf16_to_int8(
                            device const bfloat *input [[buffer(0)]],
                            device int8_t *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4332,7 +4332,7 @@ kernel void h3_quantize_bf16_int8_groups(
 }
 
 /* Retained only for crossed kernel measurements against the vec4 path. */
-kernel void h3_quantize_bf16_int8_groups_scalar(
+kernel void h3_quantize_groups_scalar_bf16_to_int8(
                            device const bfloat *input [[buffer(0)]],
                            device int8_t *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4395,7 +4395,7 @@ inline float h3_int8_reduce_max4(float value, threadgroup float *scratch,
 }
 
 /* Exact 128-thread form of the selected scalar grouped quantizer. */
-kernel void h3_quantize_bf16_int8_groups_scalar128(
+kernel void h3_quantize_groups_scalar128_bf16_to_int8(
                            device const bfloat *input [[buffer(0)]],
                            device int8_t *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4439,7 +4439,7 @@ kernel void h3_quantize_bf16_int8_groups_scalar128(
 /* The selected 1,024-wide grouped quantizer assigns exactly eight values to
  * each of 128 threads. Keep them private across max reduction and emission so
  * the quantization pass does not reread the BF16 activation row. */
-kernel void h3_quantize_bf16_int8_groups_scalar128_cached(
+kernel void h3_quantize_groups_scalar128_cached_bf16_to_int8(
                            device const bfloat *input [[buffer(0)]],
                            device int8_t *output [[buffer(1)]],
                            device float *scales [[buffer(2)]],
@@ -4490,7 +4490,7 @@ kernel void h3_quantize_bf16_int8_groups_scalar128_cached(
 /* Int8 H3 QKV projection. Checkpoint columns are grouped as
  * [head, q/k/v, dimension], so each 128-column TensorOps tile writes one
  * complete stream/head directly in head-major SDPA layout. */
-kernel void h3_qkv_project_split_int8_nax_r128_morton4(
+kernel void h3_qkv_project_split_nax_r128_morton4_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -4557,7 +4557,7 @@ kernel void h3_qkv_project_split_int8_nax_r128_morton4(
  * output itself, so this adds only 512 bytes of threadgroup storage and removes
  * the separate per-row/per-four-head Q/K kernel dispatch. */
 template<uint K_TILE>
-kernel void h3_qkv_project_split_int8_rope_nax_r128_morton4_impl(
+kernel void h3_qkv_project_split_rope_nax_r128_morton4_impl_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -4732,20 +4732,20 @@ kernel void h3_qkv_project_split_int8_rope_nax_r128_morton4_impl(
     }
 }
 
-typedef decltype(h3_qkv_project_split_int8_rope_nax_r128_morton4_impl<128>)
-    h3_qkv_project_split_int8_rope_nax_r128_morton4_t;
-template [[host_name("h3_qkv_project_split_int8_rope_nax_r128_morton4")]]
-kernel h3_qkv_project_split_int8_rope_nax_r128_morton4_t
-    h3_qkv_project_split_int8_rope_nax_r128_morton4_impl<128>;
-template [[host_name("h3_qkv_project_split_int8_rope_nax_r128_k5376_morton4")]]
-kernel h3_qkv_project_split_int8_rope_nax_r128_morton4_t
-    h3_qkv_project_split_int8_rope_nax_r128_morton4_impl<5376>;
+typedef decltype(h3_qkv_project_split_rope_nax_r128_morton4_impl_int8<128>)
+    h3_qkv_project_split_rope_nax_r128_morton4_int8_t;
+template [[host_name("h3_qkv_project_split_rope_nax_r128_morton4_int8")]]
+kernel h3_qkv_project_split_rope_nax_r128_morton4_int8_t
+    h3_qkv_project_split_rope_nax_r128_morton4_impl_int8<128>;
+template [[host_name("h3_qkv_project_split_rope_nax_r128_k5376_morton4_int8")]]
+kernel h3_qkv_project_split_rope_nax_r128_morton4_int8_t
+    h3_qkv_project_split_rope_nax_r128_morton4_impl_int8<5376>;
 
 /* QKV variant that caches the row and checkpoint-column scale vectors. After
  * every cooperative fragment has consumed the scales, the first half is
  * recycled for inverse RMS and the second half for Q/K normalization weights. */
 template<uint K_TILE>
-kernel void h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_impl(
+kernel void h3_qkv_project_split_rope_local_scales_nax_r128_morton4_impl_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -4927,21 +4927,21 @@ kernel void h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_impl(
 }
 
 typedef decltype(
-    h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_impl<128>)
-    h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_t;
+    h3_qkv_project_split_rope_local_scales_nax_r128_morton4_impl_int8<128>)
+    h3_qkv_project_split_rope_local_scales_nax_r128_morton4_int8_t;
 template [[host_name(
-    "h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4")]]
-kernel h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_t
-    h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_impl<128>;
+    "h3_qkv_project_split_rope_local_scales_nax_r128_morton4_int8")]]
+kernel h3_qkv_project_split_rope_local_scales_nax_r128_morton4_int8_t
+    h3_qkv_project_split_rope_local_scales_nax_r128_morton4_impl_int8<128>;
 template [[host_name(
-    "h3_qkv_project_split_int8_rope_local_scales_nax_r128_k5376_morton4")]]
-kernel h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_t
-    h3_qkv_project_split_int8_rope_local_scales_nax_r128_morton4_impl<5376>;
+    "h3_qkv_project_split_rope_local_scales_nax_r128_k5376_morton4_int8")]]
+kernel h3_qkv_project_split_rope_local_scales_nax_r128_morton4_int8_t
+    h3_qkv_project_split_rope_local_scales_nax_r128_morton4_impl_int8<5376>;
 
 /* INPUT_DIM=5376 lets Metal schedule H3's fixed FC1 K loop without unrolling
  * its 42 TensorOps slices; zero retains the generic runtime-bound fallback. */
 template<uint INPUT_DIM, uint K_TILE>
-kernel void h3_fc1_swiglu_int8_nax_r128_impl(
+kernel void h3_fc1_swiglu_nax_r128_impl_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5050,22 +5050,22 @@ kernel void h3_fc1_swiglu_int8_nax_r128_impl(
     }
 }
 
-typedef decltype(h3_fc1_swiglu_int8_nax_r128_impl<0, 128>)
+typedef decltype(h3_fc1_swiglu_nax_r128_impl_int8<0, 128>)
     h3_fc1_swiglu_int8_nax_r128_t;
-template [[host_name("h3_fc1_swiglu_int8_nax_r128")]]
+template [[host_name("h3_fc1_swiglu_nax_r128_int8")]]
 kernel h3_fc1_swiglu_int8_nax_r128_t
-    h3_fc1_swiglu_int8_nax_r128_impl<0, 128>;
-template [[host_name("h3_fc1_swiglu_int8_nax_r128_k5376")]]
+    h3_fc1_swiglu_nax_r128_impl_int8<0, 128>;
+template [[host_name("h3_fc1_swiglu_nax_r128_k5376_int8")]]
 kernel h3_fc1_swiglu_int8_nax_r128_t
-    h3_fc1_swiglu_int8_nax_r128_impl<5376, 128>;
-template [[host_name("h3_fc1_swiglu_int8_nax_r128_full_k5376")]]
+    h3_fc1_swiglu_nax_r128_impl_int8<5376, 128>;
+template [[host_name("h3_fc1_swiglu_nax_r128_full_k5376_int8")]]
 kernel h3_fc1_swiglu_int8_nax_r128_t
-    h3_fc1_swiglu_int8_nax_r128_impl<5376, 5376>;
+    h3_fc1_swiglu_nax_r128_impl_int8<5376, 5376>;
 
 /* Gate and up use the same cooperative-fragment mapping. Preserve the gate's
  * existing BF16 rounding point in thread-private storage, then consume it
  * after the up projection without a 32 KiB threadgroup tile or barrier. */
-kernel void h3_fc1_swiglu_int8_local_nax_r128(
+kernel void h3_fc1_swiglu_local_nax_r128_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5148,7 +5148,7 @@ kernel void h3_fc1_swiglu_int8_local_nax_r128(
     }
 }
 
-kernel void h3_linear_int8_nax_r128(
+kernel void h3_linear_nax_r128_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5201,7 +5201,7 @@ kernel void h3_linear_int8_nax_r128(
 
 /* One-scale FC2 path. A static full-K product lets NAX own the
  * complete 14336-wide reduction; scale loads overlap that long operation. */
-kernel void h3_linear_int8_nax_r128_full_k14336(
+kernel void h3_linear_nax_r128_full_k14336_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5255,7 +5255,7 @@ kernel void h3_linear_int8_nax_r128_full_k14336(
     }
 }
 
-kernel void h3_linear_int8_nax_r128x256_full_k14336(
+kernel void h3_linear_nax_r128x256_full_k14336_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5314,7 +5314,7 @@ kernel void h3_linear_int8_nax_r128x256_full_k14336(
 /* Cache the two 128-value dequantization vectors once per projection tile.
  * The cooperative output fragment otherwise rereads them for every element. */
 template<uint INPUT_DIM, uint OUTPUT_DIM>
-kernel void h3_linear_int8_local_scales_nax_r128_impl(
+kernel void h3_linear_local_scales_nax_r128_impl_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5385,21 +5385,21 @@ kernel void h3_linear_int8_local_scales_nax_r128_impl(
     }
 }
 
-typedef decltype(h3_linear_int8_local_scales_nax_r128_impl<0, 0>)
-    h3_linear_int8_local_scales_nax_r128_t;
-template [[host_name("h3_linear_int8_local_scales_nax_r128")]]
-kernel h3_linear_int8_local_scales_nax_r128_t
-    h3_linear_int8_local_scales_nax_r128_impl<0, 0>;
-template [[host_name("h3_linear_int8_local_scales_nax_r128_k7168")]]
-kernel h3_linear_int8_local_scales_nax_r128_t
-    h3_linear_int8_local_scales_nax_r128_impl<7168, 5376>;
+typedef decltype(h3_linear_local_scales_nax_r128_impl_int8<0, 0>)
+    h3_linear_local_scales_nax_r128_int8_t;
+template [[host_name("h3_linear_local_scales_nax_r128_int8")]]
+kernel h3_linear_local_scales_nax_r128_int8_t
+    h3_linear_local_scales_nax_r128_impl_int8<0, 0>;
+template [[host_name("h3_linear_local_scales_nax_r128_k7168_int8")]]
+kernel h3_linear_local_scales_nax_r128_int8_t
+    h3_linear_local_scales_nax_r128_impl_int8<7168, 5376>;
 
 /* FC2 is more sensitive to a single scale spanning all 14336 activated
  * channels.  Retain one activation scale per 1024-wide K group, accumulate
  * each group's exact int32 product separately, then apply its scale before
  * adding it to the FP32 tile.  The 128x64 tile keeps that FP32 tile within
  * the M5 threadgroup-memory limit. */
-kernel void h3_linear_int8_grouped_nax_r128x64(
+kernel void h3_linear_grouped_nax_r128x64_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5479,7 +5479,7 @@ kernel void h3_linear_int8_grouped_nax_r128x64(
  * cooperative tensor assigns the same fragment element to the same thread
  * for every K slice. Keep those 64 FP32 totals private and issue two
  * 512-wide scale-group products before draining either fragment. */
-kernel void h3_linear_int8_grouped_local_nax_r128x64(
+kernel void h3_linear_grouped_local_nax_r128x64_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -5598,7 +5598,7 @@ kernel void h3_linear_int8_grouped_local_nax_r128x64(
 /* Wider-output form: the doubled tile uses eight SIMD groups, so each thread
  * still owns 64 output elements while the grid launches half as many FC2
  * workgroups. */
-kernel void h3_linear_int8_grouped_local_nax_r128x128(
+kernel void h3_linear_grouped_local_nax_r128x128_int8(
                            device int8_t *input [[buffer(0)]],
                            device int8_t *weight [[buffer(1)]],
                            device const float *input_scales [[buffer(2)]],
@@ -6044,7 +6044,7 @@ kernel void h3_gate_adaln_bf16(
 
 /* Preserve the exact 256-way reduction tree, but perform its final five
  * stages with SIMD shuffles after the cross-SIMD stages have completed. */
-kernel void h3_gate_adaln_bf16_exact_simd(
+kernel void h3_gate_adaln_exact_simd_bf16(
                          device const ushort *residual [[buffer(0)]],
                          device const ushort *branch [[buffer(1)]],
                          device const ushort *gate_modulation [[buffer(2)]],
@@ -6112,7 +6112,7 @@ kernel void h3_gate_adaln_bf16_exact_simd(
  * gated row is overwritten in-place by the rounded AdaLN row once its RMS is
  * known, so exact standalone-quantizer bytes need only one 10.5 KiB row in
  * threadgroup memory and never round-trip through device BF16 memory. */
-kernel void h3_gate_adaln_quantize_int8_scalar(
+kernel void h3_gate_adaln_quantize_scalar_int8(
                          device const ushort *residual [[buffer(0)]],
                          device const ushort *branch [[buffer(1)]],
                          device const ushort *gate_modulation [[buffer(2)]],
