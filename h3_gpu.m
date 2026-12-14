@@ -120,19 +120,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3Conv
 @end
 
-@interface H3Norm : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *weight;
-@property(nonatomic, strong) MPSGraphTensor *bias;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inoutShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *weightShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *biasShape;
-@end
-@implementation H3Norm
-@end
-
 @interface H3Embed : NSObject
 @property(nonatomic, strong) MPSGraph *graph;
 @property(nonatomic, strong) MPSGraphTensor *input;
@@ -164,16 +151,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3Slice
 @end
 
-@interface H3Interpolate : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3Interpolate
-@end
-
 @interface H3GPU : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
@@ -188,11 +165,9 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Tensor *> *mmaInputPadCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Norm *> *normCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Embed *> *embedCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Pad *> *padCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Slice *> *sliceCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Interpolate *> *interpCache;
 @property(nonatomic, strong) MPSCommandBuffer *mpsCommand;
 @property(nonatomic) BOOL reuseMPSCommandDefault;
 @property(nonatomic, copy) NSString *lastError;
@@ -635,11 +610,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         // inc 5/6 kernels bypass these mechanisms for same-dtype
         // traffic; the initializations below make the remaining
         // cross-dtype fallbacks actually cache.
-        gpu.normCache = [NSMutableDictionary dictionary];
         gpu.embedCache = [NSMutableDictionary dictionary];
         gpu.padCache = [NSMutableDictionary dictionary];
         gpu.sliceCache = [NSMutableDictionary dictionary];
-        gpu.interpCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
             return NULL;
@@ -5711,114 +5684,34 @@ int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
         });
 }
 
-static inline H3Interpolate *h3_gpu_interpolate_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                    uint32_t c, uint32_t h, uint32_t w,
-                                    uint32_t h_out, uint32_t w_out) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u:%u:%u:%u",
-            output_dtype, input_dtype,
-            c, h, w, h_out, w_out];
-        H3Interpolate *cached = gpu.interpCache[key];
-        if (cached) return cached;
-        H3Interpolate *interp = [[H3Interpolate alloc] init];
-        interp.graph = [[MPSGraph alloc] init];
-        interp.inputShape  = @[@(c), @(h), @(w)];
-        interp.outputShape = @[@(c), @(h_out), @(w_out)];
-        interp.input = [interp.graph placeholderWithShape:interp.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        NSArray<NSNumber *> *outputSize = @[@(h_out), @(w_out)];
-        MPSGraphTensor *output = [interp.graph resizeTensor:interp.input size:outputSize
-                                          mode:MPSGraphResizeBilinear centerResult:NO alignCorners:NO
-                                          layout:MPSGraphTensorNamedDataLayoutCHW name:nil];
-        interp.output = [interp.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.interpCache[key] = interp;
-        return interp;
-    }
-}
-
 int h3_gpu_interpolate(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                             uint32_t c, uint32_t h, uint32_t w,
                             uint32_t h_out, uint32_t w_out) {
     h3_gpu_dtype input_dtype = TENSOR(input).dtype;
     h3_gpu_dtype output_dtype = TENSOR(output).dtype;
+    /* K7 increment 12: the cross-dtype MPSGraph fallback is gone (the
+     * inc-5b blend precedent). Both production callers are same-dtype
+     * by construction - the DiT keyframe migration builds f32 in/out,
+     * LUP allocates x_in/x_out with lup->dtype - so the graph's cast
+     * was never live and there is no fallback case to serve. */
+    if (output_dtype != input_dtype) return 0;
     H3GPU *gpu = GPU(opaque);
     size_t output_count = (size_t)c * h_out * w_out;
     size_t input_count = (size_t)c * h * w;
     if (!h3_gpu_require_elements(gpu, output, output_count, @"interpolate output") ||
         !h3_gpu_require_elements(gpu, input, input_count, @"interpolate input") ||
         !h3_gpu_require_command(gpu)) return 0;
-    /* K7 increment 6: same-dtype bilinear resize is a custom kernel
-     * (the graph's centerResult:NO alignCorners:NO convention); the
-     * MPSGraph path stays for the cross-dtype cast. */
-    if (output_dtype == input_dtype) {
-        NSString *name = [NSString stringWithFormat:@"h3_interpolate_%@",
-                                    gpu_dtypes[output_dtype].str];
-        interpolate_args args = {h, w, h_out, w_out,
-                                 (uint32_t)output_count};
-        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
-            ^(id<MTLComputeCommandEncoder> encoder) {
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
-                [encoder setBytes:&args length:sizeof(args) atIndex:2];
-            });
-    }
-    H3Interpolate *interp = h3_gpu_interpolate_graph(gpu, output_dtype, input_dtype, c, h, w, h_out, w_out);
-    if (!interp) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, interp.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, interp.inputShape, gpu_dtypes[input_dtype].mps, 0);
-        NSMutableDictionary *feeds = [@{interp.input: input_data} mutableCopy];
-        NSDictionary *results = @{interp.output: output_data};
-        @try {
-            [interp.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph interpolate failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    //h3_gpu_stats stats = gpu.stats;
-    //stats.mps_conv_dispatches++;
-    //gpu.stats = stats;
-    return 1;
-}
-
-static inline H3Norm *h3_gpu_group_norm_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                    uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
-                                    uint32_t groups) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u:%u:%u:%u:%u",
-            output_dtype, input_dtype,
-            b, c, t, h, w, groups];
-        H3Norm *cached = gpu.normCache[key];
-        if (cached) return cached;
-        H3Norm *norm = [[H3Norm alloc] init];
-        norm.graph = [[MPSGraph alloc] init];
-        uint32_t c_per_group = c / groups;
-        norm.inoutShape  = @[ @(b), @(groups), @(c_per_group), @(t), @(h), @(w) ];
-        norm.weightShape = @[@1, @(groups), @(c_per_group), @1, @1, @1];
-        norm.biasShape   = @[@1, @(groups), @(c_per_group), @1, @1, @1];
-        norm.input  = [norm.graph placeholderWithShape:norm.inoutShape  dataType:gpu_dtypes[input_dtype].mps name:nil];
-        norm.weight = [norm.graph placeholderWithShape:norm.weightShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        norm.bias   = [norm.graph placeholderWithShape:norm.biasShape   dataType:gpu_dtypes[input_dtype].mps name:nil];
-        // Mean and variance
-        NSArray<NSNumber *> *axes = @[@2, @3, @4, @5];
-        MPSGraphTensor *mean = [norm.graph meanOfTensor:norm.input axes:axes name:nil];
-        MPSGraphTensor *variance = [norm.graph varianceOfTensor:norm.input meanTensor:mean axes:axes name:nil];
-        // Normalization
-        float epsilon = 1e-5f;
-        MPSGraphTensor *output = [norm.graph normalizationWithTensor:norm.input
-                                             meanTensor:mean varianceTensor:variance
-                                             gammaTensor:norm.weight betaTensor:norm.bias
-                                             epsilon:epsilon name:nil];
-        norm.output = [norm.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.normCache[key] = norm;
-        return norm;
-    }
+    /* K7 increment 6: bilinear resize is a custom kernel (the graph's
+     * centerResult:NO alignCorners:NO convention). */
+    NSString *name = [NSString stringWithFormat:@"h3_interpolate_%@",
+                                gpu_dtypes[output_dtype].str];
+    interpolate_args args = {h, w, h_out, w_out, (uint32_t)output_count};
+    return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
 }
 
 int h3_gpu_group_norm(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *input,
@@ -5828,6 +5721,11 @@ int h3_gpu_group_norm(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inpu
     h3_gpu_dtype input_dtype = TENSOR(input).dtype;
     h3_gpu_dtype output_dtype = TENSOR(output).dtype;
     if (TENSOR(weight).dtype != input_dtype || TENSOR(bias).dtype != input_dtype) return 0;
+    /* K7 increment 12: the cross-dtype MPSGraph fallback is gone (the
+     * inc-5b blend precedent). LUP never exercises the cast - the
+     * weight/bias dtype check above already forces every operand to
+     * one dtype - so there is no fallback case to serve. */
+    if (output_dtype != input_dtype) return 0;
     H3GPU *gpu = GPU(opaque);
     size_t inout_count = (size_t)b * c * t * h * w;
     if (!h3_gpu_require_elements(gpu, output, inout_count, @"group_norm output") ||
@@ -5835,57 +5733,24 @@ int h3_gpu_group_norm(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inpu
         !h3_gpu_require_elements(gpu, weight, c, @"group_norm weight") ||
         !h3_gpu_require_elements(gpu, bias, c, @"group_norm bias") ||
         !h3_gpu_require_command(gpu)) return 0;
-    /* K7 increment 6: same-dtype group norm is a custom kernel (one
-     * threadgroup per (batch, group), two-pass Kahan stats); the
-     * MPSGraph path stays for the cross-dtype cast, which LUP never
-     * exercises. c % groups == 0 is assumed, exactly like the graph. */
-    if (output_dtype == input_dtype) {
-        NSString *name = [NSString stringWithFormat:@"h3_group_norm_%@",
-                                    gpu_dtypes[input_dtype].str];
-        const uint32_t plane = t * h * w;
-        group_norm_args args = {(c / groups) * plane, c * plane, plane,
-                                groups};
-        return h3_gpu_dispatch_threadgroups(gpu, name,
-            MTLSizeMake(b * groups, 1, 1), MTLSizeMake(256, 1, 1),
-            ^(id<MTLComputeCommandEncoder> encoder) {
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
-                [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
-                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
-                [encoder setBytes:&args length:sizeof(args) atIndex:4];
-            });
-    }
-    H3Norm *norm = h3_gpu_group_norm_graph(gpu, output_dtype, input_dtype, b, c, t, h, w, groups);
-    if (!norm) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, norm.inoutShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, norm.inoutShape, gpu_dtypes[input_dtype].mps, 0);
-        MPSGraphTensorData *weight_data = h3_gpu_graph_data(
-            weight, norm.weightShape, gpu_dtypes[input_dtype].mps, 1);
-        MPSGraphTensorData *bias_data = h3_gpu_graph_data(
-            bias, norm.biasShape, gpu_dtypes[input_dtype].mps, 1);
-        NSMutableDictionary *feeds = [@{norm.input: input_data,
-                                        norm.weight: weight_data,
-                                        norm.bias: bias_data} mutableCopy];
-        NSDictionary *results = @{norm.output: output_data};
-        @try {
-            [norm.graph encodeToCommandBuffer:command feeds:feeds targetOperations:nil
-                resultsDictionary:results executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph group norm failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    //h3_gpu_stats stats = gpu.stats;
-    //stats.mps_conv_dispatches++;
-    //gpu.stats = stats;
-    return 1;
+    /* K7 increment 6: group norm is a custom kernel (one threadgroup
+     * per (batch, group), two-pass Kahan stats). c % groups == 0 is
+     * assumed, exactly like the graph was. */
+    NSString *name = [NSString stringWithFormat:@"h3_group_norm_%@",
+                                gpu_dtypes[input_dtype].str];
+    const uint32_t plane = t * h * w;
+    group_norm_args args = {(c / groups) * plane, c * plane, plane,
+                            groups};
+    return h3_gpu_dispatch_threadgroups(gpu, name,
+        MTLSizeMake(b * groups, 1, 1), MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
 }
-
 static H3Conv *h3_gpu_conv3d_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
                         uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
                         uint32_t c_out, uint32_t groups,

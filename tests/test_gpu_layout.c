@@ -445,9 +445,10 @@ static void test_interpolate(test_context *test) {
  * The bf16 case uses exactly-representable values written as raw bits,
  * checked at bf16 storage resolution. Interpolate is checked against a
  * pinned CPU reference that mirrors the kernel's dst * scale convention
- * (measured against MPSGraph on a ramp), and against MPSGraph itself
- * through the cross-dtype (f32 -> bf16) path the custom kernel does not
- * take. */
+ * (measured against MPSGraph on a ramp during increment 6; the graph
+ * A/B leg was dropped in increment 12 when the cross-dtype fallbacks
+ * were retired). The tail pins the new contract: cross-dtype
+ * interpolate/group_norm are rejected outright. */
 static void test_group_norm_interp(test_context *test) {
     /* group norm, f32 with a DC offset: b=1 c=8 groups=2, t*h*w=12,
      * so each group spans 48 elements. */
@@ -622,35 +623,26 @@ static void test_group_norm_interp(test_context *test) {
     gpu_ok(test, h3_gpu_submit(test->gpu), "submit interpolate pinned");
     expect_close(i_out, i_ref, i_out_count, "interpolate values differ");
 
-    /* MPS A/B in one window: the custom f32 -> f32 path against the
-     * graph's f32 -> bf16 path (cross-dtype forces the graph). Both
-     * resample in f32; the comparison absorbs the bf16 storage
-     * rounding. */
+    /* K7 increment 12: the cross-dtype MPSGraph fallbacks are gone —
+     * a f32 input into a bf16 output must be rejected outright (the
+     * rejection happens before the command gate, so no window is
+     * needed). */
     h3_gpu_tensor *i_bf16 = own(test, h3_gpu_tensor_new(
         test->gpu, i_out_count, H3_GPU_BF16));
-    gpu_ok(test, h3_gpu_begin(test->gpu), "begin interpolate A/B");
-    gpu_ok(test, h3_gpu_interpolate(test->gpu, i_out, i_in, IC, IH, IW,
-                                    IHO, IWO), "interpolate A/B custom");
-    gpu_ok(test, h3_gpu_interpolate(test->gpu, i_bf16, i_in, IC, IH, IW,
-                                    IHO, IWO), "interpolate A/B graph");
-    gpu_ok(test, h3_gpu_submit(test->gpu), "submit interpolate A/B");
-    float *custom_f32 = malloc(i_out_count * sizeof(*custom_f32));
-    uint16_t *graph_bits = malloc(i_out_count * sizeof(*graph_bits));
-    if (!custom_f32 || !graph_bits) die("host allocation failed");
-    gpu_ok(test, h3_gpu_tensor_read(i_out, custom_f32, i_out_count),
-           "interpolate A/B custom read");
-    gpu_ok(test, h3_gpu_tensor_read(i_bf16, graph_bits, i_out_count),
-           "interpolate A/B graph read");
-    for (size_t index = 0; index < i_out_count; index++) {
-        float graph = bf16_bits_to_f32(graph_bits[index]);
-        float custom = custom_f32[index];
-        if (fabsf(graph - custom) > 0.01f * fabsf(custom) + 0.001f)
-            die("interpolate custom vs graph differ");
-    }
+    require(!h3_gpu_interpolate(test->gpu, i_bf16, i_in, IC, IH, IW,
+                                IHO, IWO),
+            "cross-dtype interpolate accepted (K7 inc 12)");
+    h3_gpu_tensor *g_bf16 = own(test, h3_gpu_tensor_new(
+        test->gpu, g_count, H3_GPU_BF16));
+    /* f32 weight/bias pass the operand check, so the rejection below
+     * must come from the output-dtype gate. */
+    require(!h3_gpu_group_norm(test->gpu, g_bf16, g_in, g_wn, g_bn,
+                               GB, GC, GT, GH, GW, GGROUPS),
+            "cross-dtype group norm accepted (K7 inc 12)");
     free(g_input); free(g_weight); free(g_bias); free(g_ref); free(g_ref_f32);
     free(b_input); free(b_weight); free(b_bias); free(b_in_bits);
     free(b_wn_bits); free(b_bn_bits); free(b_out_bits);
-    free(i_input); free(i_ref); free(custom_f32); free(graph_bits);
+    free(i_input); free(i_ref);
 }
 
 /* K7 increment 5: the LUP temporal ops. Slice and pad are pure data

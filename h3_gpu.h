@@ -648,9 +648,15 @@ int h3_gpu_lora(h3_gpu *gpu, h3_gpu_tensor *inout,
                     uint32_t output_dim, uint32_t rank, uint32_t input_dim,
                     float scale);
 
+/* Bilinear resize, custom kernel only (K7 inc 12): the output must
+ * share the input's dtype — the old cross-dtype MPSGraph fallback is
+ * gone and a mismatch is rejected. */
 int h3_gpu_interpolate(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     uint32_t c, uint32_t h, uint32_t w, uint32_t h_out, uint32_t w_out);
 
+/* Group norm, custom kernel only (K7 inc 12): all operands plus the
+ * output must share one dtype — the old cross-dtype MPSGraph fallback
+ * is gone and a mismatch is rejected. */
 int h3_gpu_group_norm(h3_gpu *gpu, h3_gpu_tensor *output, h3_gpu_tensor *input,
                     const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
