@@ -761,6 +761,22 @@ static void test_temporal_ops(test_context *test) {
     gpu_ok(test, h3_gpu_submit(test->gpu), "submit scale embed");
     expect_close(e_output, e_ref, e_count, "scale embed differs");
 
+    /* K7 increment 13: the cross-dtype MPSGraph fallbacks for
+     * slice/pad/scale_embed are gone — a bf16 output over an f32
+     * input must be rejected outright (before the command gate, so no
+     * window is needed). */
+    h3_gpu_tensor *x_bf16 = own(test, h3_gpu_tensor_new(
+        test->gpu, count, H3_GPU_BF16));
+    require(!h3_gpu_temporal_slice(test->gpu, x_bf16, gpu_input,
+                                   B, C, T, H, W, 2, 5),
+            "cross-dtype temporal slice accepted (K7 inc 13)");
+    require(!h3_gpu_temporal_pad(test->gpu, x_bf16, gpu_input,
+                                 B, C, T, H, W, 2),
+            "cross-dtype temporal pad accepted (K7 inc 13)");
+    require(!h3_gpu_scale_embed(test->gpu, x_bf16, gpu_input,
+                                e_gpu_embed, B, C, T, H, W),
+            "cross-dtype scale embed accepted (K7 inc 13)");
+
     /* temporal_blend: in-place ramp-weighted chunk accumulation. The
      * window [offset, offset + t_chunk) has a head ramp, an
      * unweighted middle, and a tail ramp; frames outside the window

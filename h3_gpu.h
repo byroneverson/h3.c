@@ -669,13 +669,21 @@ int h3_gpu_conv3d(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input
                     uint32_t kernel_t, uint32_t kernel_h, uint32_t kernel_w,
                     uint32_t pad_t, uint32_t pad_h, uint32_t pad_w);
 
+/* Modulation out = in * (1 + scale) + shift, custom kernel only
+ * (K7 inc 13): output, input, and embed must share one dtype — the
+ * old cross-dtype MPSGraph fallback is gone and a mismatch is
+ * rejected. */
 int h3_gpu_scale_embed(h3_gpu *gpu, h3_gpu_tensor *output, h3_gpu_tensor *input, const h3_gpu_tensor *embed,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w);
 
+/* Clamp-to-edge temporal pad, custom kernel only (K7 inc 13):
+ * same-dtype contract as h3_gpu_scale_embed. */
 int h3_gpu_temporal_pad(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
                     uint32_t overlap);
 
+/* Temporal gather slice, custom kernel only (K7 inc 13): same-dtype
+ * contract as h3_gpu_scale_embed. */
 int h3_gpu_temporal_slice(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
                     uint32_t start, uint32_t end);

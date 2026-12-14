@@ -120,37 +120,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3Conv
 @end
 
-@interface H3Embed : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *embed;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inoutShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *embedShape;
-@end
-@implementation H3Embed
-@end
-
-@interface H3Pad : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3Pad
-@end
-
-@interface H3Slice : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3Slice
-@end
-
 @interface H3GPU : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
@@ -165,9 +134,6 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Tensor *> *mmaInputPadCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Embed *> *embedCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Pad *> *padCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Slice *> *sliceCache;
 @property(nonatomic, strong) MPSCommandBuffer *mpsCommand;
 @property(nonatomic) BOOL reuseMPSCommandDefault;
 @property(nonatomic, copy) NSString *lastError;
@@ -610,9 +576,6 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         // inc 5/6 kernels bypass these mechanisms for same-dtype
         // traffic; the initializations below make the remaining
         // cross-dtype fallbacks actually cache.
-        gpu.embedCache = [NSMutableDictionary dictionary];
-        gpu.padCache = [NSMutableDictionary dictionary];
-        gpu.sliceCache = [NSMutableDictionary dictionary];
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
             return NULL;
@@ -5860,42 +5823,17 @@ int h3_gpu_conv3d(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tensor *in
     return 1;
 }
 
-static H3Embed *h3_gpu_scale_embed_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                         uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat: @"%u:%u:%u:%u:%u", b, c, t, h, w];
-        H3Embed *cached = gpu.embedCache[key];
-        if (cached) return cached;
-        H3Embed *emb = [[H3Embed alloc] init];
-        emb.graph = [[MPSGraph alloc] init];
-        emb.inoutShape  = @[@(b), @(c), @(t), @(h), @(w)];
-        uint32_t c_emb = c * 2;
-        emb.embedShape = @[ @1, @(c_emb), @1, @1, @1 ];
-        emb.input = [emb.graph placeholderWithShape:emb.inoutShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        emb.embed = [emb.graph placeholderWithShape:emb.embedShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        // Slice scale: [B, 0 : channels, 1, 1, 1]
-        MPSGraphTensor *scale = [emb.graph sliceTensor:emb.embed dimension:1 start:0 length:c name:nil];
-        // Slice shift: [B, channels : channels, 1, 1, 1]
-        MPSGraphTensor *shift = [emb.graph sliceTensor:emb.embed dimension:1 start:c length:c name:nil];
-        // Create constant 1.0 scalar in bfloat16: (1.0 + scale)
-        MPSGraphTensor *one = [emb.graph constantWithScalar:1.0 dataType:gpu_dtypes[input_dtype].mps];
-        MPSGraphTensor *one_plus_scale = [emb.graph additionWithPrimaryTensor:scale secondaryTensor:one name:nil];
-        // Modulate tensor: scaled = input * (1.0 + scale)
-        MPSGraphTensor *scaled = [emb.graph multiplicationWithPrimaryTensor:emb.input secondaryTensor:one_plus_scale name:nil];
-        // Add shift: output = scaled + shift
-        MPSGraphTensor *output = [emb.graph additionWithPrimaryTensor:scaled secondaryTensor:shift name:nil];
-        emb.output = [emb.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.embedCache[key] = emb;
-        return emb;
-    }
-}
-
 int h3_gpu_scale_embed(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *input, const h3_gpu_tensor *embed,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w) {
     if (!b || !c || !t || !h || !w) return 0;
     h3_gpu_dtype input_dtype = TENSOR(input).dtype;
     h3_gpu_dtype output_dtype = TENSOR(output).dtype;
     if (TENSOR(embed).dtype != input_dtype) return 0;
+    /* K7 increment 13: the cross-dtype MPSGraph fallback is gone (the
+     * inc-5b blend / inc-12 precedent). LUP allocates every tensor
+     * with the checkpoint dtype, so the graph's cast was never live
+     * and there is no fallback case to serve. */
+    if (output_dtype != input_dtype) return 0;
     H3GPU *gpu = GPU(opaque);
     size_t inout_count = (size_t)b * c * t * h * w;
     size_t embed_count = (size_t)c * 2;
@@ -5903,74 +5841,19 @@ int h3_gpu_scale_embed(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inp
         !h3_gpu_require_elements(gpu, input, inout_count, @"scale_embed input") ||
         !h3_gpu_require_elements(gpu, embed, embed_count, @"scale_embed embed") ||
         !h3_gpu_require_command(gpu)) return 0;
-    /* K7 increment 5b: same-dtype modulation is a custom kernel (the
-     * graph rounded three times in the storage dtype; the kernel
-     * widens to f32 and rounds once); the MPSGraph path stays for the
-     * cross-dtype cast, which LUP never exercises. */
-    if (output_dtype == input_dtype) {
-        NSString *name = [NSString stringWithFormat:@"h3_scale_embed_%@",
-                                    gpu_dtypes[output_dtype].str];
-        scale_embed_args args = {t * h * w, c, (uint32_t)inout_count};
-        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)inout_count,
-            ^(id<MTLComputeCommandEncoder> encoder) {
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(embed).buffer offset:0 atIndex:1];
-                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:2];
-                [encoder setBytes:&args length:sizeof(args) atIndex:3];
-            });
-    }
-    H3Embed *emb = h3_gpu_scale_embed_graph(gpu, output_dtype, input_dtype, b, c, t, h, w);
-    if (!emb) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, emb.inoutShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, emb.inoutShape, gpu_dtypes[input_dtype].mps, 0);
-        MPSGraphTensorData *embed_data = h3_gpu_graph_data(
-            embed, emb.embedShape, gpu_dtypes[input_dtype].mps, 0);
-        NSMutableDictionary *feeds = [@{emb.input: input_data,
-                                        emb.embed: embed_data} mutableCopy];
-        NSDictionary *results = @{emb.output: output_data};
-        @try {
-            [emb.graph encodeToCommandBuffer:command feeds:feeds targetOperations:nil
-                            resultsDictionary:results executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph scale embed failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    //h3_gpu_stats stats = gpu.stats;
-    //stats.mps_conv_dispatches++;
-    //gpu.stats = stats;
-    return 1;
-}
-
-
-static inline H3Pad *h3_gpu_temporal_pad_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                    uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
-                                    uint32_t overlap) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u:%u:%u:%u:%u",
-            output_dtype, input_dtype,
-            b, c, t, h, w, overlap];
-        H3Pad *cached = gpu.padCache[key];
-        if (cached) return cached;
-        H3Pad *pad = [[H3Pad alloc] init];
-        pad.graph = [[MPSGraph alloc] init];
-        pad.inputShape = @[ @(b), @(c), @(t), @(h), @(w) ];
-        uint32_t t_pad = t + (overlap * 2);
-        pad.outputShape = @[@(b), @(c), @(t_pad), @(h), @(w)];
-        pad.input = [pad.graph placeholderWithShape:pad.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        NSArray<NSNumber *> *leftPadding  = @[@0, @0, @(overlap), @0, @0];
-        NSArray<NSNumber *> *rightPadding = @[ @0, @0, @(overlap), @0, @0 ];
-        MPSGraphTensor *output = [pad.graph padTensor:pad.input withPaddingMode:MPSGraphPaddingModeClampToEdge
-                                    leftPadding:leftPadding rightPadding:rightPadding constantValue:0.0 name:nil];
-        pad.output = [pad.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.padCache[key] = pad;
-        return pad;
-    }
+    /* K7 increment 5b: modulation is a custom kernel (the graph
+     * rounded three times in the storage dtype; the kernel widens to
+     * f32 and rounds once). */
+    NSString *name = [NSString stringWithFormat:@"h3_scale_embed_%@",
+                                gpu_dtypes[output_dtype].str];
+    scale_embed_args args = {t * h * w, c, (uint32_t)inout_count};
+    return h3_gpu_dispatch_1d(gpu, name, (uint32_t)inout_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(embed).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        });
 }
 
 int h3_gpu_temporal_pad(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tensor *input,
@@ -5978,78 +5861,27 @@ int h3_gpu_temporal_pad(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tens
                             uint32_t overlap) {
     h3_gpu_dtype input_dtype = TENSOR(input).dtype;
     h3_gpu_dtype output_dtype = TENSOR(output).dtype;
+    /* K7 increment 13: the cross-dtype MPSGraph fallback is gone (the
+     * inc-5b blend / inc-12 precedent). Every LUP tensor carries the
+     * checkpoint dtype, so the graph's cast was never live. */
+    if (output_dtype != input_dtype) return 0;
     H3GPU *gpu = GPU(opaque);
     size_t output_count = (size_t)b * c * (t + overlap * 2) * h * w;
     size_t input_count = (size_t)b * c * t * h * w;
     if (!h3_gpu_require_elements(gpu, output, output_count, @"pad output") ||
         !h3_gpu_require_elements(gpu, input, input_count, @"pad input") ||
         !h3_gpu_require_command(gpu)) return 0;
-    /* K7 increment 5: same-dtype pad is a custom kernel (clamp-to-edge
-     * temporal copy); the MPSGraph path stays for the cross-dtype cast,
-     * which LUP never exercises (every LUP tensor carries the checkpoint
-     * dtype). */
-    if (output_dtype == input_dtype) {
-        NSString *name = [NSString stringWithFormat:@"h3_temporal_pad_%@",
-                                    gpu_dtypes[output_dtype].str];
-        temporal_pad_args args = {t, t + overlap * 2, h * w, overlap,
-                                  (uint32_t)output_count};
-        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
-            ^(id<MTLComputeCommandEncoder> encoder) {
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
-                [encoder setBytes:&args length:sizeof(args) atIndex:2];
-            });
-    }
-    H3Pad *pad = h3_gpu_temporal_pad_graph(gpu, output_dtype, input_dtype, b, c, t, h, w, overlap);
-    if (!pad) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, pad.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, pad.inputShape, gpu_dtypes[input_dtype].mps, 0);
-        NSMutableDictionary *feeds = [@{pad.input: input_data} mutableCopy];
-        NSDictionary *results = @{pad.output: output_data};
-        @try {
-            [pad.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph temporal pad failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    //h3_gpu_stats stats = gpu.stats;
-    //stats.mps_conv_dispatches++;
-    //gpu.stats = stats;
-    return 1;
-}
-
-static inline H3Slice *h3_gpu_temporal_slice_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                    uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
-                                    uint32_t start, uint32_t end) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u:%u:%u:%u:%u:%u",
-            output_dtype, input_dtype,
-            b, c, t, h, w, start, end];
-        H3Slice *cached = gpu.sliceCache[key];
-        if (cached) return cached;
-        H3Slice *slice = [[H3Slice alloc] init];
-        slice.graph = [[MPSGraph alloc] init];
-        slice.inputShape = @[ @(b), @(c), @(t), @(h), @(w) ];
-        uint32_t count = end - start;
-        slice.outputShape = @[@(b), @(c), @(count), @(h), @(w)];
-        slice.input = [slice.graph placeholderWithShape:slice.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        NSArray<NSNumber *> *starts  = @[ @(0), @(0), @(start), @(0), @(0) ];
-        NSArray<NSNumber *> *ends    = @[ @(b), @(c), @(end),   @(h), @(w) ];
-        NSArray<NSNumber *> *strides = @[ @(1), @(1), @(1),     @(1), @(1) ];
-        MPSGraphTensor *output = [slice.graph sliceTensor:slice.input
-                                    starts:starts ends:ends strides:strides name:nil];
-        slice.output = [slice.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.sliceCache[key] = slice;
-        return slice;
-    }
+    /* K7 increment 5: clamp-to-edge temporal copy, custom kernel. */
+    NSString *name = [NSString stringWithFormat:@"h3_temporal_pad_%@",
+                                gpu_dtypes[output_dtype].str];
+    temporal_pad_args args = {t, t + overlap * 2, h * w, overlap,
+                              (uint32_t)output_count};
+    return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
 }
 
 int h3_gpu_temporal_slice(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tensor *input,
@@ -6057,51 +5889,27 @@ int h3_gpu_temporal_slice(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_te
                             uint32_t start, uint32_t end) {
     h3_gpu_dtype input_dtype = TENSOR(input).dtype;
     h3_gpu_dtype output_dtype = TENSOR(output).dtype;
+    /* K7 increment 13: the cross-dtype MPSGraph fallback is gone (the
+     * inc-5b blend / inc-12 precedent). Every LUP tensor carries the
+     * checkpoint dtype, so the graph's cast was never live. */
+    if (output_dtype != input_dtype) return 0;
     H3GPU *gpu = GPU(opaque);
     size_t output_count = (size_t)b * c * (end - start) * h * w;
     size_t input_count = (size_t)b * c * t * h * w;
     if (!h3_gpu_require_elements(gpu, output, output_count, @"slice output") ||
         !h3_gpu_require_elements(gpu, input, input_count, @"slice input") ||
         !h3_gpu_require_command(gpu)) return 0;
-    /* K7 increment 5: same-dtype slice is a custom kernel (temporal
-     * gather); the MPSGraph path stays for the cross-dtype cast, which
-     * LUP never exercises. */
-    if (output_dtype == input_dtype) {
-        NSString *name = [NSString stringWithFormat:@"h3_temporal_slice_%@",
-                                    gpu_dtypes[output_dtype].str];
-        temporal_slice_args args = {t, end - start, h * w, start,
-                                    (uint32_t)output_count};
-        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
-            ^(id<MTLComputeCommandEncoder> encoder) {
-                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
-                [encoder setBytes:&args length:sizeof(args) atIndex:2];
-            });
-    }
-    H3Slice *slice = h3_gpu_temporal_slice_graph(gpu, output_dtype, input_dtype, b, c, t, h, w, start, end);
-    if (!slice) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, slice.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, slice.inputShape, gpu_dtypes[input_dtype].mps, 0);
-        NSMutableDictionary *feeds = [@{slice.input: input_data} mutableCopy];
-        NSDictionary *results = @{slice.output: output_data};
-        @try {
-            [slice.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph temporal slice failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    //h3_gpu_stats stats = gpu.stats;
-    //stats.mps_conv_dispatches++;
-    //gpu.stats = stats;
-    return 1;
+    /* K7 increment 5: temporal gather, custom kernel. */
+    NSString *name = [NSString stringWithFormat:@"h3_temporal_slice_%@",
+                                gpu_dtypes[output_dtype].str];
+    temporal_slice_args args = {t, end - start, h * w, start,
+                                (uint32_t)output_count};
+    return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
 }
 
 int h3_gpu_temporal_blend(h3_gpu *opaque, h3_gpu_tensor *inout, const h3_gpu_tensor *chunk,
