@@ -420,7 +420,10 @@ static inline int h3_gpu_dispatch_threadgroups(H3GPU *gpu, NSString *name,
  * threadgroup). Direct is ahead from 128 through 16,384 (+38% at 128,
  * +14% at 4,096, +9.4% at the production 8,009), a wash at ~15,360,
  * and collapsed by 24,576 (−8.4%) once a head's K/V falls out of
- * cache. See docs/kernel-rewrite-plan.md §4b E8.1. */
+ * cache. See docs/kernel-rewrite-plan.md §4b E8.1. Superseded by K7
+ * increment 15b: the eight-sg staged f16 kernel is the default route
+ * at every sequence now (it beats both incumbents everywhere); the
+ * boundary is kept for the A/B hatches' history. */
 #define H3_FLASH_F16_DIRECT_MAX 16384u
 
 /* E11.1: the same boundary for bf16, and it is four times further out.
@@ -719,8 +722,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_sdpa_flash_direct_f16"];
             [names addObject:@"h3_sdpa_flash_emu_staged_bf16"];
             // K7 increment 15b: the eight-simdgroup staged structure
-            // (A/B hatch: H3_FLASH_BF16_MODE=staged8).
+            // (A/B hatches: H3_FLASH_BF16_MODE=staged8,
+            // H3_FLASH_F16_MODE=staged8).
             [names addObject:@"h3_sdpa_flash_staged8_emu_bf16"];
+            [names addObject:@"h3_sdpa_flash_staged8_f16"];
             [names addObject:@"h3_sdpa_vt_u16"];
             // K7 increment 15: the f32 head_dim-64 twin (video VAE
             // decoder attention), staged structure — no V^T pre-pass.
@@ -2682,26 +2687,30 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                           const h3_gpu_tensor *value, uint32_t sequence,
                           uint32_t heads, uint32_t head_dim, float scale,
                           int output_head_major) {
-    /* E8.1: two structures, one dtype, and the sequence picks. The
-     * staged kernel shares each K/V tile across four simdgroups, which
-     * pays once the sequence is long enough for that traffic to
-     * dominate; below the crossover the device-direct twin wins on
-     * warps (eight, not four) and on not putting a K/V staging barrier
-     * in the tile chain. H3_FLASH_F16_MODE=stage|direct pins one for
-     * benchmarking; unset means route by sequence. */
+    /* E8.1 routed two structures by sequence; K7 increment 15b
+     * superseded the routing: the eight-simdgroup staged structure
+     * (h3_sdpa_flash_staged8_f16) measured above BOTH incumbents at
+     * every length — 7.0-7.7 TF flat from 1,797 to 131,072, against
+     * the device-direct twin's decline (7.53 at 4,096 down to 6.20 at
+     * 28,800 — the K/V restreaming decline, E11.1) and the 4-sg
+     * staged kernel's ~6.6 ceiling. It also folds away the V^T
+     * pre-pass, so the f16 route is one kernel at every sequence.
+     * H3_FLASH_F16_MODE=direct|staged|staged8 pins one for A/B. */
     const char *mode = getenv("H3_FLASH_F16_MODE");
-    int direct = sequence <= H3_FLASH_F16_DIRECT_MAX;
-    if (mode && (strcmp(mode, "staged") == 0 || strcmp(mode, "stage") == 0))
-        direct = 0;
-    else if (mode && strcmp(mode, "direct") == 0) direct = 1;
+    int staged8 = 1;
+    int direct = 0;
+    if (mode && strcmp(mode, "direct") == 0) { staged8 = 0; direct = 1; }
+    else if (mode && (strcmp(mode, "staged") == 0 ||
+                      strcmp(mode, "stage") == 0)) { staged8 = 0; }
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_F16,
-                                  direct ? @"h3_sdpa_flash_direct_f16"
-                                         : @"h3_sdpa_flash_f16",
+                                  staged8 ? @"h3_sdpa_flash_staged8_f16"
+                                  : direct ? @"h3_sdpa_flash_direct_f16"
+                                           : @"h3_sdpa_flash_f16",
                                   direct ? 0 : 1, 128,
                                   direct ? @"h3_sdpa_vt_u16" : nil,
-                                  direct ? 256 : 128);
+                                  staged8 ? 256 : (direct ? 256 : 128));
 }
 
 // K7 increment 15: the f32 flash entry for the video VAE decoder's
