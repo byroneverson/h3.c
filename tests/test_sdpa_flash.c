@@ -237,7 +237,8 @@ static void run_flash_case(h3_gpu *gpu, uint32_t sequence, uint32_t heads,
     const char *mode = getenv(flavor->dtype == H3_GPU_F16
                                   ? "H3_FLASH_F16_MODE"
                                   : "H3_FLASH_BF16_MODE");
-    const int staged_structure = mode && strcmp(mode, "staged") == 0;
+    const int staged_structure = mode && (strcmp(mode, "staged") == 0 ||
+                                          strcmp(mode, "staged8") == 0);
     const int expected_dispatches = staged_structure ? 1 : 2;
     require(after.direct_dispatches >=
                 before.direct_dispatches + expected_dispatches,

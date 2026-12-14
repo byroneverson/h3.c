@@ -718,6 +718,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // staged above it.
             [names addObject:@"h3_sdpa_flash_direct_f16"];
             [names addObject:@"h3_sdpa_flash_emu_staged_bf16"];
+            // K7 increment 15b: the eight-simdgroup staged structure
+            // (A/B hatch: H3_FLASH_BF16_MODE=staged8).
+            [names addObject:@"h3_sdpa_flash_staged8_emu_bf16"];
             [names addObject:@"h3_sdpa_vt_u16"];
             // K7 increment 15: the f32 head_dim-64 twin (video VAE
             // decoder attention), staged structure — no V^T pre-pass.
@@ -2653,16 +2656,19 @@ int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *opaque, h3_gpu_tensor *output,
                                int output_head_major) {
     const char *mode = getenv("H3_FLASH_BF16_MODE");
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
+    int staged8 = 0;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
+    else if (mode && strcmp(mode, "staged8") == 0) { staged = 1; staged8 = 1; }
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  staged ? @"h3_sdpa_flash_emu_staged_bf16"
-                                         : @"h3_sdpa_flash_emu_direct_bf16",
+                                  staged8 ? @"h3_sdpa_flash_staged8_emu_bf16"
+                                  : staged ? @"h3_sdpa_flash_emu_staged_bf16"
+                                           : @"h3_sdpa_flash_emu_direct_bf16",
                                   staged ? 1 : 0, 128,
                                   staged ? nil : @"h3_sdpa_vt_u16",
-                                  staged ? 128 : 256);
+                                  staged8 ? 256 : (staged ? 128 : 256));
 }
 
 // f16 twin (the --use-f16-dit path): E5 staged-K/V variant (gemini
