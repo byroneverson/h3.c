@@ -32,8 +32,9 @@ typedef struct {
     uint64_t tensor_allocations;
     uint64_t direct_dispatches;
     /* MPSGraph linear-class dispatches. K7 increment 10 removed
-     * MPSGraph from every linear function; only the dormant
-     * cross-dtype LoRA merge graph still increments this. */
+     * MPSGraph from every linear function; increment 11 retired the
+     * last site (the dormant cross-dtype LoRA merge graph). This
+     * counter stays 0 forever — kept for ABI stability. */
     uint64_t mps_linear_dispatches;
     /* h3_gpu_linear dispatches that ran the register-streaming simdgroup
      * MMA linear kernel (Apple7-9 F16 / BF16 / F32) instead of the
@@ -635,11 +636,13 @@ int h3_gpu_mlp_scale_256_f16(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_te
                     const h3_gpu_tensor *fc1_weight, const h3_gpu_tensor *fc2_weight,
                     uint32_t rows, uint32_t input_dim, uint32_t hidden_dim, uint32_t output_dim);
 
-/* inout += scale * (lora_b @ lora_a), computed as one cached MPSGraph. The
- * scale is the LoRA application strength (1.0 = full merge); it is baked
- * into the cached graph (quantized into the cache key), so distinct scales
- * get distinct graphs. A zero scale is a no-op that returns 1; a negative or
- * NaN scale fails. */
+/* inout += scale * (lora_b @ lora_a), computed by the h3_lora_merge_*
+ * kernel family: same-dtype merges ride h3_lora_merge_<dtype>, cross-dtype
+ * merges (lora operands in a different dtype than the base) ride
+ * h3_lora_merge_<inout>_from_<lora>. The dot widens to f32 and the
+ * result rounds once on store. The scale is the LoRA application
+ * strength (1.0 = full merge), quantized to 1/1024 steps. A zero scale
+ * is a no-op that returns 1; a negative or NaN scale fails. */
 int h3_gpu_lora(h3_gpu *gpu, h3_gpu_tensor *inout,
                     const h3_gpu_tensor *lora_b, const h3_gpu_tensor *lora_a,
                     uint32_t output_dim, uint32_t rank, uint32_t input_dim,

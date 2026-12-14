@@ -704,9 +704,13 @@ H3_INTERPOLATE_KERNEL(h3_interpolate_f16, half, float, half)
 // merged into. One thread per output element: the rank-long dot product
 // widens to f32, scales, and adds to the base in f32, rounding once on
 // store (the graph rounded the matmul result to the storage dtype before
-// scaling, so the kernel is strictly more accurate). Same-dtype only; the
-// MPSGraph path stays for the cross-dtype cast, which no caller
-// exercises. The lora_a reads are coalesced across n and the lora_b row
+// scaling, so the kernel is strictly more accurate). K7 increment 7
+// shipped the three same-dtype kernels; increment 10 removed MPSGraph
+// from every linear function but kept the dormant cross-dtype graph,
+// and increment 11 retired that graph too — the six cross-dtype
+// kernels below (h3_lora_merge_<inout>_from_<lora>) load each operand
+// in its own dtype and widen to f32, the same chain as the same-dtype
+// kernels. The lora_a reads are coalesced across n and the lora_b row
 // is a broadcast within a warp.
 struct lora_merge_args {
     uint rank;       // K
@@ -715,11 +719,11 @@ struct lora_merge_args {
     float scale;     // the graph's quantized multiplier (scale_milli/1024)
 };
 
-#define H3_LORA_MERGE_KERNEL(NAME, T, F32, STORE)                            \
-kernel void NAME(device const T *lora_b [[buffer(0)]],                        \
-                 device const T *lora_a [[buffer(1)]],                        \
-                 device T *inout [[buffer(2)]],                               \
-                 constant lora_merge_args &args [[buffer(3)]],                \
+#define H3_LORA_MERGE_KERNEL(NAME, TB, FB, TA, FA, TI, FI, STORE)             \
+kernel void NAME(device const TB *lora_b [[buffer(0)]],                        \
+                 device const TA *lora_a [[buffer(1)]],                        \
+                 device TI *inout [[buffer(2)]],                               \
+                 constant lora_merge_args &args [[buffer(3)]],                 \
                  uint gid [[thread_position_in_grid]]) {                      \
     if (gid >= args.count) return;                                            \
     const uint m = gid / args.input_dim;                                      \
@@ -727,15 +731,35 @@ kernel void NAME(device const T *lora_b [[buffer(0)]],                        \
     const uint b_base = m * args.rank;                                        \
     float acc = 0.0f;                                                         \
     for (uint k = 0; k < args.rank; k++)                                      \
-        acc += F32(lora_b[b_base + k]) *                                      \
-               F32(lora_a[k * args.input_dim + n]);                           \
-    inout[gid] = STORE(F32(inout[gid]) + acc * args.scale);                   \
+        acc += FB(lora_b[b_base + k]) *                                       \
+               FA(lora_a[k * args.input_dim + n]);                            \
+    inout[gid] = STORE(FI(inout[gid]) + acc * args.scale);                    \
 }
 
-H3_LORA_MERGE_KERNEL(h3_lora_merge_f32, float, float, float)
-H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16, ushort, h3_bf16_to_f32,
-                     h3_f32_to_bf16)
-H3_LORA_MERGE_KERNEL(h3_lora_merge_f16, half, float, half)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f32, float, float, float, float, float,
+                     float, float)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16, ushort, h3_bf16_to_f32, ushort,
+                     h3_bf16_to_f32, ushort, h3_bf16_to_f32, h3_f32_to_bf16)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f16, half, float, half, float, half,
+                     float, half)
+
+/* K7 increment 11: the cross-dtype merges — lora_b/lora_a in their own
+ * dtype, the base and result in the inout dtype. No caller exercises
+ * these (every caller loads base + lora with the same dtype fn); they
+ * exist so the retired MPSGraph's full dtype matrix has a custom-kernel
+ * replacement. */
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f32_from_bf16, ushort, h3_bf16_to_f32,
+                     ushort, h3_bf16_to_f32, float, float, float)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f32_from_f16, half, float, half, float,
+                     float, float, float)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16_from_f32, float, float, float, float,
+                     ushort, h3_bf16_to_f32, h3_f32_to_bf16)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16_from_f16, half, float, half, float,
+                     ushort, h3_bf16_to_f32, h3_f32_to_bf16)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f16_from_f32, float, float, float, float,
+                     half, float, half)
+H3_LORA_MERGE_KERNEL(h3_lora_merge_f16_from_bf16, ushort, h3_bf16_to_f32,
+                     ushort, h3_bf16_to_f32, half, float, half)
 
 struct patchify_params {
     uint p_w;    // w / 2

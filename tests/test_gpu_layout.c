@@ -894,12 +894,139 @@ static void lora_merge_half_case(test_context *test, h3_gpu_dtype dtype,
     free(out_bits);
 }
 
+/* K7 inc 11: cross-dtype LoRA merge — the base is stored in
+ * base_dtype, the lora operands in lora_dtype, riding the
+ * h3_lora_merge_<base>_from_<lora> kernel. The inputs are exactly
+ * representable in both dtypes, so the reference is the f32 merge of
+ * the stored (encoded) inputs — the kernel's chain: widen the lora
+ * operands to f32, accumulate the dot in f32, scale, add the widened
+ * base, round once on store to base_dtype. Compared at base
+ * resolution. */
+static void lora_merge_cross_case(test_context *test, h3_gpu_dtype base_dtype,
+                                  h3_gpu_dtype lora_dtype,
+                                  const float *base, const float *lora_b,
+                                  const float *lora_a, uint32_t out_dim,
+                                  uint32_t rank, uint32_t in_dim, float scale,
+                                  const char *label) {
+    size_t out_count = (size_t)out_dim * in_dim;
+    size_t b_count = (size_t)out_dim * rank;
+    size_t a_count = (size_t)rank * in_dim;
+    /* Encode each operand into its storage bits and decode back to the
+     * f32 round-trip value the reference uses (identity for f32). */
+    uint16_t (*encode)(float);
+    float (*decode)(uint16_t);
+    if (lora_dtype == H3_GPU_BF16) {
+        encode = f32_to_bf16_bits;
+        decode = bf16_bits_to_f32;
+    } else {
+        encode = f32_to_f16_bits;
+        decode = f16_bits_to_f32;
+    }
+    const int lora_is_f32 = lora_dtype == H3_GPU_F32;
+    uint16_t *b_bits = lora_is_f32 ? NULL
+        : malloc(b_count * sizeof(*b_bits));
+    uint16_t *a_bits = lora_is_f32 ? NULL
+        : malloc(a_count * sizeof(*a_bits));
+    float *b_f32 = malloc(b_count * sizeof(*b_f32));
+    float *a_f32 = malloc(a_count * sizeof(*a_f32));
+    uint16_t *base_bits = malloc(out_count * sizeof(*base_bits));
+    float *base_f32 = malloc(out_count * sizeof(*base_f32));
+    float *out_f32 = malloc(out_count * sizeof(*out_f32));
+    uint16_t *out_bits = malloc(out_count * sizeof(*out_bits));
+    if (!b_f32 || !a_f32 || !base_bits || !base_f32 || !out_f32 || !out_bits ||
+        (!lora_is_f32 && (!b_bits || !a_bits)))
+        die("host allocation failed");
+    if (lora_is_f32) {
+        memcpy(b_f32, lora_b, b_count * sizeof(*b_f32));
+        memcpy(a_f32, lora_a, a_count * sizeof(*a_f32));
+    } else {
+        for (size_t i = 0; i < b_count; i++) {
+            b_bits[i] = encode(lora_b[i]);
+            b_f32[i] = decode(b_bits[i]);
+        }
+        for (size_t i = 0; i < a_count; i++) {
+            a_bits[i] = encode(lora_a[i]);
+            a_f32[i] = decode(a_bits[i]);
+        }
+    }
+    const int base_is_f32 = base_dtype == H3_GPU_F32;
+    if (base_is_f32) {
+        memcpy(base_f32, base, out_count * sizeof(*base_f32));
+    } else {
+        uint16_t (*bencode)(float);
+        if (base_dtype == H3_GPU_BF16) {
+            bencode = f32_to_bf16_bits;
+        } else {
+            bencode = f32_to_f16_bits;
+        }
+        for (size_t i = 0; i < out_count; i++) base_bits[i] = bencode(base[i]);
+        for (size_t i = 0; i < out_count; i++)
+            base_f32[i] = base_dtype == H3_GPU_BF16
+                ? bf16_bits_to_f32(base_bits[i])
+                : f16_bits_to_f32(base_bits[i]);
+    }
+    h3_gpu_tensor *t_base = own(test, h3_gpu_tensor_new(test->gpu, out_count,
+                                                        base_dtype));
+    h3_gpu_tensor *t_b = own(test, h3_gpu_tensor_new(test->gpu, b_count,
+                                                      lora_dtype));
+    h3_gpu_tensor *t_a = own(test, h3_gpu_tensor_new(test->gpu, a_count,
+                                                      lora_dtype));
+    gpu_ok(test, h3_gpu_tensor_write(t_base,
+            base_is_f32 ? (const void *)base_f32 : (const void *)base_bits,
+            out_count), "cross lora base write");
+    gpu_ok(test, h3_gpu_tensor_write(t_b,
+            lora_is_f32 ? (const void *)b_f32 : (const void *)b_bits,
+            b_count), "cross lora b write");
+    gpu_ok(test, h3_gpu_tensor_write(t_a,
+            lora_is_f32 ? (const void *)a_f32 : (const void *)a_bits,
+            a_count), "cross lora a write");
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin cross lora merge");
+    gpu_ok(test, h3_gpu_lora(test->gpu, t_base, t_b, t_a, out_dim, rank,
+                             in_dim, scale), "cross lora merge");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit cross lora merge");
+    gpu_ok(test, h3_gpu_tensor_read(t_base,
+            base_is_f32 ? (void *)out_f32 : (void *)out_bits, out_count),
+           "cross lora read");
+    for (uint32_t i = 0; i < out_dim; i++) {
+        for (uint32_t j = 0; j < in_dim; j++) {
+            float sum = 0.0f;
+            for (uint32_t k = 0; k < rank; k++)
+                sum += b_f32[i * rank + k] * a_f32[k * in_dim + j];
+            float want = base_f32[i * in_dim + j] + scale * sum;
+            float got;
+            if (base_is_f32) {
+                got = out_f32[i * in_dim + j];
+            } else if (base_dtype == H3_GPU_BF16) {
+                got = bf16_bits_to_f32(out_bits[i * in_dim + j]);
+            } else {
+                got = f16_bits_to_f32(out_bits[i * in_dim + j]);
+            }
+            if (fabsf(got - want) > 0.01f * fabsf(want) + 0.001f) die(label);
+        }
+    }
+    free(b_bits);
+    free(a_bits);
+    free(b_f32);
+    free(a_f32);
+    free(base_bits);
+    free(base_f32);
+    free(out_f32);
+    free(out_bits);
+}
+
 /* LoRA merge: inout += scale * (lora_b @ lora_a). The f32 case uses
  * exactly representable values and binary scales, so it matches the host
  * reference bit-for-bit across all three scales. The bf16/f16 cases ride
- * the same-dtype kernel and are compared at storage resolution. A zero
- * scale is a successful no-op, and negative or NaN scales are rejected. */
+ * the same-dtype kernel and are compared at storage resolution. The six
+ * cross-dtype cases (K7 inc 11) ride h3_lora_merge_<base>_from_<lora>
+ * and are compared at base resolution. A zero scale is a successful
+ * no-op, and negative or NaN scales are rejected. No case may take an
+ * MPSGraph dispatch path — the linear class is MPS-free since inc 10,
+ * and the cross-dtype graph was retired in inc 11. */
 static void test_gpu_lora(test_context *test) {
+    h3_gpu_stats before, after;
+    require(h3_gpu_get_stats(test->gpu, &before),
+            "cannot read Metal statistics");
     enum { OUT = 4, RANK = 2, IN = 3 };
     size_t out_count = (size_t)OUT * IN;
     size_t b_count = (size_t)OUT * RANK;
@@ -950,6 +1077,33 @@ static void test_gpu_lora(test_context *test) {
                          OUT, RANK, IN, 0.5f,
                          "f16 lora merge differs from the host reference");
 
+    /* K7 inc 11: the full cross-dtype matrix, all six combinations.
+     * Compared at base resolution (the base dtype rounds the result). */
+    lora_merge_cross_case(test, H3_GPU_F32, H3_GPU_BF16, base, lora_b,
+                          lora_a, OUT, RANK, IN, 0.5f,
+                          "f32 base / bf16 lora merge differs from the host "
+                          "reference");
+    lora_merge_cross_case(test, H3_GPU_F32, H3_GPU_F16, base, lora_b,
+                          lora_a, OUT, RANK, IN, 0.5f,
+                          "f32 base / f16 lora merge differs from the host "
+                          "reference");
+    lora_merge_cross_case(test, H3_GPU_BF16, H3_GPU_F32, base, lora_b,
+                          lora_a, OUT, RANK, IN, 0.5f,
+                          "bf16 base / f32 lora merge differs from the host "
+                          "reference");
+    lora_merge_cross_case(test, H3_GPU_BF16, H3_GPU_F16, base, lora_b,
+                          lora_a, OUT, RANK, IN, 0.5f,
+                          "bf16 base / f16 lora merge differs from the host "
+                          "reference");
+    lora_merge_cross_case(test, H3_GPU_F16, H3_GPU_F32, base, lora_b,
+                          lora_a, OUT, RANK, IN, 0.5f,
+                          "f16 base / f32 lora merge differs from the host "
+                          "reference");
+    lora_merge_cross_case(test, H3_GPU_F16, H3_GPU_BF16, base, lora_b,
+                          lora_a, OUT, RANK, IN, 0.5f,
+                          "f16 base / bf16 lora merge differs from the host "
+                          "reference");
+
     /* A zero scale is a successful no-op: the tensor is untouched. */
     h3_gpu_tensor *untouched = own(test, h3_gpu_tensor_load(
         test->gpu, base, out_count, H3_GPU_F32));
@@ -969,6 +1123,14 @@ static void test_gpu_lora(test_context *test) {
     require(!h3_gpu_lora(test->gpu, untouched, tensor_b, tensor_a,
                          OUT, RANK, IN, NAN),
             "NaN lora scale accepted");
+
+    /* K7 inc 11: no case above may touch an MPSGraph path — the linear
+     * class has been MPS-free since inc 10 and the cross-dtype graph
+     * was retired here, so the counter must not move. */
+    require(h3_gpu_get_stats(test->gpu, &after),
+            "cannot read Metal statistics");
+    require(after.mps_linear_dispatches == before.mps_linear_dispatches,
+            "lora merge took an MPSGraph dispatch path (K7 inc 11)");
 }
 
 int main(void) {

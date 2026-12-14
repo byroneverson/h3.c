@@ -71,20 +71,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3GQA
 @end
 
-@interface H3Linear : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *weight;
-@property(nonatomic, strong) MPSGraphTensor *bias;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *weightShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *biasShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3Linear
-@end
-
 // Cached scratch for the un-fused MLP splits (FC1 / SwiGLU / FC2 as
 // separate dispatches; f16 scale-256 and bf16 variants share the class,
 // keyed by dtype): one entry per shape, kept for the GPU lifetime
@@ -197,7 +183,6 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPA *> *sdpaCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3GQA *> *gqaCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Linear *> *linearCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
@@ -639,7 +624,6 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.inflightCommands = [NSMutableArray array];
         gpu.sdpaCache = [NSMutableDictionary dictionary];
         gpu.gqaCache = [NSMutableDictionary dictionary];
-        gpu.linearCache = [NSMutableDictionary dictionary];
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.linearSplitCache = [NSMutableDictionary dictionary];
         gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
@@ -752,6 +736,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 increment 7: LoRA weight merge (inout += scale*B@A).
             @"h3_lora_merge_f32", @"h3_lora_merge_bf16",
             @"h3_lora_merge_f16",
+            // K7 increment 11: cross-dtype LoRA merge (lora operands
+            // in their own dtype, base/result in the inout dtype) —
+            // the custom-kernel replacement for the retired graph.
+            @"h3_lora_merge_f32_from_bf16", @"h3_lora_merge_f32_from_f16",
+            @"h3_lora_merge_bf16_from_f32", @"h3_lora_merge_bf16_from_f16",
+            @"h3_lora_merge_f16_from_f32", @"h3_lora_merge_f16_from_bf16",
             @"h3_vae_encoder_group_norm_silu_f32",
             @"h3_standardize_f32", @"h3_unstandardize_f32",
             @"h3_linear_scale_64_f16",
@@ -894,7 +884,6 @@ void h3_gpu_free(h3_gpu *gpu) {
         object.command = nil;
         object.inflightCommands = nil;
         object.sdpaCache = nil;
-        object.linearCache = nil;
         object.mlpSplitCache = nil;
         object.linearSplitCache = nil;
         object.sdpaFlashCache = nil;
@@ -5672,40 +5661,6 @@ int h3_gpu_mlp_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                                           hidden_dim, output_dim);
 }
 
-static inline H3Linear *h3_gpu_lora_graph(H3GPU *gpu,
-                                          h3_gpu_dtype inout_dtype, h3_gpu_dtype lora_dtype,
-                                          uint32_t output_dim, uint32_t rank, uint32_t input_dim,
-                                          int scale_milli) {
-    @autoreleasepool {
-        /* scale_milli is the application strength quantized to 1/1024 steps;
-         * the graph bakes scale_milli / 1024.0 as a constant, so the quantized
-         * value in the key fully describes the graph. */
-        NSString *key = [NSString stringWithFormat:@"lora:%u:%u:%u:%u:%u:%d",
-            inout_dtype, lora_dtype, output_dim, rank, input_dim, scale_milli];
-        H3Linear *cached = gpu.linearCache[key];
-        if (cached) return cached;
-        H3Linear *lora = [[H3Linear alloc] init];
-        lora.graph = [[MPSGraph alloc] init];
-        lora.inputShape = @[@1, @(output_dim), @(rank)];
-        lora.weightShape = @[@1, @(rank), @(input_dim)];
-        lora.outputShape = @[@1, @(output_dim), @(input_dim)];
-        lora.input = [lora.graph placeholderWithShape:lora.inputShape dataType:gpu_dtypes[lora_dtype].mps name:nil];
-        lora.weight = [lora.graph placeholderWithShape:lora.weightShape dataType:gpu_dtypes[lora_dtype].mps name:nil];
-        lora.bias = [lora.graph placeholderWithShape:lora.outputShape dataType:gpu_dtypes[inout_dtype].mps name:nil];
-        MPSGraphTensor *output = [lora.graph matrixMultiplicationWithPrimaryTensor:lora.input
-                                             secondaryTensor:lora.weight name:nil];
-        output = [lora.graph castTensor:output toType:gpu_dtypes[inout_dtype].mps name:nil];
-        if (scale_milli != 1024) {
-            MPSGraphTensor *scale = [lora.graph constantWithScalar:(float)scale_milli / 1024.0f
-                                                          dataType:gpu_dtypes[inout_dtype].mps];
-            output = [lora.graph multiplicationWithPrimaryTensor:output secondaryTensor:scale name:nil];
-        }
-        lora.output = [lora.graph additionWithPrimaryTensor:output secondaryTensor:lora.bias name:nil];
-        gpu.linearCache[key] = lora;
-        return lora;
-    }
-}
-
 int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
                        const h3_gpu_tensor *lora_b,
                        const h3_gpu_tensor *lora_a,
@@ -5725,59 +5680,35 @@ int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
         !h3_gpu_require_elements(gpu, inout, tensor_count, @"lora tensor") ||
         !h3_gpu_require_command(gpu)) return 0;
     int scale_milli = (int)lrintf(scale * 1024.0f);
-    /* K7 increment 7: same-dtype merge is a custom kernel (the graph
-     * rounded the matmul result to the storage dtype before scaling and
-     * adding; the kernel widens to f32 and rounds once on store, so it is
-     * strictly more accurate). The quantized scale (scale_milli/1024) is
-     * passed so the multiplier matches the graph exactly. The MPSGraph
-     * path stays for the cross-dtype cast, which no caller exercises. */
+    /* K7 increment 7: the same-dtype merge is a custom kernel (the
+     * graph rounded the matmul result to the storage dtype before
+     * scaling and adding; the kernel widens to f32 and rounds once on
+     * store, so it is strictly more accurate). The quantized scale
+     * (scale_milli/1024) is passed so the multiplier matches the graph
+     * exactly. K7 increment 11: the cross-dtype merge rides the same
+     * kernel family (h3_lora_merge_<inout>_from_<lora>) - each operand
+     * widens from its own dtype, the dot accumulates in f32, and the
+     * result rounds once on store to the inout dtype; the MPSGraph it
+     * replaces rounded at every step (matmul to the lora dtype, cast,
+     * scale, add), so the kernel is strictly more accurate there too.
+     * This was the last MPSGraph site in the linear class. */
+    NSString *name;
     if (inout_dtype == lora_dtype) {
-        NSString *name = [NSString stringWithFormat:@"h3_lora_merge_%@",
+        name = [NSString stringWithFormat:@"h3_lora_merge_%@",
                                     gpu_dtypes[inout_dtype].str];
-        lora_merge_args args = {rank, input_dim, (uint32_t)tensor_count,
-                                (float)scale_milli / 1024.0f};
-        return h3_gpu_dispatch_1d(gpu, name, (uint32_t)tensor_count,
-            ^(id<MTLComputeCommandEncoder> encoder) {
-                [encoder setBuffer:TENSOR(lora_b).buffer offset:0 atIndex:0];
-                [encoder setBuffer:TENSOR(lora_a).buffer offset:0 atIndex:1];
-                [encoder setBuffer:TENSOR(inout).buffer offset:0 atIndex:2];
-                [encoder setBytes:&args length:sizeof(args) atIndex:3];
-            });
+    } else {
+        name = [NSString stringWithFormat:@"h3_lora_merge_%@_from_%@",
+                gpu_dtypes[inout_dtype].str, gpu_dtypes[lora_dtype].str];
     }
-    H3Linear *lora = h3_gpu_lora_graph(gpu, inout_dtype, lora_dtype, output_dim, rank, input_dim, scale_milli);
-    if (!lora) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *inout_data = h3_gpu_graph_data(
-            inout, lora.outputShape, gpu_dtypes[inout_dtype].mps, 0);
-        MPSGraphTensorData *lora_b_data = h3_gpu_graph_data(
-            lora_b, lora.inputShape, gpu_dtypes[lora_dtype].mps, 1);
-        MPSGraphTensorData *lora_a_data = h3_gpu_graph_data(
-            lora_a, lora.weightShape, gpu_dtypes[lora_dtype].mps, 1);
-        NSMutableDictionary *feeds = [@{lora.input: lora_b_data,
-                                        lora.weight: lora_a_data,
-                                        lora.bias: inout_data
-                                        } mutableCopy];
-        NSDictionary *results = @{lora.output: inout_data};
-        @try {
-            // Bypass ANE by reducing optimizationLevel
-            MPSGraphCompilationDescriptor *compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
-            compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
-            MPSGraphExecutionDescriptor *executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
-            executionDescriptor.compilationDescriptor = compilationDescriptor;
-            [lora.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:executionDescriptor];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph lora failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_linear_dispatches++;
-    gpu.stats = stats;
-    return 1;
+    lora_merge_args args = {rank, input_dim, (uint32_t)tensor_count,
+                            (float)scale_milli / 1024.0f};
+    return h3_gpu_dispatch_1d(gpu, name, (uint32_t)tensor_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(lora_b).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(lora_a).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(inout).buffer offset:0 atIndex:2];
+            [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        });
 }
 
 static inline H3Interpolate *h3_gpu_interpolate_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
