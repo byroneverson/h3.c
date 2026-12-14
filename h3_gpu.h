@@ -540,6 +540,11 @@ int h3_gpu_rope_text(h3_gpu *gpu, h3_gpu_tensor *query,
                      const h3_gpu_tensor *rope_sin_f32,
                      uint32_t sequence, uint32_t query_heads,
                      uint32_t kv_heads, uint32_t head_dim);
+/* Causal grouped-query attention, custom kernel only (K7 inc 14):
+ * bf16 only — the env-gated MPSGraph A/B hatch (H3_MPS_GQA) is gone.
+ * query/output are [sequence, query_heads, head_dim], key/value are
+ * [sequence, kv_heads, head_dim]; query_heads % kv_heads == 0 and
+ * head_dim <= 128. */
 int h3_gpu_gqa_causal(h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *query,
                       const h3_gpu_tensor *key,

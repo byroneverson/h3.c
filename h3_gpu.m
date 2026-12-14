@@ -59,18 +59,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3SDPA
 @end
 
-@interface H3GQA : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *query;
-@property(nonatomic, strong) MPSGraphTensor *key;
-@property(nonatomic, strong) MPSGraphTensor *value;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *queryShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *kvShape;
-@end
-@implementation H3GQA
-@end
-
 // Cached scratch for the un-fused MLP splits (FC1 / SwiGLU / FC2 as
 // separate dispatches; f16 scale-256 and bf16 variants share the class,
 // keyed by dtype): one entry per shape, kept for the GPU lifetime
@@ -128,7 +116,6 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableArray<id<MTLCommandBuffer>> *inflightCommands;
 @property(nonatomic, strong) NSDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPA *> *sdpaCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3GQA *> *gqaCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
@@ -564,7 +551,6 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.reuseMPSCommandDefault = YES;
         gpu.inflightCommands = [NSMutableArray array];
         gpu.sdpaCache = [NSMutableDictionary dictionary];
-        gpu.gqaCache = [NSMutableDictionary dictionary];
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.linearSplitCache = [NSMutableDictionary dictionary];
         gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
@@ -4742,124 +4728,6 @@ int h3_gpu_rope_text(h3_gpu *opaque, h3_gpu_tensor *query,
         });
 }
 
-static H3GQA *h3_gpu_gqa_graph(H3GPU *gpu, uint32_t sequence,
-                               uint32_t query_heads, uint32_t kv_heads,
-                               uint32_t head_dim, float scale) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u:%.9g",
-                         sequence, query_heads, kv_heads, head_dim, scale];
-        H3GQA *cached = gpu.gqaCache[key];
-        if (cached) return cached;
-        if (!kv_heads || query_heads % kv_heads) return nil;
-        MPSGraph *graph = [[MPSGraph alloc] init];
-        MPSShape *query_shape = @[@1, @(sequence), @(query_heads), @(head_dim)];
-        MPSShape *kv_shape = @[@1, @(sequence), @(kv_heads), @(head_dim)];
-        MPSGraphTensor *query = [graph placeholderWithShape:query_shape
-                                                   dataType:MPSDataTypeBFloat16
-                                                       name:nil];
-        MPSGraphTensor *key_tensor = [graph placeholderWithShape:kv_shape
-                                                         dataType:MPSDataTypeBFloat16
-                                                             name:nil];
-        MPSGraphTensor *value = [graph placeholderWithShape:kv_shape
-                                                   dataType:MPSDataTypeBFloat16
-                                                       name:nil];
-        MPSGraphTensor *qt = [graph transposeTensor:query dimension:1
-                                      withDimension:2 name:nil];
-        MPSGraphTensor *kt = [graph transposeTensor:key_tensor dimension:1
-                                      withDimension:2 name:nil];
-        MPSGraphTensor *vt = [graph transposeTensor:value dimension:1
-                                      withDimension:2 name:nil];
-        uint32_t groups = query_heads / kv_heads;
-        MPSShape *split_shape = @[@1, @(kv_heads), @1, @(sequence), @(head_dim)];
-        MPSShape *broadcast_shape = @[@1, @(kv_heads), @(groups),
-                                      @(sequence), @(head_dim)];
-        MPSShape *expanded_shape = @[@1, @(query_heads), @(sequence),
-                                     @(head_dim)];
-        kt = [graph reshapeTensor:kt withShape:split_shape name:nil];
-        vt = [graph reshapeTensor:vt withShape:split_shape name:nil];
-        kt = [graph broadcastTensor:kt toShape:broadcast_shape name:nil];
-        vt = [graph broadcastTensor:vt toShape:broadcast_shape name:nil];
-        kt = [graph reshapeTensor:kt withShape:expanded_shape name:nil];
-        vt = [graph reshapeTensor:vt withShape:expanded_shape name:nil];
-        size_t mask_count = (size_t)sequence * sequence;
-        uint16_t *mask_values = malloc(mask_count * sizeof(*mask_values));
-        if (!mask_values) return nil;
-        for (uint32_t row = 0; row < sequence; row++)
-            for (uint32_t column = 0; column < sequence; column++)
-                mask_values[(size_t)row * sequence + column] =
-                    column <= row ? 0u : UINT16_C(0xff80);
-        NSData *mask_data = [NSData dataWithBytesNoCopy:mask_values
-                                                 length:mask_count * sizeof(*mask_values)
-                                           freeWhenDone:YES];
-        MPSGraphTensor *mask = [graph constantWithData:mask_data
-            shape:@[@1, @1, @(sequence), @(sequence)]
-            dataType:MPSDataTypeBFloat16];
-        MPSGraphTensor *attention = [graph
-            scaledDotProductAttentionWithQueryTensor:qt keyTensor:kt
-            valueTensor:vt maskTensor:mask scale:scale name:nil];
-        H3GQA *result = [[H3GQA alloc] init];
-        result.graph = graph;
-        result.query = query;
-        result.key = key_tensor;
-        result.value = value;
-        result.output = [graph transposeTensor:attention dimension:1
-                                 withDimension:2 name:nil];
-        result.queryShape = query_shape;
-        result.kvShape = kv_shape;
-        gpu.gqaCache[key] = result;
-        return result;
-    }
-}
-
-static int h3_gpu_gqa_mps(H3GPU *gpu, h3_gpu_tensor *output,
-                          const h3_gpu_tensor *query,
-                          const h3_gpu_tensor *key,
-                          const h3_gpu_tensor *value,
-                          uint32_t sequence, uint32_t query_heads,
-                          uint32_t kv_heads, uint32_t head_dim,
-                          float scale) {
-    if (!h3_gpu_require_command(gpu)) return 0;
-    H3GQA *cache = h3_gpu_gqa_graph(gpu, sequence, query_heads, kv_heads,
-                                    head_dim, scale);
-    if (!cache) {
-        h3_gpu_set_error(gpu, @"cannot build MPSGraph causal GQA");
-        return 0;
-    }
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *query_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(query).buffer shape:cache.queryShape
-            dataType:MPSDataTypeBFloat16];
-        MPSGraphTensorData *(^kv_data)(const h3_gpu_tensor *) =
-            ^MPSGraphTensorData *(const h3_gpu_tensor *tensor) {
-                return [[MPSGraphTensorData alloc]
-                    initWithMTLBuffer:TENSOR(tensor).buffer shape:cache.kvShape
-                    dataType:MPSDataTypeBFloat16];
-            };
-        MPSGraphTensorData *output_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(output).buffer shape:cache.queryShape
-            dataType:MPSDataTypeBFloat16];
-        NSDictionary *feeds = @{cache.query: query_data,
-                                cache.key: kv_data(key),
-                                cache.value: kv_data(value)};
-        NSDictionary *results = @{cache.output: output_data};
-        @try {
-            [cache.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph causal GQA failed: %@",
-                             exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_sdpa_dispatches++;
-    gpu.stats = stats;
-    return 1;
-}
-
 int h3_gpu_gqa_causal(h3_gpu *opaque, h3_gpu_tensor *output,
                       const h3_gpu_tensor *query,
                       const h3_gpu_tensor *key,
@@ -4880,10 +4748,13 @@ int h3_gpu_gqa_causal(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, value, kv_count, dtype, @"GQA value") ||
         !h3_gpu_require_dtype(gpu, output, query_count, dtype, @"GQA output") ||
         !h3_gpu_require_command(gpu)) return 0;
-    /* The MPSGraph path is built for bf16 tensors only. */
-    if (dtype == H3_GPU_BF16 && getenv("H3_MPS_GQA") && h3_gpu_gqa_mps(
-            gpu, output, query, key, value, sequence, query_heads,
-            kv_heads, head_dim, scale)) return 1;
+    /* K7 increment 14: the kernel is the only path. The custom
+     * scalar-attention kernel (threadgroup scores) is bf16-only —
+     * the env-gated MPSGraph A/B hatch (H3_MPS_GQA) is gone. */
+    if (dtype != H3_GPU_BF16) {
+        h3_gpu_set_error(gpu, @"causal GQA supports bf16 only");
+        return 0;
+    }
     size_t score_bytes = (size_t)sequence * sizeof(float);
     NSString *name = [NSString stringWithFormat:@"h3_gqa_causal_%@",
                                           gpu_dtypes[dtype].str];

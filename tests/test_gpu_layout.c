@@ -1141,6 +1141,121 @@ static void test_gpu_lora(test_context *test) {
             "lora merge took an MPSGraph dispatch path (K7 inc 11)");
 }
 
+/* K7 inc 14: causal grouped-query attention on the custom bf16
+ * kernel — the only remaining path (the env-gated MPSGraph A/B hatch
+ * is gone). The inputs are exactly representable in bf16 and the
+ * scale is binary, so the reference mirrors the kernel's chain:
+ * scale-and-round Q to bf16 (the MLX-matching order), f32 dots and
+ * softmax over the causal prefix, weighted V sum in f32, one rounding
+ * on store. Compared at bf16 storage resolution. The tail pins the
+ * dtype contract: an f32 operand set must be rejected. */
+static void test_gqa_causal(test_context *test) {
+    enum { GSEQ = 5, GQH = 4, GKVH = 2, GD = 8 };
+    const float scale = 0.5f;
+    size_t q_count = (size_t)GSEQ * GQH * GD;
+    size_t kv_count = (size_t)GSEQ * GKVH * GD;
+    float *q = malloc(q_count * sizeof(*q));
+    float *k = malloc(kv_count * sizeof(*k));
+    float *v = malloc(kv_count * sizeof(*v));
+    uint16_t *q_bits = malloc(q_count * sizeof(*q_bits));
+    uint16_t *k_bits = malloc(kv_count * sizeof(*k_bits));
+    uint16_t *v_bits = malloc(kv_count * sizeof(*v_bits));
+    uint16_t *out_bits = malloc(q_count * sizeof(*out_bits));
+    if (!q || !k || !v || !q_bits || !k_bits || !v_bits || !out_bits)
+        die("host allocation failed");
+    for (size_t i = 0; i < q_count; i++) q[i] = (float)(int)(i % 5) * 0.25f - 0.5f;
+    for (size_t i = 0; i < kv_count; i++) {
+        k[i] = (float)(int)(i % 3) * 0.5f - 0.5f;
+        v[i] = (float)(int)(i % 7) * 0.125f - 0.25f;
+    }
+    for (size_t i = 0; i < q_count; i++) q_bits[i] = f32_to_bf16_bits(q[i]);
+    for (size_t i = 0; i < kv_count; i++) {
+        k_bits[i] = f32_to_bf16_bits(k[i]);
+        v_bits[i] = f32_to_bf16_bits(v[i]);
+    }
+    h3_gpu_tensor *t_q = own(test, h3_gpu_tensor_new(test->gpu, q_count,
+                                                     H3_GPU_BF16));
+    h3_gpu_tensor *t_k = own(test, h3_gpu_tensor_new(test->gpu, kv_count,
+                                                     H3_GPU_BF16));
+    h3_gpu_tensor *t_v = own(test, h3_gpu_tensor_new(test->gpu, kv_count,
+                                                     H3_GPU_BF16));
+    h3_gpu_tensor *t_out = own(test, h3_gpu_tensor_new(test->gpu, q_count,
+                                                       H3_GPU_BF16));
+    gpu_ok(test, h3_gpu_tensor_write(t_q, q_bits, q_count), "gqa q write");
+    gpu_ok(test, h3_gpu_tensor_write(t_k, k_bits, kv_count), "gqa k write");
+    gpu_ok(test, h3_gpu_tensor_write(t_v, v_bits, kv_count), "gqa v write");
+    h3_gpu_stats before, after;
+    require(h3_gpu_get_stats(test->gpu, &before),
+            "cannot read Metal statistics");
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin gqa causal");
+    gpu_ok(test, h3_gpu_gqa_causal(test->gpu, t_out, t_q, t_k, t_v,
+                                   GSEQ, GQH, GKVH, GD, scale),
+           "gqa causal");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit gqa causal");
+    gpu_ok(test, h3_gpu_tensor_read(t_out, out_bits, q_count), "gqa read");
+    for (uint32_t row = 0; row < GSEQ; row++) {
+        for (uint32_t head = 0; head < GQH; head++) {
+            uint32_t kv_head = head / (GQH / GKVH);
+            float scores[GSEQ];
+            float maximum = -INFINITY;
+            for (uint32_t key_row = 0; key_row <= row; key_row++) {
+                float dot = 0.0f;
+                for (uint32_t d = 0; d < GD; d++) {
+                    /* the kernel scales Q and rounds to bf16 first */
+                    float qs = bf16_bits_to_f32(f32_to_bf16_bits(
+                        bf16_bits_to_f32(q_bits[(row * GQH + head) * GD + d]) *
+                        scale));
+                    dot += qs * bf16_bits_to_f32(
+                        k_bits[(key_row * GKVH + kv_head) * GD + d]);
+                }
+                scores[key_row] = dot;
+                if (dot > maximum) maximum = dot;
+            }
+            float sum = 0.0f;
+            for (uint32_t key_row = 0; key_row <= row; key_row++) {
+                scores[key_row] = expf(scores[key_row] - maximum);
+                sum += scores[key_row];
+            }
+            float inverse = 1.0f / sum;
+            for (uint32_t d = 0; d < GD; d++) {
+                float acc = 0.0f;
+                for (uint32_t key_row = 0; key_row <= row; key_row++) {
+                    acc += scores[key_row] * inverse *
+                           bf16_bits_to_f32(
+                               v_bits[(key_row * GKVH + kv_head) * GD + d]);
+                }
+                float got = bf16_bits_to_f32(
+                    out_bits[(row * GQH + head) * GD + d]);
+                if (fabsf(got - acc) > 0.01f * fabsf(acc) + 0.001f)
+                    die("gqa causal output differs from the reference");
+            }
+        }
+    }
+    /* K7 inc 14: the kernel is the only path — the mps_sdpa counter
+     * (which the retired graph incremented) must not move. */
+    require(h3_gpu_get_stats(test->gpu, &after),
+            "cannot read Metal statistics");
+    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
+            "gqa causal took an MPSGraph dispatch path (K7 inc 14)");
+
+    /* f32 operands are rejected (bf16-only contract). */
+    h3_gpu_tensor *f_q = own(test, h3_gpu_tensor_new(test->gpu, q_count,
+                                                     H3_GPU_F32));
+    h3_gpu_tensor *f_k = own(test, h3_gpu_tensor_new(test->gpu, kv_count,
+                                                     H3_GPU_F32));
+    h3_gpu_tensor *f_v = own(test, h3_gpu_tensor_new(test->gpu, kv_count,
+                                                     H3_GPU_F32));
+    h3_gpu_tensor *f_out = own(test, h3_gpu_tensor_new(test->gpu, q_count,
+                                                       H3_GPU_F32));
+    gpu_ok(test, h3_gpu_begin(test->gpu), "begin gqa f32 rejection");
+    require(!h3_gpu_gqa_causal(test->gpu, f_out, f_q, f_k, f_v,
+                               GSEQ, GQH, GKVH, GD, scale),
+            "f32 gqa causal accepted (K7 inc 14)");
+    gpu_ok(test, h3_gpu_submit(test->gpu), "submit gqa f32 rejection");
+    free(q); free(k); free(v);
+    free(q_bits); free(k_bits); free(v_bits); free(out_bits);
+}
+
 int main(void) {
     test_context test = {0};
     char error[512];
@@ -1153,9 +1268,10 @@ int main(void) {
     test_group_norm_interp(&test);
     test_temporal_ops(&test);
     test_gpu_lora(&test);
+    test_gqa_causal(&test);
     for (size_t index = 0; index < test.count; index++)
         h3_gpu_tensor_free(test.owned[index]);
     h3_gpu_free(test.gpu);
-    puts("ok: GPU layout round-trips, interpolation, group norm, temporal ops, LoRA scaling, and host transfers match references");
+    puts("ok: GPU layout round-trips, interpolation, group norm, temporal ops, LoRA scaling, causal GQA, and host transfers match references");
     return 0;
 }
