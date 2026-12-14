@@ -719,6 +719,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_sdpa_flash_direct_f16"];
             [names addObject:@"h3_sdpa_flash_emu_staged_bf16"];
             [names addObject:@"h3_sdpa_vt_u16"];
+            // K7 increment 15: the f32 head_dim-64 twin (video VAE
+            // decoder attention), staged structure — no V^T pre-pass.
+            [names addObject:@"h3_sdpa_flash_staged_f32"];
             if (family >= 9) {
                 [names addObject:@"h3_sdpa_flash_direct_bf16"];
                 [names addObject:@"h3_sdpa_flash_staged_bf16"];
@@ -2347,6 +2350,13 @@ static inline H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h
     }
 }
 
+static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
+                                 const h3_gpu_tensor *query,
+                                 const h3_gpu_tensor *key,
+                                 const h3_gpu_tensor *value,
+                                 uint32_t sequence, uint32_t heads,
+                                 float scale);
+
 static int h3_gpu_sdpa_impl(h3_gpu *opaque,
                                    h3_gpu_tensor *output,
                                    const h3_gpu_tensor *query,
@@ -2374,6 +2384,17 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
         !h3_gpu_require_elements(gpu, key, count, @"SDPA key") ||
         !h3_gpu_require_elements(gpu, value, count, @"SDPA value") ||
         !h3_gpu_require_elements(gpu, output, count, @"SDPA output")) return 0;
+    /* K7 increment 15: f32 non-causal batch-1 head_dim-64 SDPA (the
+     * video VAE decoder) rides the f32 flash kernel; everything else
+     * (causal, other dims, batch, head-major output) stays on the
+     * graph until the arc's later increments cover them. A decline
+     * (H3_DISABLE_SDPA_FLASH, family < 7) or a failed attempt falls
+     * through to the graph — the A/B hatch must not fail the call. */
+    if (input_dtype == H3_GPU_F32 && output_dtype == H3_GPU_F32 &&
+        batch == 1 && !causal && !outputHeadMajor && head_dim == 64) {
+        if (h3_sdpa_flash_f32_d64(opaque, output, query, key, value,
+                                  sequence, heads, scale)) return 1;
+    }
     H3SDPA *sdpa = h3_gpu_sdpa_graph(gpu, output_dtype, input_dtype, batch, sequence, heads, head_dim,
                                       scale, causal, headMajor, outputHeadMajor);
     if (!sdpa) return 0;
@@ -2444,11 +2465,12 @@ int h3_gpu_sdpa_head_major_output(
 // opts out (the MPSGraph fallback is gone, so this is now a hard
 // error, kept for proving the flash kernel is load-bearing).
 static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
-                                uint32_t heads, uint32_t head_dim) {
+                                uint32_t heads, uint32_t head_dim,
+                                uint32_t expect_head_dim) {
     if (getenv("H3_DISABLE_SDPA_FLASH") != NULL) return 0;
     const int family = gpu.gpuFamily;
     if (family < 7) return 0;
-    if (head_dim != 128 || !sequence || !heads) return 0;
+    if (head_dim != expect_head_dim || !sequence || !heads) return 0;
     return 1;
 }
 
@@ -2464,11 +2486,15 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
                                   int output_head_major,
                                   h3_gpu_dtype dtype,
                                   NSString *kernel_name,
-                                  int staged_v) {
+                                  int staged_v,
+                                  uint32_t expect_head_dim,
+                                  NSString *vt_kernel_name,
+                                  uint32_t threads) {
     if (TENSOR(output).dtype != dtype || TENSOR(query).dtype != dtype ||
         TENSOR(key).dtype != dtype || TENSOR(value).dtype != dtype) return 0;
     H3GPU *gpu = GPU(opaque);
-    if (!h3_gpu_sdpa_flash_ok(gpu, sequence, heads, head_dim)) return 0;
+    if (!h3_gpu_sdpa_flash_ok(gpu, sequence, heads, head_dim,
+                              expect_head_dim)) return 0;
     size_t count = (size_t)sequence * heads * head_dim;
     if (!h3_gpu_require_command(gpu) ||
         !h3_gpu_require_elements(gpu, query, count, @"flash SDPA query") ||
@@ -2504,7 +2530,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
             gpu.sdpaFlashCache[cacheKey] = scratch;
         }
         t_vt = (h3_gpu_tensor *)(__bridge void *)scratch.vt;
-        vt_pipeline = h3_gpu_pipeline(gpu, @"h3_sdpa_vt_u16");
+        vt_pipeline = h3_gpu_pipeline(gpu, vt_kernel_name);
     }
     id<MTLComputePipelineState> pipeline =
         h3_gpu_pipeline(gpu, kernel_name);
@@ -2563,7 +2589,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
         [encoder dispatchThreadgroups:
             MTLSizeMake((sequence + 63) / 64, heads, 1)
                      threadsPerThreadgroup:
-                         MTLSizeMake(staged_v ? 128 : 256, 1, 1)];
+                         MTLSizeMake(threads, 1, 1)];
         [encoder endEncoding];
     }
     h3_gpu_stats stats = gpu.stats;
@@ -2607,7 +2633,9 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                                   output_head_major, H3_GPU_BF16,
                                   staged ? @"h3_sdpa_flash_staged_bf16"
                                          : @"h3_sdpa_flash_direct_bf16",
-                                  staged ? 1 : 0);
+                                  staged ? 1 : 0, 128,
+                                  staged ? nil : @"h3_sdpa_vt_u16",
+                                  staged ? 128 : 256);
 }
 
 // Emulated bf16 flash (families 7-8, and the H3_FLASH_BF16_EMULATE
@@ -2632,7 +2660,9 @@ int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *opaque, h3_gpu_tensor *output,
                                   output_head_major, H3_GPU_BF16,
                                   staged ? @"h3_sdpa_flash_emu_staged_bf16"
                                          : @"h3_sdpa_flash_emu_direct_bf16",
-                                  staged ? 1 : 0);
+                                  staged ? 1 : 0, 128,
+                                  staged ? nil : @"h3_sdpa_vt_u16",
+                                  staged ? 128 : 256);
 }
 
 // f16 twin (the --use-f16-dit path): E5 staged-K/V variant (gemini
@@ -2663,7 +2693,29 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                                   output_head_major, H3_GPU_F16,
                                   direct ? @"h3_sdpa_flash_direct_f16"
                                          : @"h3_sdpa_flash_f16",
-                                  direct ? 0 : 1);
+                                  direct ? 0 : 1, 128,
+                                  direct ? @"h3_sdpa_vt_u16" : nil,
+                                  direct ? 256 : 128);
+}
+
+// K7 increment 15: the f32 flash entry for the video VAE decoder's
+// attention — f32, non-causal, batch 1, head_dim 64, the surface the
+// D=128 gate never covered. Staged structure (E5 family) at the
+// direct family's eight simdgroups: raw V staged inside the kernel,
+// no V^T pre-pass, 256 threads. Routed from
+// h3_gpu_sdpa_impl; the gate (family 7+, H3_DISABLE_SDPA_FLASH opts
+// out) matches the bf16/f16 family. The graph fallback still serves
+// declines for A/B.
+static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
+                                 const h3_gpu_tensor *query,
+                                 const h3_gpu_tensor *key,
+                                 const h3_gpu_tensor *value,
+                                 uint32_t sequence, uint32_t heads,
+                                 float scale) {
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  sequence, heads, 64, scale, 0,
+                                  H3_GPU_F32, @"h3_sdpa_flash_staged_f32",
+                                  1, 64, nil, 256);
 }
 
 int h3_gpu_patch_linear_offset_bf16(
