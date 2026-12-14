@@ -85,20 +85,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3Linear
 @end
 
-@interface H3MLP : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *fc1;
-@property(nonatomic, strong) MPSGraphTensor *fc2;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *fc1Shape;
-@property(nonatomic, strong) NSArray<NSNumber *> *fc2Shape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3MLP
-@end
-
 // Cached scratch for the un-fused MLP splits (FC1 / SwiGLU / FC2 as
 // separate dispatches; f16 scale-256 and bf16 variants share the class,
 // keyed by dtype): one entry per shape, kept for the GPU lifetime
@@ -212,7 +198,6 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPA *> *sdpaCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3GQA *> *gqaCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Linear *> *linearCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLP *> *mlpCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
@@ -655,7 +640,6 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.sdpaCache = [NSMutableDictionary dictionary];
         gpu.gqaCache = [NSMutableDictionary dictionary];
         gpu.linearCache = [NSMutableDictionary dictionary];
-        gpu.mlpCache = [NSMutableDictionary dictionary];
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.linearSplitCache = [NSMutableDictionary dictionary];
         gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
@@ -798,9 +782,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         }
         if (family >= 7 && family <= 9) {
             // K7 increment 9: f32 twin of the tiles above (same lane
-            // map / K blocks / fp32 MMAs, 4-byte elements). Registered
-            // for the measurement; the gate selects them only under
-            // H3_MMA_LINEAR_F32 until the A/B ships.
+            // map / K blocks / fp32 MMAs, 4-byte elements). Increment
+            // 10: the gate selects them unconditionally (MPSGraph is
+            // gone from every linear function; the fallback is the
+            // naive 16x16 kernel).
             [names addObject:@"h3_linear_m32n256_f32"];
             [names addObject:@"h3_linear_m64n128_f32"];
         }
@@ -1768,84 +1753,6 @@ int h3_gpu_unpack_audio(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
-static inline H3Linear *h3_gpu_linear_graph(H3GPU *gpu, int output_dtype, int input_dtype,
-                                        uint32_t rows, uint32_t input_dim, uint32_t output_dim,
-                                        int has_bias) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u:%d:%u",
-            output_dtype, input_dtype, rows, input_dim, output_dim, has_bias];
-        H3Linear *cached = gpu.linearCache[key];
-        if (cached) return cached;
-        H3Linear *linear = [[H3Linear alloc] init];
-        linear.graph = [[MPSGraph alloc] init];
-        linear.inputShape = @[@1, @(rows), @(input_dim)];
-        linear.weightShape = @[@1, @(output_dim), @(input_dim)];
-        linear.biasShape = @[@1, @1, @(output_dim)];
-        linear.outputShape = @[@1, @(rows), @(output_dim)];
-        linear.input  = [linear.graph placeholderWithShape:linear.inputShape  dataType:gpu_dtypes[input_dtype].mps name:nil];
-        linear.weight = [linear.graph placeholderWithShape:linear.weightShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        MPSGraphTensor *weight_T = [linear.graph transposeTensor:linear.weight dimension:1 withDimension:2 name:nil];
-        MPSGraphTensor *output = [linear.graph matrixMultiplicationWithPrimaryTensor:linear.input secondaryTensor:weight_T name:nil];
-        if (has_bias) {
-            linear.bias = [linear.graph placeholderWithShape:linear.biasShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-            output = [linear.graph additionWithPrimaryTensor:output secondaryTensor:linear.bias name:nil];
-        }
-        linear.output = [linear.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.linearCache[key] = linear;
-        return linear;
-    }
-}
-
-static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
-                                const h3_gpu_tensor *input,
-                                const h3_gpu_tensor *weight,
-                                const h3_gpu_tensor *bias, uint32_t rows,
-                                uint32_t input_dim, uint32_t output_dim) {
-    if (!h3_gpu_require_command(gpu)) return 0;
-    h3_gpu_dtype output_dtype = TENSOR(output).dtype;
-    h3_gpu_dtype input_dtype  = TENSOR(input).dtype;
-    H3Linear *linear = h3_gpu_linear_graph(gpu, output_dtype, input_dtype,
-                                            rows, input_dim, output_dim, bias != NULL);
-    if (!linear) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, linear.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, linear.inputShape, gpu_dtypes[input_dtype].mps, 0);
-        MPSGraphTensorData *weight_data = h3_gpu_graph_data(
-            weight, linear.weightShape, gpu_dtypes[input_dtype].mps, 1);
-        NSMutableDictionary *feeds = [@{linear.input: input_data,
-                                            linear.weight: weight_data} mutableCopy];
-        if (bias) {
-            MPSGraphTensorData *bias_data = h3_gpu_graph_data(
-                bias, linear.biasShape, gpu_dtypes[input_dtype].mps, 1);
-            feeds[linear.bias] = bias_data;
-        }
-        NSDictionary *results = @{linear.output: output_data};
-        @try {
-            // Bypass ANE by reducing optimizationLevel (the same
-            // workaround the specialized linear/MLP/LoRA/SDPA graphs
-            // use; macOS 27 routes some MPSGraph shapes to the ANE).
-            MPSGraphCompilationDescriptor *compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
-            compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
-            MPSGraphExecutionDescriptor *executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
-            executionDescriptor.compilationDescriptor = compilationDescriptor;
-            [linear.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:executionDescriptor];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph linear failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_linear_dispatches++;
-    gpu.stats = stats;
-    return 1;
-}
-
 // Pure predicate for the register-streaming MMA linear gate: would
 // h3_gpu_linear dispatch the MMA kernel for this shape, and which tile?
 // F16: family 7-9. BF16: family 7-9 (family 7 added 2026-12-09 with
@@ -1858,6 +1765,10 @@ static inline int h3_gpu_linear_mps(H3GPU *gpu, h3_gpu_tensor *output,
 // fall-through). N tails are handled by clamped weight-row pointers
 // plus the store guard, so the tile pick is a pure perf preference:
 // m32n256 for K >= 4096 with N % 256 == 0, else m64n128.
+// K7 increment 10: small-shape floor — rows < 32 or N < 256 declines
+// to the naive 16x16 kernel (measured 2026-12-13; see the gate
+// comment). K is NOT part of the floor: the patchify shapes
+// (K = 32/96, N = 2048) measured tile wins of 1.6-3x.
 // H3_DISABLE_MMA_LINEAR opts out. Shared with the un-fused MLP paths
 // so both routes agree on what "MMA territory" means.
 //
@@ -1881,13 +1792,12 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     if (getenv("H3_DISABLE_MMA_LINEAR") != NULL) return 0;
     const int f16 = dtype == H3_GPU_F16;
     const int bf16 = dtype == H3_GPU_BF16;
-    // K7 increment 9 measurement hatch: f32 rides the MMA tiles only
-    // when H3_MMA_LINEAR_F32 is set. The gate decision (widen to f32
-    // vs keep the MPSGraph/16x16 fall-through) follows the A/B
-    // measurement of the f32 tiles against the fallback on the cold
-    // production shapes.
-    const int f32 = dtype == H3_GPU_F32 &&
-                    getenv("H3_MMA_LINEAR_F32") != NULL;
+    // K7 increment 10: f32 rides the tiles unconditionally. The user
+    // directive removes MPSGraph from every linear function, so the
+    // fallback is the naive 16x16 kernel (~1.1 TF vs the tiles' 6-7);
+    // increment 9's A/B (tiles win 1.25-1.4x on MPS cliff shapes, lose
+    // 1.03-1.19x on healthy ones) has no MPS left to trade against.
+    const int f32 = dtype == H3_GPU_F32;
     if (!f16 && !bf16 && !f32) return 0;
     const int family = gpu.gpuFamily;
     if (family < 7 || family > 9) return 0;
@@ -1899,6 +1809,17 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     // shape (every model dim here is % 256); those keep the older
     // fall-through.
     if ((k % 32) != 0) return 0;
+    // K7 increment 10 small-shape floor (measured 2026-12-13, M1 Max
+    // 32-core, best of 7, all three dtypes): the naive 16x16 kernel
+    // wins the dispatch-bound tiny shapes — rows=16 measures
+    // 1.01-1.11x, N=32/64 measures 1.07-1.20x — while the tiles win
+    // everything above: rows=32 0.75-0.85x, rows=64 0.35-0.55x,
+    // rows>=128 at N=2048 0.30-0.35x, the K=32/96 patchify shapes
+    // 0.33-0.65x (hence no K clause), production dit rows>=256
+    // 0.13-0.19x. This is the old MPS guard boundary minus its
+    // K >= 256 clause, which was MPS-cliff-specific rather than a
+    // property of the tiles.
+    if (rows < 32 || n < 256) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16"
               : bf16 ? "h3_linear_m32n256_bf16_emu"
@@ -2037,14 +1958,16 @@ skip_tensor_ops:
         return 1;
     }
 skip_tiled:
-    // Register-streaming simdgroup MMA dense linear (Apple7-9 F16 and
-    // BF16; kernels and measured rates in h3_shaders.metal). Universal
-    // over rows and N since K7 increment 8 (K still % 32). The gate
-    // and tile pick live in h3_gpu_mma_linear_tile so the un-fused
-    // MLP path agrees with this dispatch on what "MMA territory"
-    // means; only f32, K % 32 != 0, families outside 7-9, and
-    // H3_DISABLE_MMA_LINEAR (A/B runs) fall through to the 16x16
-    // kernels / MPSGraph.
+    // Register-streaming simdgroup MMA dense linear (Apple7-9 F16,
+    // BF16, and F32; kernels and measured rates in h3_shaders.metal).
+    // Universal over rows and N since K7 increment 8 (K still % 32).
+    // The gate and tile pick live in h3_gpu_mma_linear_tile so the
+    // un-fused MLP path agrees with this dispatch on what "MMA
+    // territory" means; K7 increment 10 removed MPSGraph from every
+    // linear function, so gate declines (rows < 32 or N < 256 — the
+    // measured small-shape floor, K % 32 != 0, families outside 7-9,
+    // H3_DISABLE_MMA_LINEAR for A/B runs) fall straight through to
+    // the naive 16x16 kernels below.
     {
         const char *tile_name = NULL;
         uint32_t tile_m = 0, tile_n = 0;
@@ -2120,11 +2043,11 @@ skip_tiled:
             return 1;
         }
     }
-    // Use mps graph for larger ops
-    if (rows < 32 || input_dim < 256 || output_dim < 256) goto skip_mps;
-    if (h3_gpu_linear_mps(gpu, output, input, weight, bias, rows, input_dim, output_dim)) return 1;
-skip_mps:
-    // Use metal shader for smaller ops
+    // K7 increment 10: MPSGraph is gone from every linear function;
+    // gate declines (K % 32 != 0, family, H3_DISABLE_MMA_LINEAR) fall
+    // straight to the naive 16x16 kernel below — the universal floor
+    // for small and odd shapes.
+    // Use metal shader for the remaining shapes
     if (!h3_gpu_require_command(gpu)) return 0;
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
@@ -2377,43 +2300,6 @@ skip_tensor_ops:
                                 1, epsilon);
 }
 
-static inline H3MLP *h3_gpu_mlp_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                    uint32_t rows, uint32_t input_dim,
-                                    uint32_t hidden_dim, uint32_t output_dim) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"%u:%u:%u:%u",
-            rows, input_dim, hidden_dim, output_dim];
-        H3MLP *cached = gpu.mlpCache[key];
-        if (cached) return cached;
-        H3MLP *mlp = [[H3MLP alloc] init];
-        mlp.graph = [[MPSGraph alloc] init];
-        mlp.inputShape = @[@1, @(rows), @(input_dim)];
-        mlp.fc1Shape = @[@1, @(hidden_dim * 2), @(input_dim)];
-        mlp.fc2Shape = @[@1, @(output_dim), @(hidden_dim)];
-        mlp.outputShape = @[@1, @(rows), @(output_dim)];
-        mlp.input = [mlp.graph placeholderWithShape:mlp.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        mlp.fc1   = [mlp.graph placeholderWithShape:mlp.fc1Shape   dataType:gpu_dtypes[input_dtype].mps name:nil];
-        mlp.fc2   = [mlp.graph placeholderWithShape:mlp.fc2Shape   dataType:gpu_dtypes[input_dtype].mps name:nil];
-        MPSGraphTensor *fc1Transposed = [mlp.graph transposeTensor:mlp.fc1 dimension:1
-                                                   withDimension:2 name:nil];
-        MPSGraphTensor *fused = [mlp.graph matrixMultiplicationWithPrimaryTensor:mlp.input
-                                           secondaryTensor:fc1Transposed name:nil];
-        NSArray<MPSGraphTensor *> *chunked = [mlp.graph splitTensor:fused numSplits:2 axis:2 name:nil];
-        MPSGraphTensor *sigmoid = [mlp.graph sigmoidWithTensor:chunked[0] name:nil];
-        MPSGraphTensor *silu = [mlp.graph multiplicationWithPrimaryTensor:chunked[0]
-                                          secondaryTensor:sigmoid name:nil];
-        MPSGraphTensor *activated = [mlp.graph multiplicationWithPrimaryTensor:silu
-                                               secondaryTensor:chunked[1] name:nil];
-        MPSGraphTensor *fc2Transposed = [mlp.graph transposeTensor:mlp.fc2 dimension:1
-                                                   withDimension:2 name:nil];
-        MPSGraphTensor *output = [mlp.graph matrixMultiplicationWithPrimaryTensor:activated
-                                            secondaryTensor:fc2Transposed name:nil];
-        mlp.output = [mlp.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.mlpCache[key] = mlp;
-        return mlp;
-    }
-}
-
 // Un-fused bf16 MLP: FC1 / SwiGLU / FC2 as separate dispatches so the
 // two matmuls ride h3_gpu_linear (and therefore the MMA-linear gate)
 // instead of hiding inside one MPSGraph encode. Numerics mirror the
@@ -2473,7 +2359,6 @@ int h3_gpu_mlp(h3_gpu *opaque, h3_gpu_tensor *output,
                const h3_gpu_tensor *fc2,
                uint32_t rows, uint32_t input_dim,
                uint32_t hidden_dim, uint32_t output_dim) {
-    h3_gpu_dtype output_dtype = TENSOR(output).dtype;
     h3_gpu_dtype input_dtype = TENSOR(output).dtype;
     if (TENSOR(fc1).dtype != input_dtype || TENSOR(fc2).dtype != input_dtype) return 0;
     H3GPU *gpu = GPU(opaque);
@@ -2482,48 +2367,19 @@ int h3_gpu_mlp(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_elements(gpu, fc2, (size_t)output_dim * hidden_dim, @"MLP fc2") ||
         !h3_gpu_require_elements(gpu, output, (size_t)rows * output_dim, @"MLP output") ||
         !h3_gpu_require_command(gpu)) return 0;
-    // Un-fuse the bf16 MLP when both matmuls are MMA territory (same
-    // predicate as the linear gate; H3_DISABLE_MMA_LINEAR and off-gate
-    // shapes keep the fused graph). Only bf16 splits here: the f16
-    // scale-256 variant has its own split, and other dtypes cannot pass
-    // the predicate.
-    if (input_dtype == H3_GPU_BF16) {
-        const char *tile = NULL;
-        uint32_t tile_m = 0, tile_n = 0;
-        if (h3_gpu_mma_linear_tile(gpu, H3_GPU_BF16, rows, input_dim,
-                                   hidden_dim * 2, &tile, &tile_m, &tile_n) &&
-            h3_gpu_mma_linear_tile(gpu, H3_GPU_BF16, rows, hidden_dim,
-                                   output_dim, &tile, &tile_m, &tile_n))
-            return h3_gpu_mlp_split_bf16(opaque, output, input, fc1, fc2,
-                                         rows, input_dim, hidden_dim,
-                                         output_dim);
+    // K7 increment 10: MPSGraph is gone from every linear function, so
+    // the bf16 MLP always un-fuses: FC1 / SwiGLU / FC2 ride
+    // h3_gpu_linear (MMA tiles where the gate accepts, the naive 16x16
+    // kernel for odd shapes). Other dtypes have no split path and no
+    // caller — the bf16 default DiT route is the only user (the f16
+    // route has its own scale-256 function).
+    if (input_dtype != H3_GPU_BF16) {
+        h3_gpu_set_error(gpu,
+            @"MLP supports bf16 only (the f16 route uses h3_gpu_mlp_scale_256_f16)");
+        return 0;
     }
-    H3MLP *mlp = h3_gpu_mlp_graph(gpu, output_dtype, input_dtype, rows, input_dim, hidden_dim, output_dim);
-    if (!mlp) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *outputData = h3_gpu_graph_data(output, mlp.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *inputData =  h3_gpu_graph_data(input,  mlp.inputShape,  gpu_dtypes[input_dtype].mps,  0);
-        MPSGraphTensorData *fc1Data =    h3_gpu_graph_data(fc1,    mlp.fc1Shape,    gpu_dtypes[input_dtype].mps,  1);
-        MPSGraphTensorData *fc2Data =    h3_gpu_graph_data(fc2,    mlp.fc2Shape,    gpu_dtypes[input_dtype].mps,  1);
-        NSDictionary *feeds = @{mlp.input: inputData,
-                                mlp.fc1: fc1Data,
-                                mlp.fc2: fc2Data};
-        NSDictionary *results = @{mlp.output: outputData};
-        @try {
-            [mlp.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph MLP failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_linear_dispatches += 2;
-    gpu.stats = stats;
-    return 1;
+    return h3_gpu_mlp_split_bf16(opaque, output, input, fc1, fc2,
+                                 rows, input_dim, hidden_dim, output_dim);
 }
 
 static inline H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
@@ -5600,103 +5456,6 @@ int h3_gpu_unstandardize(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
-static inline H3Linear *h3_gpu_linear_scale_64_f16_graph(H3GPU *gpu, uint32_t rows,
-                                            uint32_t input_dim, uint32_t output_dim,
-                                            int has_bias) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"f16:%u:%u:%u:%d:%u", rows,
-                         input_dim, output_dim, has_bias, (unsigned)MPSDataTypeFloat16];
-        H3Linear *cached = gpu.linearCache[key];
-        if (cached) return cached;
-
-        H3Linear *linear = [[H3Linear alloc] init];
-        linear.graph = [[MPSGraph alloc] init];
-        linear.inputShape = @[@1, @(rows), @(input_dim)];
-        linear.weightShape = @[@1, @(output_dim), @(input_dim)];
-        linear.biasShape = @[@1, @1, @(output_dim)];
-        linear.outputShape = @[@1, @(rows), @(output_dim)];
-        linear.input = [linear.graph placeholderWithShape:linear.inputShape
-                                                 dataType:MPSDataTypeFloat16 name:nil];
-        linear.weight = [linear.graph placeholderWithShape:linear.weightShape
-                                                  dataType:MPSDataTypeFloat16 name:nil];
-        MPSGraphTensor *scale_f16 = [linear.graph constantWithScalar:64.0 dataType:MPSDataTypeFloat16];
-        MPSGraphTensor *input =
-            [linear.graph divisionWithPrimaryTensor:linear.input
-                                 secondaryTensor:scale_f16 name:nil];
-
-        MPSGraphTensor *transposed =
-            [linear.graph transposeTensor:linear.weight dimension:1
-                            withDimension:2 name:nil];
-        MPSGraphTensor *output =
-            [linear.graph matrixMultiplicationWithPrimaryTensor:input
-                                                secondaryTensor:transposed name:nil];
-
-        MPSGraphTensor *scale_f32 = [linear.graph constantWithScalar:64.0 dataType:MPSDataTypeFloat32];
-        MPSGraphTensor *output_f32 = [linear.graph castTensor:output toType:MPSDataTypeFloat32 name:nil];
-        output =
-            [linear.graph multiplicationWithPrimaryTensor:output_f32
-                                       secondaryTensor:scale_f32 name:nil];
-
-        if (has_bias) {
-            linear.bias = [linear.graph placeholderWithShape:linear.biasShape
-                                                    dataType:MPSDataTypeFloat16 name:nil];
-            MPSGraphTensor *bias = [linear.graph castTensor:linear.bias toType:MPSDataTypeFloat32 name:nil];
-            output = [linear.graph additionWithPrimaryTensor:output
-                                            secondaryTensor:bias name:nil];
-        }
-
-        linear.output = [linear.graph castTensor:output toType:MPSDataTypeBFloat16 name:nil];
-        gpu.linearCache[key] = linear;
-        return linear;
-    }
-}
-
-static inline int h3_gpu_linear_scale_64_f16_mps(H3GPU *gpu, h3_gpu_tensor *output,
-                             const h3_gpu_tensor *input,
-                             const h3_gpu_tensor *weight,
-                             const h3_gpu_tensor *bias, uint32_t rows,
-                             uint32_t input_dim, uint32_t output_dim) {
-    if (!h3_gpu_require_command(gpu)) return 0;
-    H3Linear *linear = h3_gpu_linear_scale_64_f16_graph(gpu, rows, input_dim, output_dim,
-                                           bias != NULL);
-    if (!linear) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, linear.inputShape, MPSDataTypeFloat16, 0);
-        MPSGraphTensorData *weight_data = h3_gpu_graph_data(
-            weight, linear.weightShape, MPSDataTypeFloat16, 1);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, linear.outputShape, MPSDataTypeBFloat16, 0);
-        NSMutableDictionary *feeds = [@{linear.input: input_data,
-                                         linear.weight: weight_data} mutableCopy];
-        if (bias) {
-            MPSGraphTensorData *bias_data = h3_gpu_graph_data(
-                bias, linear.biasShape, MPSDataTypeFloat16, 1);
-            feeds[linear.bias] = bias_data;
-        }
-        NSDictionary *results = @{linear.output: output_data};
-        @try {
-            // Bypass ANE by reducing optimizationLevel
-            MPSGraphCompilationDescriptor *compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
-            compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
-            MPSGraphExecutionDescriptor *executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
-            executionDescriptor.compilationDescriptor = compilationDescriptor;
-            [linear.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:executionDescriptor];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph linear failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_linear_dispatches++;
-    gpu.stats = stats;
-    return 1;
-}
-
 // Un-fused scale-64 linear: the graph's chain as separate dispatches so
 // the matmul rides h3_gpu_linear (and therefore the MMA-linear gate)
 // instead of hiding inside one MPSGraph encode. Numerics mirror the
@@ -5774,8 +5533,9 @@ int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_BF16, @"linear output") ||
         (bias && !h3_gpu_require_dtype(gpu, bias, output_dim, H3_GPU_F16, @"linear bias"))) return 0;
     // Un-fuse when the matmul is MMA territory (same predicate as
-    // h3_gpu_linear; H3_DISABLE_MMA_LINEAR and off-gate shapes keep the
-    // MPS graph).
+    // h3_gpu_linear, so the matmul rides the MMA tiles); off-gate
+    // shapes keep the dedicated fused 16x16 kernel below. K7
+    // increment 10: MPSGraph is gone from every linear function.
     const char *tile = NULL;
     uint32_t tile_m = 0, tile_n = 0;
     if (h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim, output_dim,
@@ -5783,9 +5543,6 @@ int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
         return h3_gpu_linear_split_scale_64_f16(opaque, output, input, weight,
                                                 bias, rows, input_dim,
                                                 output_dim);
-    if (rows >= 32 && input_dim >= 256 && output_dim >= 256 &&
-        h3_gpu_linear_scale_64_f16_mps(gpu, output, input, weight, bias, rows,
-                          input_dim, output_dim)) return 1;
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
     if (!h3_gpu_require_command(gpu)) return 0;
@@ -5814,57 +5571,10 @@ int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     return 1;
 }
 
-static inline H3MLP *h3_gpu_mlp_graph_scale_256_f16(H3GPU *gpu, uint32_t rows,
-                                       uint32_t input_dim, uint32_t hidden_dim,
-                                       uint32_t output_dim) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:@"f16:%u:%u:%u:%u", rows,
-                         input_dim, hidden_dim, output_dim];
-        H3MLP *cached = gpu.mlpCache[key];
-        if (cached) return cached;
-
-        H3MLP *mlp = [[H3MLP alloc] init];
-        mlp.graph = [[MPSGraph alloc] init];
-        mlp.inputShape = @[@1, @(rows), @(input_dim)];
-        mlp.fc1Shape = @[@1, @(hidden_dim * 2), @(input_dim)];
-        mlp.fc2Shape = @[@1, @(output_dim), @(hidden_dim)];
-        mlp.outputShape = @[@1, @(rows), @(output_dim)];
-        mlp.input = [mlp.graph placeholderWithShape:mlp.inputShape dataType:MPSDataTypeBFloat16 name:nil];
-        mlp.fc1 = [mlp.graph placeholderWithShape:mlp.fc1Shape dataType:MPSDataTypeFloat16 name:nil];
-        mlp.fc2 = [mlp.graph placeholderWithShape:mlp.fc2Shape dataType:MPSDataTypeFloat16 name:nil];
-        MPSGraphTensor *fc1Transposed = [mlp.graph transposeTensor:mlp.fc1 dimension:1
-                         withDimension:2 name:nil];
-        MPSGraphTensor *input = [mlp.graph castTensor:mlp.input toType:MPSDataTypeFloat16 name:nil];
-        MPSGraphTensor *fused = [mlp.graph matrixMultiplicationWithPrimaryTensor:input
-                                           secondaryTensor:fc1Transposed name:nil];
-        NSArray<MPSGraphTensor *> *chunked = [mlp.graph splitTensor:fused numSplits:2 axis:2 name:nil];
-        MPSGraphTensor *gate = [mlp.graph castTensor:chunked[0] toType:MPSDataTypeFloat32 name:nil];
-        MPSGraphTensor *up = [mlp.graph castTensor:chunked[1] toType:MPSDataTypeFloat32 name:nil];
-        MPSGraphTensor *sigmoid = [mlp.graph sigmoidWithTensor:gate name:nil];
-        MPSGraphTensor *silu = [mlp.graph multiplicationWithPrimaryTensor:gate
-                                          secondaryTensor:sigmoid name:nil];
-        MPSGraphTensor *activated = [mlp.graph multiplicationWithPrimaryTensor:silu
-                                               secondaryTensor:up name:nil];
-        MPSGraphTensor *scale = [mlp.graph constantWithScalar:256.0 dataType:MPSDataTypeFloat32];
-        MPSGraphTensor *activated_scaled = [mlp.graph divisionWithPrimaryTensor:activated
-                                                      secondaryTensor:scale name:nil];
-        MPSGraphTensor *activated_scaled_f16 = [mlp.graph castTensor:activated_scaled toType:MPSDataTypeFloat16 name:nil];
-        MPSGraphTensor *fc2Transposed = [mlp.graph transposeTensor:mlp.fc2 dimension:1
-                                                   withDimension:2 name:nil];
-        MPSGraphTensor *output_scaled_f16 = [mlp.graph matrixMultiplicationWithPrimaryTensor:activated_scaled_f16
-                                                secondaryTensor:fc2Transposed name:nil];
-        MPSGraphTensor *output_scaled = [mlp.graph castTensor:output_scaled_f16 toType:MPSDataTypeFloat32 name:nil];
-        MPSGraphTensor *output = [mlp.graph multiplicationWithPrimaryTensor:output_scaled
-                                            secondaryTensor:scale name:nil];
-        mlp.output = [mlp.graph castTensor:output toType:MPSDataTypeBFloat16 name:nil];
-        gpu.mlpCache[key] = mlp;
-        return mlp;
-    }
-}
-
-// Un-fused f16 MLP: the same rounding boundaries as the fused graph
-// above, but FC1 / SwiGLU / FC2 are separate dispatches so the two
-// matmuls ride h3_gpu_linear (and therefore the MMA-linear gate) instead
+// Un-fused f16 MLP: the same rounding boundaries the retired fused
+// scale-256 graph had, but FC1 / SwiGLU / FC2 are separate dispatches
+// so the two matmuls ride h3_gpu_linear (and therefore the MMA-linear
+// gate) instead
 // of hiding inside one MPSGraph encode. Scratch tensors are cached per
 // shape for the GPU lifetime. Numerics: bf16 input cast to f16, FC1 in
 // f16 with fp32 accumulation, SwiGLU in fp32 with the graph's 1/256
@@ -5952,51 +5662,14 @@ int h3_gpu_mlp_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, fc2,    (size_t)output_dim * hidden_dim,    H3_GPU_F16,  @"MLP fc2") ||
         !h3_gpu_require_dtype(gpu, output, (size_t)rows * output_dim,          H3_GPU_BF16, @"MLP output") ||
         !h3_gpu_require_command(gpu)) return 0;
-    // Un-fuse when both matmuls are MMA territory: the fused graph hides
-    // them from h3_gpu_linear, so the MMA kernels never see them. Same
-    // predicate as the linear gate, so H3_DISABLE_MMA_LINEAR restores the
-    // graph for A/B runs and off-gate shapes keep the graph path.
-    const char *tile = NULL;
-    uint32_t tile_m = 0, tile_n = 0;
-    if (h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim,
-                               hidden_dim * 2, &tile, &tile_m, &tile_n) &&
-        h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, hidden_dim,
-                               output_dim, &tile, &tile_m, &tile_n))
-        return h3_gpu_mlp_split_scale_256_f16(opaque, output, input, fc1,
-                                              fc2, rows, input_dim,
-                                              hidden_dim, output_dim);
-    H3MLP *mlp = h3_gpu_mlp_graph_scale_256_f16(gpu, rows, input_dim, hidden_dim,
-                                  output_dim);
-    if (!mlp) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *inputData = h3_gpu_graph_data(input, mlp.inputShape, MPSDataTypeBFloat16, 0);
-        MPSGraphTensorData *fc1Data = h3_gpu_graph_data(fc1, mlp.fc1Shape, MPSDataTypeFloat16, 1);
-        MPSGraphTensorData *fc2Data = h3_gpu_graph_data(fc2, mlp.fc2Shape, MPSDataTypeFloat16, 1);
-        MPSGraphTensorData *outputData = h3_gpu_graph_data(output, mlp.outputShape, MPSDataTypeBFloat16, 0);
-        NSDictionary *feeds = @{mlp.input: inputData,
-                                mlp.fc1: fc1Data,
-                                mlp.fc2: fc2Data};
-        NSDictionary *results = @{mlp.output: outputData};
-        @try {
-            // Bypass ANE by reducing optimizationLevel
-            MPSGraphCompilationDescriptor *compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
-            compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
-            MPSGraphExecutionDescriptor *executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
-            executionDescriptor.compilationDescriptor = compilationDescriptor;
-            [mlp.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:executionDescriptor];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph MLP failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_linear_dispatches += 2;
-    gpu.stats = stats;
-    return 1;
+    // K7 increment 10: MPSGraph is gone from every linear function, so
+    // the f16 scale-256 MLP always un-fuses: the two matmuls ride
+    // h3_gpu_linear (MMA tiles where the gate accepts, the naive 16x16
+    // kernel for odd shapes). The rounding boundaries below are the
+    // ones the retired fused graph had.
+    return h3_gpu_mlp_split_scale_256_f16(opaque, output, input, fc1,
+                                          fc2, rows, input_dim,
+                                          hidden_dim, output_dim);
 }
 
 static inline H3Linear *h3_gpu_lora_graph(H3GPU *gpu,

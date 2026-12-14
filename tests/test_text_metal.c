@@ -285,19 +285,24 @@ int main(int argc, char **argv) {
            (unsigned long long)stats.direct_dispatches,
            (double)stats.allocated_bytes / (1024.0 * 1024.0),
            (unsigned long long)stats.submissions);
-    // K7 increment 8: the MMA gate is universal over rows (family 7-9,
-    // bf16, K % 32 == 0), so all seven linears of this SEQUENCE=32
-    // layer — including the two N=64 KV projections — ride the MMA
-    // tiles. Below family 7 the old routing stands (five wide
-    // MPSGraph linears, the two KV projections on the 16x16 kernel).
+    // K7 increment 10: the MMA gate covers family 7-9, bf16,
+    // K % 32 == 0 with a measured small-shape floor (rows >= 32,
+    // N >= 256); MPSGraph is gone from every linear function. Five
+    // of this SEQUENCE=32 layer's seven linears ride the MMA tiles;
+    // the two KV projections (N = KV_DIM = 64) sit below the floor
+    // and ride the naive 16x16 kernel. Below family 7 the gate
+    // declines every dtype: all seven ride the naive kernel.
     if (family >= 7 && family <= 9) {
-        require(stats.mma_linear_dispatches == 7 &&
+        require(stats.mma_linear_dispatches == 5 &&
                     stats.mps_linear_dispatches == 0 &&
-                    stats.direct_dispatches == 0,
-                "Qwen linears did not all ride the universal MMA path");
+                    stats.direct_dispatches == 2,
+                "Qwen linears did not ride the expected MMA/naive split");
     } else {
-        require(stats.mps_linear_dispatches == 5,
-                "wide Qwen linears did not use cached MPSGraph");
+        require(stats.mma_linear_dispatches == 0 &&
+                    stats.mps_linear_dispatches == 0 &&
+                    stats.direct_dispatches == 7,
+                "below family 7 every Qwen linear must ride the naive "
+                "kernel");
     }
     require(stats.submissions == 1,
             "Qwen layer used more than one command submission");

@@ -31,10 +31,13 @@ typedef struct {
     uint64_t peak_live_bytes;
     uint64_t tensor_allocations;
     uint64_t direct_dispatches;
+    /* MPSGraph linear-class dispatches. K7 increment 10 removed
+     * MPSGraph from every linear function; only the dormant
+     * cross-dtype LoRA merge graph still increments this. */
     uint64_t mps_linear_dispatches;
     /* h3_gpu_linear dispatches that ran the register-streaming simdgroup
-     * MMA linear kernel (Apple7/8 F16 and Apple8/9 BF16 gates) instead
-     * of MPSGraph. */
+     * MMA linear kernel (Apple7-9 F16 / BF16 / F32) instead of the
+     * naive 16x16 kernel. */
     uint64_t mma_linear_dispatches;
     uint64_t mps_conv_dispatches;
     uint64_t mps_sdpa_dispatches;

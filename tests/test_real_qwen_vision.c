@@ -116,10 +116,11 @@ int main(int argc, char **argv) {
                 tokens * WIDTH);
     }
     printf("Qwen vision: %.3f GiB cumulative allocations, %.3f GPU seconds, "
-           "%llu MPS linears, %llu SDPA, %llu submissions\n",
+           "%llu MMA linears, %llu MPS linears, %llu SDPA, %llu submissions\n",
            (double)output.gpu_stats.allocated_bytes /
                (1024.0 * 1024.0 * 1024.0),
            output.gpu_stats.gpu_seconds,
+           (unsigned long long)output.gpu_stats.mma_linear_dispatches,
            (unsigned long long)output.gpu_stats.mps_linear_dispatches,
            (unsigned long long)output.gpu_stats.mps_sdpa_dispatches,
            (unsigned long long)output.gpu_stats.submissions);

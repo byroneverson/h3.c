@@ -1707,24 +1707,28 @@ int main(int argc, char **argv) {
            (unsigned long long)stats.mps_sdpa_dispatches,
            (unsigned long long)stats.direct_dispatches,
            (double)stats.allocated_bytes / (1024.0 * 1024.0));
-    // K7 increment 8: the MMA gate is universal over rows (family 7-9,
-    // bf16, K % 32 == 0). Cumulative across the whole run: the block
-    // test's nine standalone linears plus the fused MLP's two split
-    // FCs ride the MMA tiles (11); the fused MLP no longer takes the
-    // graph at SEQUENCE=32. Unchanged direct dispatches: the two f32
-    // patch linears (gate declines f32) and the token-reduction head
-    // (K=4, K % 32 != 0). Below family 7 the old routing stands
-    // (six MPS linear dispatches: four wide linears plus the fused
-    // MLP graph counting two).
+    // K7 increment 10: MPSGraph is gone from every linear function, so
+    // no MPS linear dispatch may occur on any family (delta from the
+    // block test's baseline). On family 7-9 eight of the nine
+    // standalone linears plus the fused MLP's two split FCs ride the
+    // MMA tiles (+10); the AdaLN projection (rows = T_ROWS = 2) sits
+    // below the measured small-shape floor (rows < 32) and rides the
+    // naive 16x16 kernel. Below family 7 the gate declines every
+    // dtype and all linears ride the naive kernel, so the MMA counter
+    // must not advance either. (Delta, not absolute: the run's
+    // earlier tests dispatch their own kernels.)
     const int family = h3_gpu_family(test.gpu);
+    require(stats.mps_linear_dispatches ==
+                setup_stats.mps_linear_dispatches,
+            "MPSGraph linear dispatches must not occur (K7 inc 10)");
     if (family >= 7 && family <= 9) {
-        require(stats.mma_linear_dispatches == 11 &&
-                    stats.mps_linear_dispatches == 0 &&
-                    stats.direct_dispatches == 3,
+        require(stats.mma_linear_dispatches ==
+                    setup_stats.mma_linear_dispatches + 10,
                 "BF16 block linears did not ride the universal MMA path");
     } else {
-        require(stats.mps_linear_dispatches == 6,
-                "wide BF16 linears did not use the cached MPSGraph path");
+        require(stats.mma_linear_dispatches ==
+                    setup_stats.mma_linear_dispatches,
+                "below family 7 every linear must ride the naive kernel");
     }
     require(stats.mps_sdpa_dispatches == 2, "BF16 SDPA counter mismatch");
     require(stats.submissions == setup_stats.submissions + 2,

@@ -83,16 +83,24 @@ int main(int argc, char **argv) {
     printf("visual decoder frames: rel-max %.6g abs %.6g rel-L2 %.6g\n",
            relative, maximum, l2);
     printf("visual decoder: %.3f GiB allocated, %.3f GPU seconds, "
-           "%llu MPS linears, %llu SDPA, %llu submission\n",
+           "%llu MMA linears, %llu MPS linears, %llu SDPA, "
+           "%llu submission\n",
            (double)got.gpu_stats.allocated_bytes / (1024.0 * 1024.0 * 1024.0),
            got.gpu_stats.gpu_seconds,
+           (unsigned long long)got.gpu_stats.mma_linear_dispatches,
            (unsigned long long)got.gpu_stats.mps_linear_dispatches,
            (unsigned long long)got.gpu_stats.mps_sdpa_dispatches,
            (unsigned long long)got.gpu_stats.submissions);
     if (relative >= 0.05 || l2 >= 0.05)
         die("native visual decoder exceeds MLX parity bound");
+    // K7 increment 10: MPSGraph is gone from every linear function.
+    // The decode path's 147 linears: 36 blocks x 4 (K = 2048/8192)
+    // plus the output projection (K = 2048) ride the f32 MMA tiles
+    // (145); the post-quant and latent-embedding linears (K = 24)
+    // decline the gate (K % 32 != 0) and ride the naive 16x16 kernel.
     if (got.gpu_stats.submissions != 38 ||
-        got.gpu_stats.mps_linear_dispatches != 145 ||
+        got.gpu_stats.mma_linear_dispatches != 145 ||
+        got.gpu_stats.mps_linear_dispatches != 0 ||
         got.gpu_stats.mps_sdpa_dispatches != 36)
         die("visual decoder did not batch/cache the expected hot path");
     h3_video_frames_free(&got);
