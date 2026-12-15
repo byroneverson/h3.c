@@ -1465,6 +1465,9 @@ struct sdpa_flash_args {
     uint o_row_stride;
     uint o_head_stride;
     float scale;         // applied to scores (1/sqrt(head_dim))
+    // K7 increment 17: head count — the batched kernels decode their
+    // V^T slab as (batch * heads + head); batch-1 kernels ignore it.
+    uint heads;
 };
 
 struct sdpa_vt_args {
@@ -1472,6 +1475,8 @@ struct sdpa_vt_args {
     uint v_row_stride;   // elements between V rows within a head
     uint v_head_stride;  // elements between heads
     uint vt_dim_stride;  // elements between V^T dim rows (sequence rounded up to 32)
+    uint heads;          // K7 increment 17: grid z runs heads * batch;
+                         // slab index tg.z = batch * heads + head
 };
 
 // Token of key-tile position (fm, s) — splash's page_token: the 32
@@ -3988,6 +3993,72 @@ kernel void h3_sdpa_vt_u16(device const ushort *value [[buffer(0)]],
     }
 }
 
+// K7 increment 17: the f32 twin of h3_sdpa_vt_u16, batched — the V^T
+// pre-pass for the audio VAE encoder's causal D=256 flash kernel
+// (h3_sdpa_flash_d256_causal_direct_f32). Same 32 x 32 tile
+// transpose with the padding zeros past the sequence; the differences
+// are the width (float in, float out — two float4 stores per thread
+// in phase 2) and the layout: grid z runs heads * batch and the
+// scratch slab index is tg.z itself, so the slab order is
+// [batch][head][dim][token] — the flash kernel reads
+// (batch * heads + head) * head_dim * vt_dim_stride. The batch-1
+// vt_u16 keeps its own [head][dim][token] layout (identical at
+// batch 1) and ignores the new heads field.
+kernel void h3_sdpa_vt_f32(device const float *value [[buffer(0)]],
+                            device float *vt [[buffer(1)]],
+                            constant sdpa_vt_args &args [[buffer(2)]],
+                            uint3 tg [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    constexpr uint D = 256; // head_dim (host gate)
+    constexpr uint T = 32;  // tokens and dims per tile
+    threadgroup float stage[T * (T + 1)]; // padded: conflict-free writes
+    const uint token0 = tg.x * T;
+    const uint dim0 = tg.y * T;
+    const uint head = tg.z % args.heads;
+    const uint batch = tg.z / args.heads;
+
+    // Phase 1: load a 32 x 32 (token, dim) tile, stage token-major.
+    {
+        const uint token_row = tid >> 2;   // 0..31
+        const uint dim_chunk = tid & 3;    // eight dims each
+        const uint token = token0 + token_row;
+        float *dst = stage + token_row * (T + 1) + 8 * dim_chunk;
+        if (token < args.sequence) {
+            device const float *src =
+                value + ulong(batch) * (ulong(args.sequence) *
+                                        args.v_row_stride) +
+                ulong(head) * args.v_head_stride +
+                ulong(token) * args.v_row_stride + dim0 + 8 * dim_chunk;
+            const float4 w0 =
+                *reinterpret_cast<device const float4 *>(src);
+            const float4 w1 =
+                *reinterpret_cast<device const float4 *>(src + 4);
+            dst[0] = w0.x; dst[1] = w0.y; dst[2] = w0.z; dst[3] = w0.w;
+            dst[4] = w1.x; dst[5] = w1.y; dst[6] = w1.z; dst[7] = w1.w;
+        } else {
+            for (uint i = 0; i < 8; ++i) dst[i] = 0;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Phase 2: store 32 dims x eight contiguous tokens as float4 rows.
+    {
+        const uint dim = tid >> 2;         // 0..31
+        const uint token_chunk = tid & 3;  // eight tokens each
+        const uint token = token0 + 8 * token_chunk;
+        float *dst =
+            vt + ulong(tg.z) * (D * args.vt_dim_stride) +
+            ulong(dim0 + dim) * args.vt_dim_stride + token;
+        float vals[8];
+        for (uint i = 0; i < 8; ++i)
+            vals[i] = stage[(8 * token_chunk + i) * (T + 1) + dim];
+        *reinterpret_cast<device float4 *>(dst) =
+            float4(vals[0], vals[1], vals[2], vals[3]);
+        *reinterpret_cast<device float4 *>(dst + 4) =
+            float4(vals[4], vals[5], vals[6], vals[7]);
+    }
+}
+
 // =====================================================================
 // K7 increment 15: f32 twin of the staged flash family, instantiated
 // at head_dim 64 for the video VAE decoder's attention (f32,
@@ -4206,6 +4277,258 @@ kernel void h3_sdpa_flash_staged_f32(device const float *query [[buffer(0)]],
     // Normalize the finished rows and store f32. A valid row always
     // sees at least one key, so row_sum is positive; the guard only
     // covers the padded rows, which are never stored anyway.
+    const float inv0 = row_sum.x > 0.0f ? 1.0f / row_sum.x : 0.0f;
+    const float inv1 = row_sum.y > 0.0f ? 1.0f / row_sum.y : 0.0f;
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d) {
+        const uint dim = 8 * d + fm;
+        if (row < S)
+            o_base[ulong(row) * args.o_row_stride + dim] =
+                output_acc[d].x * inv0;
+        if (row + 1 < S)
+            o_base[ulong(row + 1) * args.o_row_stride + dim] =
+                output_acc[d].y * inv1;
+    }
+}
+
+// =====================================================================
+// K7 increment 17: the device-direct causal f32 kernel at head_dim
+// 256 — the audio VAE encoder's attention (f32, 8 heads, causal,
+// batch 2, head_dim 256 = LATENT_DIM / ENCODER_HEADS), the last SDPA
+// graph surface. Staged K is infeasible at this D: a 32-token x 256
+// dim f32 K tile is 32 KiB — the entire Apple7 threadgroup budget —
+// and the emu-direct qstage trick (Q fragments in per-lane
+// threadgroup words) would need the same 32 KiB at D=256 f32 (eight
+// simdgroups x 32 lanes x 32 steps x 4 B). So: device-direct (K read
+// straight from device in the QK loop, V^T from the batched f32
+// pre-pass scratch), Q fragments in registers (qreg[4][8] float2 —
+// the spill risk the measurement grades; the fallbacks are a
+// per-block reload inside the tile loop and an inline per-step
+// load), and the causal mask per batch: the row index is lane-local
+// once the bases carry the batch offset, so keys never leak across
+// batches (a global row index would).
+//
+// The fragment algebra is h3_sdpa_flash_emu_direct_bf16's at f32
+// width: fp32 MMAs, the S^T/P^T fragment handoff, fp32 online
+// softmax with fast::exp on the raw scale (the direct host contract —
+// the exp2/log2e domain belongs to the staged variants), per-lane
+// element mappings identical — QK step t consumes key elements of
+// one 64-dimension block at 8 fn .. 8 fn + 15, spelled as float4
+// component picks (ws[t>>1], x/z or y/w) so nothing spills; PV
+// consumes the V^T tokens 4 fn .. 4 fn + 7 of the lane's dimension
+// row 8 d + fm, two aligned float4 per step.
+//
+// Causal tile skip: a tile whose first token is past the lane's
+// second row (token_start > row + 1) is fully masked — every score
+// -INF, p = 0, zero contribution — and row_max stays finite from
+// tile 0 (token 0 is visible to every real row), so the break is
+// exactly equivalent. There are no barriers in the tile chain
+// (device-direct), so lanes break independently.
+//
+// Batch rides grid z (tg.z): the Q/K/V/O bases carry tg.z *
+// sequence * row_stride, and the V^T scratch is
+// [batch][head][dim][vt_stride] (h3_sdpa_vt_f32). Threadgroup memory:
+// none. Grid: {ceil(sequence / 64), heads, batch}, 256 threads —
+// eight simdgroups, within the Apple7 twelve-simdgroup cap (the
+// driver silently drops the dispatch at thirteen, 2026-12-10).
+// =====================================================================
+
+kernel void h3_sdpa_flash_d256_causal_direct_f32(device const float *query [[buffer(0)]],
+                           device const float *key [[buffer(1)]],
+                           device const float *vt [[buffer(2)]],
+                           device float *output [[buffer(3)]],
+                           constant sdpa_flash_args &args [[buffer(4)]],
+                           uint3 tg [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint D = 256; // head_dim (host gate)
+    constexpr uint N = 32;  // key tile
+
+    const uint S = args.sequence;
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint head = tg.y;
+    const uint batch = tg.z;
+    // This lane's fused query rows are row and row + 1, the columns
+    // of its fragments (as the direct family's tile). Padded rows
+    // (row >= S) clamp to the last real row; their outputs are never
+    // stored. Row blocks dispatch in REVERSE tg.x order: the causal
+    // tile skip makes the last row block the heaviest (it walks
+    // every tile while the first walks one), and threadgroups
+    // dispatch in linear order — handing the heavy blocks the low
+    // linear ids starts them first, so the grid's tail is light
+    // work instead of the heaviest threadgroup landing last.
+    const uint row_block = (S + 63) / 64 - 1 - tg.x;
+    const uint row = row_block * 64 + sg * 8 + fn;
+    const uint qrow0 = min(row, S - 1);
+    const uint qrow1 = min(row + 1, S - 1);
+
+    device const float *q_base =
+        query + ulong(batch) * (ulong(S) * args.q_row_stride) +
+        ulong(head) * args.q_head_stride;
+    device const float *k_base =
+        key + ulong(batch) * (ulong(S) * args.k_row_stride) +
+        ulong(head) * args.k_head_stride;
+    device const float *vt_base =
+        vt + (ulong(batch) * args.heads + head) * (D * args.vt_dim_stride);
+    device float *o_base =
+        output + ulong(batch) * (ulong(S) * args.o_row_stride) +
+        ulong(head) * args.o_head_stride;
+
+    // Q row bases for the per-block fragment reload (the
+    // register-pressure fallback: a qreg[4][8] float2 array live
+    // across the whole tile loop is ~64 registers on top of the
+    // output_acc[32] — the inc-15 lesson says the compiler stops
+    // hoisting the PV float4 loads somewhere near ~120 live
+    // registers. A per-block window of eight float2 keeps ~16
+    // live; the Q rows stay hot in cache across the reloads. If
+    // the compiler hoists the reloads anyway, this costs nothing.)
+    device const float *q0 = q_base + qrow0 * args.q_row_stride;
+    device const float *q1 = q_base + qrow1 * args.q_row_stride;
+
+    // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
+    float2 output_acc[D / 8];
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d)
+        output_acc[d] = float2(0.0f);
+    float2 row_max(-INFINITY), row_sum(0.0f);
+
+    const uint tiles = (S + N - 1) / N;
+    for (uint tile = 0; tile < tiles; ++tile) {
+        const uint token_start = tile * N;
+        // Causal tile skip (see the header): fully-masked tiles are
+        // provably zero-contribution; row_max is finite from tile 0.
+        if (token_start > row + 1) break;
+
+        // S^T tile s: tokens token_start + page_token(fm, s) x rows
+        // (row, row+1), each tile summing its (b, t) steps in order.
+        float2 scores[4];
+#pragma unroll
+        for (uint s = 0; s < 4; ++s)
+            scores[s] = float2(0.0f);
+#pragma unroll
+        for (uint b = 0; b < D / 64; ++b) {
+            // This block's Q^T fragments: (row, row+1) float2 pairs
+            // per QK step, reloaded per tile (see the q0/q1 comment).
+            float2 qreg[8];
+#pragma unroll
+            for (uint t = 0; t < 8; ++t) {
+                const uint d = 64 * b + h3_attn_block_dimension(fm, t);
+                qreg[t] = float2(q0[d], q1[d]);
+            }
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                // This lane's sixteen key elements of one
+                // 64-dimension block: dimensions 8 fn .. 8 fn + 15 of
+                // one key token, consumed two per QK step. The token
+                // clamps to the last real row; a masked key's values
+                // never reach the softmax.
+                const uint token =
+                    min(token_start + h3_attn_page_token(fm, s), S - 1);
+                device const float *keys =
+                    k_base + ulong(token) * args.k_row_stride + 64 * b +
+                    8 * fn;
+                const float4 ws[4] = {
+                    *reinterpret_cast<device const float4 *>(keys),
+                    *reinterpret_cast<device const float4 *>(keys + 4),
+                    *reinterpret_cast<device const float4 *>(keys + 8),
+                    *reinterpret_cast<device const float4 *>(keys + 12)};
+#pragma unroll
+                for (uint t = 0; t < 8; ++t) {
+                    const float4 w = ws[t >> 1];
+                    h3_mma_acc(scores[s],
+                               (t & 1) ? float2(w.y, w.w)
+                                       : float2(w.x, w.z),
+                               qreg[t]);
+                }
+            }
+        }
+
+        // Online softmax: scale, then mask the sequence tail AND the
+        // causal future. The row index is lane-local (the bases carry
+        // the batch offset), so the mask cannot leak keys across
+        // batches; padded rows (row >= S) see the whole sequence,
+        // which is finite and never stored.
+        bool seen_x[4], seen_y[4];
+        float2 local_max(-INFINITY);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            const uint token = token_start + h3_attn_page_token(fm, s);
+            const bool sx = token < S && token <= row;
+            const bool sy = token < S && token <= row + 1;
+            seen_x[s] = sx;
+            seen_y[s] = sy;
+            float2 score = scores[s] * float2(args.scale, args.scale);
+            scores[s] = float2(sx ? score.x : -INFINITY,
+                               sy ? score.y : -INFINITY);
+            local_max = max(local_max, scores[s]);
+        }
+        // Lane bits 1, 2 and 4 select fm: the other 28 tokens of
+        // these rows live on those lanes.
+        local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+        const float2 next_max = max(row_max, local_max);
+        float2 weights[4];
+        float2 local_sum(0.0f);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            // P^T tile s is the score tile's own fragment:
+            // B[k = fm][n = fn]. Probabilities stay fp32.
+            float2 p(seen_x[s] ? fast::exp(scores[s].x - next_max.x)
+                               : 0.0f,
+                     seen_y[s] ? fast::exp(scores[s].y - next_max.y)
+                               : 0.0f);
+            weights[s] = p;
+            local_sum += p;
+        }
+        local_sum += simd_shuffle_xor(local_sum, 2);
+        local_sum += simd_shuffle_xor(local_sum, 4);
+        local_sum += simd_shuffle_xor(local_sum, 16);
+        const float2 rescale(
+            next_max.x == -INFINITY || next_max.x == row_max.x
+                ? 1.0f : fast::exp(row_max.x - next_max.x),
+            next_max.y == -INFINITY || next_max.y == row_max.y
+                ? 1.0f : fast::exp(row_max.y - next_max.y));
+        row_sum = row_sum * rescale + local_sum;
+        row_max = next_max;
+        if (simd_any(rescale.x != 1.0f || rescale.y != 1.0f)) {
+#pragma unroll
+            for (uint d = 0; d < D / 8; ++d)
+                output_acc[d] *= rescale;
+        }
+
+        // O^T tile d += V^T (dimensions 8 d + fm, tokens) x P^T; V^T
+        // is [batch, head, dim, token] with dim stride
+        // vt_dim_stride, so this lane's eight value tokens are one
+        // contiguous run (tokens 4 fn .. 4 fn + 7; the pre-pass
+        // zero-pads past the sequence, and a masked token's weight
+        // is 0, so 0 x finite never poisons the products). The steps
+        // are spelled out (splash: a nested loop leaves the step
+        // index dynamic, which costs up to 20% in bf16).
+        device const float *value_row =
+            vt_base + ulong(fm) * args.vt_dim_stride + token_start +
+            4 * fn;
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+            device const float *row_p =
+                value_row + ulong(d * 8) * args.vt_dim_stride;
+            const float4 lo =
+                *reinterpret_cast<device const float4 *>(row_p);
+            const float4 hi =
+                *reinterpret_cast<device const float4 *>(row_p + 4);
+            h3_mma_acc(output_acc[d], float2(lo.x, lo.z), weights[0]);
+            h3_mma_acc(output_acc[d], float2(lo.y, lo.w), weights[1]);
+            h3_mma_acc(output_acc[d], float2(hi.x, hi.z), weights[2]);
+            h3_mma_acc(output_acc[d], float2(hi.y, hi.w), weights[3]);
+        }
+    }
+
+    // Normalize the finished rows and store f32. A valid row always
+    // sees at least one key (token 0 under the causal mask), so
+    // row_sum is positive; the guard only covers the padded rows,
+    // which are never stored anyway.
     const float inv0 = row_sum.x > 0.0f ? 1.0f / row_sum.x : 0.0f;
     const float inv1 = row_sum.y > 0.0f ? 1.0f / row_sum.y : 0.0f;
 #pragma unroll

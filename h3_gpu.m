@@ -733,6 +733,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 increment 15: the f32 head_dim-64 twin (video VAE
             // decoder attention), staged structure — no V^T pre-pass.
             [names addObject:@"h3_sdpa_flash_staged_f32"];
+            // K7 increment 17: the f32 D=256 causal device-direct
+            // kernel (audio VAE encoder) + its batched f32 V^T
+            // pre-pass.
+            [names addObject:@"h3_sdpa_flash_d256_causal_direct_f32"];
+            [names addObject:@"h3_sdpa_vt_f32"];
             if (family >= 9) {
                 [names addObject:@"h3_sdpa_flash_direct_bf16"];
                 [names addObject:@"h3_sdpa_flash_staged_bf16"];
@@ -1326,9 +1331,14 @@ typedef struct {
     uint32_t sequence, q_row_stride, q_head_stride, k_row_stride,
         k_head_stride, vt_dim_stride, o_row_stride, o_head_stride;
     float scale;
+    // K7 increment 17: head count — the batched kernels decode their
+    // V^T slab as (batch * heads + head); batch-1 kernels ignore it.
+    uint32_t heads;
 } sdpa_flash_args;
 typedef struct {
     uint32_t sequence, v_row_stride, v_head_stride, vt_dim_stride;
+    // K7 increment 17: grid z runs heads * batch; slab index tg.z.
+    uint32_t heads;
 } sdpa_vt_args;
 typedef struct { uint32_t rows, columns; float clip; } int8_quant_args;
 typedef struct {
@@ -2373,6 +2383,15 @@ static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
                                   const h3_gpu_tensor *value,
                                   uint32_t sequence, uint32_t heads,
                                   float scale);
+static int h3_sdpa_flash_f32_d256_causal(h3_gpu *opaque,
+                                         h3_gpu_tensor *output,
+                                         const h3_gpu_tensor *query,
+                                         const h3_gpu_tensor *key,
+                                         const h3_gpu_tensor *value,
+                                         uint32_t batch,
+                                         uint32_t sequence,
+                                         uint32_t heads, float scale);
+
 
 
 static int h3_gpu_sdpa_impl(h3_gpu *opaque,
@@ -2427,6 +2446,20 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
         !headMajor) {
         if (h3_sdpa_flash_bf16_d72(opaque, output, query, key, value,
                                    sequence, heads, scale)) return 1;
+    }
+    /* K7 increment 17: f32 CAUSAL head_dim-256 SDPA (the audio VAE
+     * encoder — f32, 8 heads, batch 2) rides the device-direct causal
+     * flash kernel: the last SDPA graph surface. Batched (grid z) with
+     * a per-batch causal mask; f32 inputs are never head-major (the
+     * headMajor flag above is bf16/f16-only), so the layout is always
+     * row-major [batch][row][head][dim]. A decline falls through to
+     * the graph. */
+    if (input_dtype == H3_GPU_F32 && output_dtype == H3_GPU_F32 &&
+        causal && !outputHeadMajor && head_dim == 256) {
+        if (h3_sdpa_flash_f32_d256_causal(opaque, output, query, key,
+                                          value, batch, sequence, heads,
+                                          scale))
+            return 1;
     }
     H3SDPA *sdpa = h3_gpu_sdpa_graph(gpu, output_dtype, input_dtype, batch, sequence, heads, head_dim,
                                       scale, causal, headMajor, outputHeadMajor);
@@ -2514,6 +2547,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
                                   const h3_gpu_tensor *query,
                                   const h3_gpu_tensor *key,
                                   const h3_gpu_tensor *value,
+                                  uint32_t batch,
                                   uint32_t sequence, uint32_t heads,
                                   uint32_t head_dim, float scale,
                                   int output_head_major,
@@ -2528,7 +2562,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
     H3GPU *gpu = GPU(opaque);
     if (!h3_gpu_sdpa_flash_ok(gpu, sequence, heads, head_dim,
                               expect_head_dim)) return 0;
-    size_t count = (size_t)sequence * heads * head_dim;
+    size_t count = (size_t)batch * sequence * heads * head_dim;
     if (!h3_gpu_require_command(gpu) ||
         !h3_gpu_require_elements(gpu, query, count, @"flash SDPA query") ||
         !h3_gpu_require_elements(gpu, key, count, @"flash SDPA key") ||
@@ -2543,8 +2577,9 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
     h3_gpu_tensor *t_vt = NULL;
     id<MTLComputePipelineState> vt_pipeline = nil;
     if (!staged_v) {
-        NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u:%d",
-                                               sequence, heads, (int)dtype];
+        NSString *cacheKey = [NSString stringWithFormat:@"vt:%u:%u:%u:%d",
+                                               sequence, heads, batch,
+                                               (int)dtype];
         H3SDPAFlash *scratch = gpu.sdpaFlashCache[cacheKey];
         if (!scratch) {
             scratch = [[H3SDPAFlash alloc] init];
@@ -2553,7 +2588,8 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
             // cache).
             scratch.vt = CFBridgingRelease(
                 h3_gpu_tensor_new(opaque,
-                                  (size_t)heads * head_dim * vt_stride,
+                                  (size_t)batch * heads * head_dim *
+                                      vt_stride,
                                   dtype));
             if (!scratch.vt) {
                 h3_gpu_set_error(gpu,
@@ -2585,7 +2621,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
 
     if (!staged_v) {
         sdpa_vt_args vt_args = {sequence, row_stride, head_stride,
-                                vt_stride};
+                                vt_stride, heads};
         @autoreleasepool {
             id<MTLComputeCommandEncoder> encoder =
                 [gpu.command computeCommandEncoder];
@@ -2594,7 +2630,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
             [encoder setBuffer:TENSOR(t_vt).buffer offset:0 atIndex:1];
             [encoder setBytes:&vt_args length:sizeof(vt_args) atIndex:2];
             [encoder dispatchThreadgroups:
-                MTLSizeMake(vt_stride / 32, head_dim / 32, heads)
+                MTLSizeMake(vt_stride / 32, head_dim / 32, heads * batch)
                          threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
             [encoder endEncoding];
         }
@@ -2607,7 +2643,8 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
         staged_v ? scale * 1.4426950408889634f : scale;
     sdpa_flash_args args = {sequence, row_stride, head_stride,
                             row_stride, head_stride, vt_stride,
-                            o_row_stride, o_head_stride, kernel_scale};
+                            o_row_stride, o_head_stride, kernel_scale,
+                            heads};
     @autoreleasepool {
         id<MTLComputeCommandEncoder> encoder =
             [gpu.command computeCommandEncoder];
@@ -2620,7 +2657,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
         [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
         [encoder setBytes:&args length:sizeof(args) atIndex:4];
         [encoder dispatchThreadgroups:
-            MTLSizeMake((sequence + 63) / 64, heads, 1)
+            MTLSizeMake((sequence + 63) / 64, heads, batch)
                      threadsPerThreadgroup:
                          MTLSizeMake(threads, 1, 1)];
         [encoder endEncoding];
@@ -2662,7 +2699,7 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
-                                  sequence, heads, head_dim, scale,
+                                  1, sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
                                   staged ? @"h3_sdpa_flash_staged_bf16"
                                          : @"h3_sdpa_flash_direct_bf16",
@@ -2691,7 +2728,7 @@ int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *opaque, h3_gpu_tensor *output,
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
     else if (mode && strcmp(mode, "staged8") == 0) { staged = 1; staged8 = 1; }
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
-                                  sequence, heads, head_dim, scale,
+                                  1, sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
                                   staged8 ? @"h3_sdpa_flash_staged8_emu_bf16"
                                   : staged ? @"h3_sdpa_flash_emu_staged_bf16"
@@ -2728,7 +2765,7 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     else if (mode && (strcmp(mode, "staged") == 0 ||
                       strcmp(mode, "stage") == 0)) { staged8 = 0; }
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
-                                  sequence, heads, head_dim, scale,
+                                  1, sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_F16,
                                   staged8 ? @"h3_sdpa_flash_staged8_f16"
                                   : direct ? @"h3_sdpa_flash_direct_f16"
@@ -2753,7 +2790,7 @@ static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
                                  uint32_t sequence, uint32_t heads,
                                  float scale) {
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
-                                  sequence, heads, 64, scale, 0,
+                                  1, sequence, heads, 64, scale, 0,
                                   H3_GPU_F32, @"h3_sdpa_flash_staged_f32",
                                   1, 64, nil, 256);
 }
@@ -2771,10 +2808,33 @@ static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
                                   uint32_t sequence, uint32_t heads,
                                   float scale) {
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
-                                  sequence, heads, 72, scale, 0,
+                                  1, sequence, heads, 72, scale, 0,
                                   H3_GPU_BF16,
                                   @"h3_sdpa_flash_d72_staged8_emu_bf16",
                                   1, 72, nil, 256);
+}
+
+// K7 increment 17: the f32 causal head_dim-256 flash entry (the audio
+// VAE encoder's attention — f32, causal, batch 2). Device-direct
+// structure: a batched V^T pre-pass (the f32 twin of h3_sdpa_vt_u16)
+// plus h3_sdpa_flash_d256_causal_direct_f32; staged K is infeasible
+// at D=256 f32 (a 32-token K tile is the whole 32 KiB threadgroup
+// budget). No mode hatch — the A/B against the MPSGraph incumbent is
+// H3_DISABLE_SDPA_FLASH (the graph is the fallback, per the arc's
+// standing rule).
+static int h3_sdpa_flash_f32_d256_causal(h3_gpu *opaque,
+                                         h3_gpu_tensor *output,
+                                         const h3_gpu_tensor *query,
+                                         const h3_gpu_tensor *key,
+                                         const h3_gpu_tensor *value,
+                                         uint32_t batch,
+                                         uint32_t sequence,
+                                         uint32_t heads, float scale) {
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  batch, sequence, heads, 256, scale, 0,
+                                  H3_GPU_F32,
+                                  @"h3_sdpa_flash_d256_causal_direct_f32",
+                                  0, 256, @"h3_sdpa_vt_f32", 256);
 }
 
 int h3_gpu_patch_linear_offset_bf16(

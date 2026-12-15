@@ -527,6 +527,136 @@ static void run_bf16_d72_case(h3_gpu *gpu, uint32_t sequence,
     free(got);
 }
 
+// K7 inc 17: the f32 causal head_dim-256 flash kernel through the
+// production h3_gpu_sdpa_causal entry (which routes f32 causal
+// D=256 to h3_sdpa_flash_f32_d256_causal — the audio VAE encoder's
+// shape: batch 2, 8 heads, row-major [batch, row, head, dim]). The
+// causal route is two direct dispatches (the batched V^T pre-pass +
+// the flash kernel); the graph counter must not move.
+static void run_f32_d256_causal_case(h3_gpu *gpu, uint32_t batch,
+                                     uint32_t sequence, uint32_t heads,
+                                     const char *name) {
+    const uint32_t head_dim = 256;
+    const size_t count = (size_t)batch * sequence * heads * head_dim;
+    float *query = malloc(count * sizeof(*query));
+    float *key = malloc(count * sizeof(*key));
+    float *value = malloc(count * sizeof(*value));
+    float *reference = malloc(count * sizeof(*reference));
+    float *got = malloc(count * sizeof(*got));
+    require(query && key && value && reference && got,
+            "host allocation failed");
+    for (size_t i = 0; i < count; i++) {
+        const float x = (float)((int)((i * 37) % 201) - 100) / 100.0f;
+        query[i] = x;
+        key[i] = x * 0.5f;
+        value[i] = x * 0.25f;
+    }
+    // fp64 causal reference over the STORED f32 values: row r of
+    // each batch attends keys 0..r of its own batch only (a global
+    // row index would leak keys across batches — the exact bug the
+    // per-batch mask exists to prevent).
+    {
+        double *scores = malloc((size_t)sequence * sizeof(*scores));
+        require(scores != NULL, "reference allocation failed");
+        for (uint32_t b = 0; b < batch; b++)
+            for (uint32_t h = 0; h < heads; h++)
+                for (uint32_t r = 0; r < sequence; r++) {
+                    double max = -INFINITY;
+                    for (uint32_t c = 0; c <= r; c++) {
+                        double dot = 0.0;
+                        for (uint32_t d = 0; d < head_dim; d++)
+                            dot += (double)query[
+                                       (((size_t)b * sequence + r) *
+                                        heads + h) * head_dim + d] *
+                                   (double)key[
+                                       (((size_t)b * sequence + c) *
+                                        heads + h) * head_dim + d];
+                        scores[c] = dot / sqrt((double)head_dim);
+                        if (scores[c] > max) max = scores[c];
+                    }
+                    double sum = 0.0;
+                    for (uint32_t c = 0; c <= r; c++)
+                        sum += exp(scores[c] - max);
+                    for (uint32_t d = 0; d < head_dim; d++) {
+                        double acc = 0.0;
+                        for (uint32_t c = 0; c <= r; c++)
+                            acc += exp(scores[c] - max) / sum *
+                                   (double)value[
+                                       (((size_t)b * sequence + c) *
+                                        heads + h) * head_dim + d];
+                        reference[
+                            (((size_t)b * sequence + r) * heads + h) *
+                                head_dim + d] = (float)acc;
+                    }
+                }
+        free(scores);
+    }
+    h3_gpu_tensor *t_query = h3_gpu_tensor_load(gpu, query, count,
+                                                H3_GPU_F32);
+    h3_gpu_tensor *t_key = h3_gpu_tensor_load(gpu, key, count,
+                                              H3_GPU_F32);
+    h3_gpu_tensor *t_value = h3_gpu_tensor_load(gpu, value, count,
+                                              H3_GPU_F32);
+    h3_gpu_tensor *t_output = h3_gpu_tensor_new(gpu, count, H3_GPU_F32);
+    require(t_query && t_key && t_value && t_output,
+            "tensor allocation failed");
+    h3_gpu_stats before, after;
+    require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
+    require(h3_gpu_begin(gpu), "begin command stream failed");
+    require_gpu(gpu,
+                h3_gpu_sdpa_causal(gpu, t_output, t_query, t_key, t_value,
+                                   batch, sequence, heads, head_dim,
+                                   1.0f / sqrtf((float)head_dim)),
+                name);
+    require(h3_gpu_submit(gpu), "submit failed");
+    require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
+    // The causal route is two direct dispatches (V^T pre-pass +
+    // flash kernel); the graph path (mps_sdpa_dispatches) must not
+    // fire.
+    require(after.direct_dispatches >= before.direct_dispatches + 2,
+            "f32 d256 causal flash dispatches did not advance");
+    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
+            "f32 D=256 causal SDPA took the MPSGraph path (K7 inc 17)");
+    require(h3_gpu_tensor_read(t_output, got, count), "read failed");
+    double worst = 0.0;
+    size_t worst_i = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!isfinite(got[i])) {
+            fprintf(stderr,
+                    "FAIL tests/test_sdpa_flash.c: %s: non-finite output "
+                    "at %zu\n",
+                    name, i);
+            exit(1);
+        }
+        const double delta = fabs((double)got[i] - (double)reference[i]);
+        if (delta > worst) {
+            worst = delta;
+            worst_i = i;
+        }
+    }
+    // f32 storage vs the fp64 reference: the same error class as the
+    // f32 d64 cases (online-softmax rescales plus fast::exp give
+    // ~1e-6 relative); 1e-4 absolute is generous.
+    if (!(worst < 1e-4)) {
+        fprintf(stderr,
+                "FAIL tests/test_sdpa_flash.c: %s: max abs %g at %zu "
+                "(got %g, reference %g)\n",
+                name, worst, worst_i, (double)got[worst_i],
+                (double)reference[worst_i]);
+        exit(1);
+    }
+    printf("  %s: max abs %.3g\n", name, worst);
+    h3_gpu_tensor_free(t_query);
+    h3_gpu_tensor_free(t_key);
+    h3_gpu_tensor_free(t_value);
+    h3_gpu_tensor_free(t_output);
+    free(query);
+    free(key);
+    free(value);
+    free(reference);
+    free(got);
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
@@ -612,6 +742,32 @@ int main(void) {
                      d72_shapes[s].shape);
             run_bf16_d72_case(gpu, d72_shapes[s].sequence,
                               d72_shapes[s].heads, name);
+        }
+    }
+    // K7 inc 17: the f32 D=256 causal twin (audio VAE encoder)
+    // through the production entry.
+    if (h3_gpu_family(gpu) >= 7) {
+        static const struct {
+            uint32_t batch;
+            uint32_t sequence;
+            uint32_t heads;
+            const char *shape;
+        } d256_shapes[] = {
+            {2, 1, 8, "single row (S=1)"},
+            {2, 33, 2, "tail diagonal (S=33)"},
+            {2, 64, 8, "exact tile (S=64)"},
+            {1, 129, 4, "multi-tile causal (S=129)"},
+            {2, 577, 2, "rescale (S=577)"},
+            {2, 1025, 1, "unaligned (S=1025)"},
+        };
+        for (size_t s = 0;
+             s < sizeof(d256_shapes) / sizeof(d256_shapes[0]); s++) {
+            char name[128];
+            snprintf(name, sizeof(name), "sdpa flash f32 d256 causal %s",
+                     d256_shapes[s].shape);
+            run_f32_d256_causal_case(gpu, d256_shapes[s].batch,
+                                     d256_shapes[s].sequence,
+                                     d256_shapes[s].heads, name);
         }
     }
     unsetenv("H3_FLASH_F16_MODE");
