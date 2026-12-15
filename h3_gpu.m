@@ -732,7 +732,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_sdpa_flash_staged_f32"];
             if (family >= 9) {
                 [names addObject:@"h3_sdpa_flash_direct_bf16"];
+                // K7 inc 15c: the canonical native bf16 staged kernel is the
+                // eight-sg h3_sdpa_flash_staged_bf16; the four-sg outlier
+                // (staged4) is the A/B hatch, H3_FLASH_BF16_MODE=staged4.
                 [names addObject:@"h3_sdpa_flash_staged_bf16"];
+                [names addObject:@"h3_sdpa_flash_staged4_bf16"];
             }
         }
         if (gpu.tensorOpsEnabled) {
@@ -2607,17 +2611,26 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
 }
 
 // Native bf16 flash (the default DiT dtype on family 9+): hardware
-// bfloat x bfloat MMA in both structures. Two structures, routed on
-// sequence — the crossover history is E11.1's: the EMULATED direct
-// kernel declines monotonically (6.73 at 16,384 to 2.78 at 131,072)
-// while the emulated staged kernel holds 4.57 flat, so they cross near
-// 70,000 and H3_FLASH_BF16_DIRECT_MAX = 65,536 routes the long tail to
-// staged. The native staged twin (E13) exists to lift that floor: with
-// hardware MMA the staged structure should reach f16-class rates and
-// the native crossover should land near f16's ~16,384 — unmeasured
-// until an M3/M4+ machine, so the shared constant keeps E11.1's value
-// until the A/B says otherwise. H3_FLASH_BF16_MODE=direct|staged pins
-// one for benchmarking.
+// bfloat x bfloat MMA. K7 inc 15c made the eight-simdgroup staged
+// kernel (h3_sdpa_flash_staged_bf16 — the f16 staged8 structure with
+// native bfloat numerics) the canonical staged route: the clean-MMA
+// rule (inc 15b) says the eight-sg staged layout wins when the MMAs
+// consume native operands directly — f16 proved it, flat 7.0-7.7 TF —
+// and native bf16 is that same shape of kernel. The four-sg E13
+// kernel is now the outlier (h3_sdpa_flash_staged4_bf16), kept as the
+// A/B hatch H3_FLASH_BF16_MODE=staged4 so an M3/M4+ machine can
+// measure the two against each other.
+//
+// The sequence crossover is still E11.1's (direct <= 65,536, staged
+// above): that boundary was measured on the EMULATED kernels (direct
+// declines 6.73 at 16,384 to 2.78 at 131,072; staged holds 4.57 flat,
+// crossing near 70,000). The native 8-sg staged should be flat like
+// f16's, so the native crossover likely lands lower — or the 8-sg
+// staged wins at every sequence, as it did for f16 — but that is
+// unmeasured here (the native path is gated to family 9+), so the
+// shared constant keeps E11.1's value until the family-9 A/B says
+// otherwise. H3_FLASH_BF16_MODE=direct|staged|staged4 pins one for
+// benchmarking.
 //
 // Family 9+ only: the native bfloat simdgroup path silently corrupts
 // on Apple7 (2026-12-11 probe), so families 7-8 run
@@ -2634,16 +2647,19 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     if (gpu.gpuFamily < 9) return 0;
     const char *mode = getenv("H3_FLASH_BF16_MODE");
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
+    int staged4 = 0;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
+    else if (mode && strcmp(mode, "staged4") == 0) { staged = 1; staged4 = 1; }
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   sequence, heads, head_dim, scale,
                                   output_head_major, H3_GPU_BF16,
-                                  staged ? @"h3_sdpa_flash_staged_bf16"
-                                         : @"h3_sdpa_flash_direct_bf16",
+                                  staged4 ? @"h3_sdpa_flash_staged4_bf16"
+                                  : staged ? @"h3_sdpa_flash_staged_bf16"
+                                           : @"h3_sdpa_flash_direct_bf16",
                                   staged ? 1 : 0, 128,
                                   staged ? nil : @"h3_sdpa_vt_u16",
-                                  staged ? 128 : 256);
+                                  staged4 ? 128 : 256);
 }
 
 // Emulated bf16 flash (families 7-8, and the H3_FLASH_BF16_EMULATE
