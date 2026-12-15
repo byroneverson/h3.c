@@ -726,6 +726,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // H3_FLASH_F16_MODE=staged8).
             [names addObject:@"h3_sdpa_flash_staged8_emu_bf16"];
             [names addObject:@"h3_sdpa_flash_staged8_f16"];
+            // K7 increment 16: the D=72 (vision encoder) emulated
+            // staged kernel — 72 zero-pads to the 64-dim QK block.
+            [names addObject:@"h3_sdpa_flash_d72_staged8_emu_bf16"];
             [names addObject:@"h3_sdpa_vt_u16"];
             // K7 increment 15: the f32 head_dim-64 twin (video VAE
             // decoder attention), staged structure — no V^T pre-pass.
@@ -2364,6 +2367,13 @@ static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *value,
                                  uint32_t sequence, uint32_t heads,
                                  float scale);
+static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
+                                  const h3_gpu_tensor *query,
+                                  const h3_gpu_tensor *key,
+                                  const h3_gpu_tensor *value,
+                                  uint32_t sequence, uint32_t heads,
+                                  float scale);
+
 
 static int h3_gpu_sdpa_impl(h3_gpu *opaque,
                                    h3_gpu_tensor *output,
@@ -2402,6 +2412,21 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
         batch == 1 && !causal && !outputHeadMajor && head_dim == 64) {
         if (h3_sdpa_flash_f32_d64(opaque, output, query, key, value,
                                   sequence, heads, scale)) return 1;
+    }
+    /* K7 increment 16: bf16 non-causal batch-1 ROW-MAJOR head_dim-72
+     * SDPA (the Qwen vision encoder) rides the emulated staged flash
+     * kernel — 72 = 64 + 8 zero-pads to the family's 64-dim QK block
+     * inside h3_sdpa_flash_d72_staged8_emu_bf16. Family 9+ also runs
+     * the emu route for now: the native D=72 twin follows the
+     * family-9 hardware A/B (the native bfloat path is unmeasurable
+     * on this box). Row-major only — the headMajor flag was consumed
+     * above, so the local variable gates a head-major caller's branch
+     * off; the graph stays the fallback for everything else. */
+    if (input_dtype == H3_GPU_BF16 && output_dtype == H3_GPU_BF16 &&
+        batch == 1 && !causal && !outputHeadMajor && head_dim == 72 &&
+        !headMajor) {
+        if (h3_sdpa_flash_bf16_d72(opaque, output, query, key, value,
+                                   sequence, heads, scale)) return 1;
     }
     H3SDPA *sdpa = h3_gpu_sdpa_graph(gpu, output_dtype, input_dtype, batch, sequence, heads, head_dim,
                                       scale, causal, headMajor, outputHeadMajor);
@@ -2731,6 +2756,25 @@ static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
                                   sequence, heads, 64, scale, 0,
                                   H3_GPU_F32, @"h3_sdpa_flash_staged_f32",
                                   1, 64, nil, 256);
+}
+
+// K7 increment 16: the bf16 head_dim-72 flash entry (the Qwen vision
+// encoder). The emulated staged structure zero-pads 72 to the family's
+// 64-dim QK block; no mode hatch — the A/B against the MPSGraph
+// incumbent is H3_DISABLE_SDPA_FLASH (the graph is the fallback, per
+// the arc's standing rule). One dispatch: the staged kernel folds the
+// V transpose into its cooperative load (no V^T pre-pass).
+static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
+                                  const h3_gpu_tensor *query,
+                                  const h3_gpu_tensor *key,
+                                  const h3_gpu_tensor *value,
+                                  uint32_t sequence, uint32_t heads,
+                                  float scale) {
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  sequence, heads, 72, scale, 0,
+                                  H3_GPU_BF16,
+                                  @"h3_sdpa_flash_d72_staged8_emu_bf16",
+                                  1, 72, nil, 256);
 }
 
 int h3_gpu_patch_linear_offset_bf16(

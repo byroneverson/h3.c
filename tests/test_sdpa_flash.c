@@ -400,6 +400,133 @@ static void run_f32_d64_case(h3_gpu *gpu, uint32_t sequence,
     free(got);
 }
 
+// K7 inc 16: the bf16 head_dim-72 flash kernel through the production
+// h3_gpu_sdpa entry (which routes bf16 non-causal batch-1 row-major
+// D=72 to h3_sdpa_flash_bf16_d72). 72 = 64 + 8 zero-pads to the
+// family's 64-dim QK block inside h3_sdpa_flash_d72_staged8_emu_bf16.
+// Same contract as the f32 d64 case: one direct dispatch, the
+// mps_sdpa counter must not move. The emu route is family 7+ on every
+// generation (the native D=72 twin is a deferred follow-up).
+static void run_bf16_d72_case(h3_gpu *gpu, uint32_t sequence,
+                              uint32_t heads, const char *name) {
+    const uint32_t head_dim = 72;
+    const size_t count = (size_t)sequence * heads * head_dim;
+    uint16_t *query = malloc(count * sizeof(*query));
+    uint16_t *key = malloc(count * sizeof(*key));
+    uint16_t *value = malloc(count * sizeof(*value));
+    float *reference = malloc(count * sizeof(*reference));
+    uint16_t *got = malloc(count * sizeof(*got));
+    require(query && key && value && reference && got,
+            "host allocation failed");
+    for (size_t i = 0; i < count; i++) {
+        const float x = (float)((int)((i * 37) % 201) - 100) / 100.0f;
+        query[i] = f32_to_bf16(x);
+        key[i] = f32_to_bf16(x * 0.5f);
+        value[i] = f32_to_bf16(x * 0.25f);
+    }
+    // fp64 non-causal reference over the STORED bf16 values,
+    // row-major [row, head, dim] (the vision encoder's layout).
+    {
+        double *scores = malloc((size_t)sequence * sizeof(*scores));
+        require(scores != NULL, "reference allocation failed");
+        for (uint32_t h = 0; h < heads; h++)
+            for (uint32_t r = 0; r < sequence; r++) {
+                double max = -INFINITY;
+                for (uint32_t c = 0; c < sequence; c++) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < head_dim; d++)
+                        dot += (double)bf16_to_f32(
+                                   query[((size_t)r * heads + h) *
+                                         head_dim + d]) *
+                               (double)bf16_to_f32(
+                                   key[((size_t)c * heads + h) *
+                                       head_dim + d]);
+                    scores[c] = dot / sqrt((double)head_dim);
+                    if (scores[c] > max) max = scores[c];
+                }
+                double sum = 0.0;
+                for (uint32_t c = 0; c < sequence; c++)
+                    sum += exp(scores[c] - max);
+                for (uint32_t d = 0; d < head_dim; d++) {
+                    double acc = 0.0;
+                    for (uint32_t c = 0; c < sequence; c++)
+                        acc += exp(scores[c] - max) / sum *
+                               (double)bf16_to_f32(
+                                   value[((size_t)c * heads + h) *
+                                         head_dim + d]);
+                    reference[((size_t)r * heads + h) * head_dim + d] =
+                        (float)acc;
+                }
+            }
+        free(scores);
+    }
+    h3_gpu_tensor *t_query = h3_gpu_tensor_load(gpu, query, count,
+                                                H3_GPU_BF16);
+    h3_gpu_tensor *t_key = h3_gpu_tensor_load(gpu, key, count,
+                                              H3_GPU_BF16);
+    h3_gpu_tensor *t_value = h3_gpu_tensor_load(gpu, value, count,
+                                                H3_GPU_BF16);
+    h3_gpu_tensor *t_output = h3_gpu_tensor_new(gpu, count, H3_GPU_BF16);
+    require(t_query && t_key && t_value && t_output,
+            "tensor allocation failed");
+    h3_gpu_stats before, after;
+    require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
+    require(h3_gpu_begin(gpu), "begin command stream failed");
+    require_gpu(gpu,
+                h3_gpu_sdpa(gpu, t_output, t_query, t_key, t_value,
+                            sequence, heads, head_dim,
+                            1.0f / sqrtf((float)head_dim)),
+                name);
+    require(h3_gpu_submit(gpu), "submit failed");
+    require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
+    // The staged d72 kernel is one direct dispatch (no V^T pre-pass);
+    // the graph path (mps_sdpa_dispatches) must not fire.
+    require(after.direct_dispatches >= before.direct_dispatches + 1,
+            "bf16 d72 flash dispatches did not advance");
+    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
+            "bf16 D=72 SDPA took the MPSGraph path (K7 inc 16)");
+    require(h3_gpu_tensor_read(t_output, got, count), "read failed");
+    double worst = 0.0;
+    size_t worst_i = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (!isfinite(got[i])) {
+            fprintf(stderr,
+                    "FAIL tests/test_sdpa_flash.c: %s: non-finite output "
+                    "at %zu\n",
+                    name, i);
+            exit(1);
+        }
+        const double delta =
+            fabs((double)bf16_to_f32(got[i]) - (double)reference[i]);
+        if (delta > worst) {
+            worst = delta;
+            worst_i = i;
+        }
+    }
+    // bf16 storage vs the fp64 reference: the same error class as the
+    // D=128 bf16 cases (8-bit mantissa rounding plus the online
+    // softmax rescales); 0.01 absolute matches those cases.
+    if (!(worst < 0.01)) {
+        fprintf(stderr,
+                "FAIL tests/test_sdpa_flash.c: %s: max abs %g at %zu "
+                "(got %g, reference %g)\n",
+                name, worst, worst_i,
+                (double)bf16_to_f32(got[worst_i]),
+                (double)reference[worst_i]);
+        exit(1);
+    }
+    printf("  %s: max abs %.3g\n", name, worst);
+    h3_gpu_tensor_free(t_query);
+    h3_gpu_tensor_free(t_key);
+    h3_gpu_tensor_free(t_value);
+    h3_gpu_tensor_free(t_output);
+    free(query);
+    free(key);
+    free(value);
+    free(reference);
+    free(got);
+}
+
 int main(void) {
     char error[512];
     h3_gpu *gpu = h3_gpu_create("h3_shaders.metal", error, sizeof(error));
@@ -462,6 +589,29 @@ int main(void) {
                      f32_shapes[s].shape);
             run_f32_d64_case(gpu, f32_shapes[s].sequence,
                              f32_shapes[s].heads, name);
+        }
+    }
+    // K7 inc 16: the bf16 D=72 twin (vision encoder) through the
+    // production entry.
+    if (h3_gpu_family(gpu) >= 7) {
+        static const struct {
+            uint32_t sequence;
+            uint32_t heads;
+            const char *shape;
+        } d72_shapes[] = {
+            {33, 2, "tail (S=33)"},
+            {129, 4, "multi-tile (S=129)"},
+            {577, 2, "rescale (S=577)"},
+            {1025, 1, "unaligned (S=1025)"},
+            {65, 16, "vision heads (S=65)"},
+        };
+        for (size_t s = 0;
+             s < sizeof(d72_shapes) / sizeof(d72_shapes[0]); s++) {
+            char name[128];
+            snprintf(name, sizeof(name), "sdpa flash bf16 d72 %s",
+                     d72_shapes[s].shape);
+            run_bf16_d72_case(gpu, d72_shapes[s].sequence,
+                              d72_shapes[s].heads, name);
         }
     }
     unsetenv("H3_FLASH_F16_MODE");
