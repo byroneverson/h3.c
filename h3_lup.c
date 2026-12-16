@@ -364,7 +364,7 @@ static int h3_lup_forward_res_emb(h3_gpu* gpu, h3_lup_res_emb_block* block,
         "lup res_emb in norm");
     OP(h3_gpu_silu(gpu, input, output, (uint32_t)elements),
         "lup res_emb in silu");
-    OP(h3_gpu_conv3d(gpu, output, input,
+    OP(h3_gpu_conv3d_sandwich_bf16(gpu, output, input,
                         block->in_layers_2_w, block->in_layers_2_b,
                         b, c, t, h, w, c, 1,
                         EMBED_KERNEL, EMBED_KERNEL, EMBED_KERNEL,
@@ -382,7 +382,7 @@ static int h3_lup_forward_res_emb(h3_gpu* gpu, h3_lup_res_emb_block* block,
         "lup res_emb out scale_embed");
     OP(h3_gpu_silu(gpu, output, output, (uint32_t)elements),
         "lup res_emb out silu");
-    OP(h3_gpu_conv3d(gpu, input, output,
+    OP(h3_gpu_conv3d_sandwich_bf16(gpu, input, output,
                         block->out_layers_2_w, block->out_layers_2_b,
                         b, c, t, h, w, c, 1,
                         EMBED_KERNEL, EMBED_KERNEL, EMBED_KERNEL,
@@ -416,14 +416,13 @@ static int h3_lup_forward_temporal(h3_gpu* gpu, h3_lup_temporal_block* block,
         "lup temporal silu");
     // DW Conv
     uint32_t padding = (uint32_t)TEMPORAL_KERNEL / 2;
-    OP(h3_gpu_conv3d(gpu, output, input,
+    OP(h3_gpu_conv3d_depthwise_bf16(gpu, output, input,
                         block->dwconv_w, block->dwconv_b,
-                        b, c, t, h, w, c, CHANNELS,
-                        TEMPORAL_KERNEL, 1, 1,
-                        padding, 0, 0),
+                        b, c, t, h, w,
+                        TEMPORAL_KERNEL, padding),
         "lup temporal dwconv");
     // PW Conv
-    OP(h3_gpu_conv3d(gpu, input, output,
+    OP(h3_gpu_conv3d_sandwich_bf16(gpu, input, output,
                         block->pwconv_w, block->pwconv_b,
                         b, c, t, h, w, c, 1,
                         1, 1, 1,
@@ -458,7 +457,7 @@ static int h3_lup_forward_chunk(h3_lup* lup, h3_gpu_tensor *output, h3_gpu_tenso
     //    "lup chunk debug interpolate");
 
     // Conv In
-    OP(h3_gpu_conv3d(gpu, x_in, input,
+    OP(h3_gpu_conv3d_sandwich_bf16(gpu, x_in, input,
                         lup->conv_in_w, lup->conv_in_b,
                         b, c, t, h, w, CHANNELS, 1,
                         EMBED_KERNEL, EMBED_KERNEL, EMBED_KERNEL,
@@ -516,7 +515,7 @@ static int h3_lup_forward_chunk(h3_lup* lup, h3_gpu_tensor *output, h3_gpu_tenso
     uint32_t x_out_elements = b * CHANNELS * t * h_out * w_out;
     OP(h3_gpu_silu(gpu, x_out, x_out_out, x_out_elements),
         "lup chunk silu");
-    OP(h3_gpu_conv3d(gpu, output, x_out,
+    OP(h3_gpu_conv3d_sandwich_bf16(gpu, output, x_out,
                         lup->conv_out_w, lup->conv_out_b,
                         b, CHANNELS, t, h_out, w_out, c, 1,
                         EMBED_KERNEL, EMBED_KERNEL, EMBED_KERNEL,

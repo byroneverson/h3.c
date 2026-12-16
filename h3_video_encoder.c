@@ -138,6 +138,81 @@ static h3_gpu_tensor *load(encoder_context *encoder, const char *name,
     return h3_weight_load(encoder->store, encoder->gpu, name, error, error_size);
 }
 
+// K7 inc 18: pack conv weights for the native routes at load time (the
+// OIDHW checkpoint weight is read back, permuted on the host, and
+// re-uploaded once). Routing mirrors conv_op exactly:
+//   k1 (the channel shortcuts + quant, no pad) — GEMM route: the OIDHW
+//     k1 weight [c_out][c_in][1][1][1] is already h3_gpu_linear's
+//     [output][input] layout, left as-is;
+//   c_in <= 4 (conv_in) — thin kernel: [c_out][blk][8 taps][4 ci slots],
+//     slot = tap_local*4 + ci, tail taps/ci zero;
+//   c_in % 32 == 0 — dense kernel: [c_out][tap][c_in], tap = kt*kh*kw
+//     row-major (ci fastest, the GEMM B-operand order).
+static int pack_conv_weight(encoder_context *encoder, encoder_conv *conv,
+                            char *error, size_t error_size) {
+    const uint32_t ci = conv->input_channels, co = conv->output_channels;
+    const uint32_t k = conv->kernel;
+    const uint32_t kvol = k * k * k;
+    const size_t wt_n = (size_t)co * ci * kvol;
+    float *w = malloc(wt_n * sizeof(*w));
+    if (!w) {
+        fail(error, error_size, "out of memory packing visual encoder conv");
+        return 0;
+    }
+    if (!h3_gpu_tensor_read(conv->weight, w, wt_n)) {
+        fail(error, error_size, "cannot read visual encoder conv weight");
+        free(w);
+        return 0;
+    }
+    h3_gpu_tensor *packed = conv->weight;   // k1: layout already correct
+    if (k > 1 && ci <= 4) {
+        const uint32_t nblk = (kvol + 7) / 8;
+        float *out = malloc((size_t)co * nblk * 32 * sizeof(*out));
+        if (out)
+            for (uint32_t a = 0; a < co; a++)
+                for (uint32_t blk = 0; blk < nblk; blk++)
+                    for (uint32_t slot = 0; slot < 32; slot++) {
+                        const uint32_t tap = blk * 8 + slot / 4;
+                        const uint32_t c = slot % 4;
+                        out[((size_t)a * nblk + blk) * 32 + slot] =
+                            (tap < kvol && c < ci)
+                                ? w[((size_t)a * ci + c) * kvol + tap]
+                                : 0.0f;
+                    }
+        if (out) {
+            packed = h3_gpu_tensor_load(encoder->gpu, out,
+                                        (size_t)co * nblk * 32, H3_GPU_F32);
+            free(out);
+        }
+    } else if (k > 1 && (ci % 32) == 0) {
+        float *out = malloc(wt_n * sizeof(*out));
+        if (out)
+            for (uint32_t a = 0; a < co; a++)
+                for (uint32_t c = 0; c < ci; c++)
+                    for (uint32_t tap = 0; tap < kvol; tap++)
+                        out[((size_t)a * kvol + tap) * ci + c] =
+                            w[((size_t)a * ci + c) * kvol + tap];
+        if (out) {
+            packed = h3_gpu_tensor_load(encoder->gpu, out, wt_n, H3_GPU_F32);
+            free(out);
+        }
+    } else if (k > 1) {
+        fail(error, error_size,
+             "visual encoder conv input channels (%u) fit no native route",
+             ci);
+        free(w);
+        return 0;
+    }
+    free(w);
+    if (!packed) {
+        fail(error, error_size, "cannot pack visual encoder conv weight");
+        return 0;
+    }
+    if (packed != conv->weight) h3_gpu_tensor_free(conv->weight);
+    conv->weight = packed;
+    return 1;
+}
+
 static int load_conv(encoder_context *encoder, encoder_conv *conv,
                      const char *prefix, uint32_t input_channels,
                      uint32_t output_channels, uint32_t kernel,
@@ -163,7 +238,8 @@ static int load_conv(encoder_context *encoder, encoder_conv *conv,
     if (!conv->weight) return 0;
     snprintf(name, sizeof(name), "%s.bias", prefix);
     conv->bias = load(encoder, name, error, error_size);
-    return conv->bias != NULL;
+    if (!conv->bias) return 0;
+    return pack_conv_weight(encoder, conv, error, error_size);
 }
 
 static int load_norm(encoder_context *encoder, encoder_norm *norm,
@@ -344,12 +420,33 @@ static int conv_op(encoder_context *encoder, h3_gpu_tensor *output,
         source_height += conv->height_before + conv->height_after;
         source_width += conv->width_before + conv->width_after;
     }
-    return gpu_op(encoder, h3_gpu_conv3d_f32(
-        encoder->gpu, output, source, conv->weight, conv->bias, 1,
-        source_depth, source_height, source_width, conv->input_channels,
-        conv->output_channels, conv->kernel, conv->kernel, conv->kernel,
-        conv->stride_t, conv->stride_h, conv->stride_w), error, error_size,
-        "visual encoder Conv3d");
+    // K7 inc 18: native routes, selected exactly like pack_conv_weight's
+    // load-time layout choice. k1 no-pad convs (the channel shortcuts +
+    // quant) are GEMMs — measured 3.58x graph on the biggest shortcut vs
+    // 2.45x for the dense conv kernel's kvol=1 path; c_in <= 4 (conv_in)
+    // is the thin kernel; c_in % 32 == 0 the dense kernel. The MPSGraph
+    // conv3d entries are no longer routed by any production caller.
+    int ok;
+    if (conv->kernel == 1 && !conv->depth_front && !conv->height_before &&
+        !conv->height_after && !conv->width_before && !conv->width_after) {
+        const uint32_t rows = source_depth * source_height * source_width;
+        ok = h3_gpu_linear(encoder->gpu, output, source, conv->weight,
+                           conv->bias, rows, conv->input_channels,
+                           conv->output_channels);
+    } else if (conv->input_channels <= 4) {
+        ok = h3_gpu_conv3d_thin_f32(encoder->gpu, output, source,
+            conv->weight, conv->bias, 1, source_depth, source_height,
+            source_width, conv->input_channels, conv->output_channels,
+            conv->kernel, conv->kernel, conv->kernel, conv->stride_t,
+            conv->stride_h, conv->stride_w, 1, 1, 1);
+    } else {
+        ok = h3_gpu_conv3d_dense_f32(encoder->gpu, output, source,
+            conv->weight, conv->bias, 1, source_depth, source_height,
+            source_width, conv->input_channels, conv->output_channels,
+            conv->kernel, conv->kernel, conv->kernel, conv->stride_t,
+            conv->stride_h, conv->stride_w, 1, 1, 1);
+    }
+    return gpu_op(encoder, ok, error, error_size, "visual encoder Conv3d");
 }
 
 static h3_gpu_tensor *run_conv(encoder_context *encoder,

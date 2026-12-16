@@ -389,6 +389,10 @@ int h3_gpu_vae_encoder_pad(
                     uint32_t channels, uint32_t depth_front,
                     uint32_t height_before, uint32_t height_after,
                     uint32_t width_before, uint32_t width_after);
+// K7 inc 18: MPSGraph reference path (NDHWC f32, caller-padded, groups=1,
+// OIDHW weight). No production caller routes here anymore — the visual
+// encoder uses h3_gpu_conv3d_dense_f32 / h3_gpu_conv3d_thin_f32 /
+// h3_gpu_linear. Kept as the probe's A/B baseline reference.
 int h3_gpu_conv3d_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
                       const h3_gpu_tensor *weight,
@@ -398,6 +402,76 @@ int h3_gpu_conv3d_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       uint32_t kernel_depth, uint32_t kernel_height,
                       uint32_t kernel_width, uint32_t stride_depth,
                       uint32_t stride_height, uint32_t stride_width);
+// K7 inc 18: the visual encoder's f32 dense conv3d (simdgroup MMA
+// implicit GEMM). NDHWC / caller-padded / groups=1 / stride / dilation
+// contract; the weight is [c_out][tap][ci] (tap = kt*kh*kw, ci fastest)
+// and c_in % 32 == 0 — the encoder permutes weights once at load.
+// Dilation args: 0 means dense (1).
+int h3_gpu_conv3d_dense_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width);
+// K7 inc 18: thin-c_in f32 conv3d (the encoder's conv_in, c_in = 3).
+// Same contract as h3_gpu_conv3d_dense_f32 but c_in <= 4 and the weight
+// pre-packed [c_out][blk][8 taps][4 ci slots] (slot = tap_local*4 + ci,
+// zeros in the tail) — the encoder packs once at load. K pads to
+// ceil(kvol/8)*32 slots.
+int h3_gpu_conv3d_thin_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width);
+// K7 inc 18 probe: NCDHW-layout f32 dense conv3d — documented negative
+// result (the layout the LUP surface wanted, but the transpose sandwich
+// won; kept on the branch per the E10.1 precedent). Same caller-padded /
+// groups=1 contract and [c_out][tap][ci] weight as
+// h3_gpu_conv3d_dense_f32, but input and output are NCDHW
+// ([b][c][d][h][w]); c_in % 32 == 0.
+int h3_gpu_conv3d_nc_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width);
+// K7 inc 18: the LUP dense-conv3d route (routed). Contract mirrors the
+// graph's h3_gpu_conv3d (NCDHW bf16, internal pad, bias mandatory,
+// stride 1); groups must be 1. Wraps the validated NDHWC dense kernel
+// with pad + layout + dtype transposes (weight permute per-call for
+// now); c_in is ci-padded to 32 inside (zero tail), so shapes like
+// conv_in's c=24 ride the same route.
+int h3_gpu_conv3d_sandwich_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t b,
+                      uint32_t c, uint32_t t, uint32_t h, uint32_t w,
+                      uint32_t c_out, uint32_t groups,
+                      uint32_t kt, uint32_t kh, uint32_t kw,
+                      uint32_t pt, uint32_t ph, uint32_t pw);
+// K7 inc 18: LUP depthwise temporal conv3d (routed). NCDHW bf16,
+// groups == c, kernel (kt,1,1), pad (pt,0,0), stride 1, bias mandatory;
+// output shape == input shape.
+int h3_gpu_conv3d_depthwise_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t b,
+                      uint32_t c, uint32_t t, uint32_t h, uint32_t w,
+                      uint32_t kt, uint32_t pt);
 int h3_gpu_vae_encoder_group_norm_silu(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -667,6 +741,10 @@ int h3_gpu_group_norm(h3_gpu *gpu, h3_gpu_tensor *output, h3_gpu_tensor *input,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
                     uint32_t groups);
 
+/* K7 inc 18: MPSGraph reference path (NCDHW bf16, internal pad, bias
+ * mandatory, stride 1). No production caller routes here anymore — LUP
+ * uses h3_gpu_conv3d_sandwich_bf16 / h3_gpu_conv3d_depthwise_bf16.
+ * Kept as the probe's A/B baseline reference. */
 int h3_gpu_conv3d(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
                     const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,

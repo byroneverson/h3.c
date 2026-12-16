@@ -675,6 +675,19 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_attention_sparse_128",
             @"h3_sol_pool", @"h3_sol_center_keys", @"h3_sol_route",
             @"h3_sol_attention",
+            // K7 inc 18: f32 dense conv3d (visual encoder surface).
+            @"h3_conv3d_m32n256_f32", @"h3_conv3d_m64n128_f32",
+            @"h3_conv3d_m256n32_f32",
+            // K7 inc 18: thin-c_in variant (encoder conv_in, c_in <= 4).
+            @"h3_conv3d_thin_m64n128_f32",
+            // K7 inc 18 probe: NCDHW-layout twin (LUP conv surface).
+            @"h3_conv3d_nc_m32n256_f32", @"h3_conv3d_nc_m64n128_f32",
+            // K7 inc 18: LUP dense-conv3d sandwich (transpose wrappers
+            // around the validated NDHWC MMA kernel).
+            @"h3_sandwich_in_bf16_to_f32", @"h3_sandwich_out_f32_to_bf16",
+            @"h3_sandwich_wperm_bf16_to_f32",
+            // K7 inc 18: LUP depthwise temporal conv3d.
+            @"h3_conv3d_depthwise_bf16",
         ] mutableCopy];
         if (family >= 7 && family <= 9) {
             // Register-streaming simdgroup MMA dense linear for
@@ -1307,6 +1320,36 @@ void h3_gpu_profile_mark(h3_gpu *opaque, const char *phase) {
 }
 
 typedef struct { uint32_t rows, input_dim, output_dim, has_bias; } linear_args;
+
+// K7 inc 18: native conv3d arg mirror (h3_shaders.metal conv3d_args).
+typedef struct {
+    uint32_t batch;
+    uint32_t depth_in, height_in, width_in;
+    uint32_t depth_out, height_out, width_out;
+    uint32_t c_in, c_out;
+    uint32_t kt, kh, kw;
+    uint32_t sd, sh, sw;
+    uint32_t has_bias;
+    uint32_t dd, dh, dw;   // dilation (1 = dense)
+} conv3d_args;
+
+// K7 inc 18: LUP sandwich arg mirrors (h3_shaders.metal).
+typedef struct {
+    uint32_t batch, c;
+    uint32_t depth_in, height_in, width_in;
+    uint32_t pt, ph, pw;
+    uint32_t depth_out, height_out, width_out;
+    uint32_t cp;   // padded input channels (multiple of 32, >= c)
+} sandwich_in_args;
+typedef struct {
+    uint32_t batch, c, depth, height, width;
+} sandwich_out_args;
+typedef struct { uint32_t c_out, c_in, kvol; uint32_t cp; } sandwich_wperm_args;
+// K7 inc 18: LUP depthwise temporal conv3d arg mirror.
+typedef struct {
+    uint32_t batch, c, t, h, w;
+    uint32_t kt, pt;
+} dwconv_args;
 
 // K7 increment 5: host-side mirrors of the MSL arg structs (h3_shaders.metal)
 // for the LUP temporal slice/pad kernels.
@@ -3438,6 +3481,459 @@ int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
     stats.mps_conv_dispatches++;
     gpu.stats = stats;
     return 1;
+}
+
+// K7 inc 18: the visual encoder's f32 dense conv3d (h3_conv3d_m*_f32
+// simdgroup MMA kernels). NDHWC / caller-padded / groups=1 / stride /
+// dilation contract, but the weight must be laid out [c_out][tap][ci]
+// (tap = kt*kh*kw flattened, ci fastest — the GEMM B-operand order) and
+// c_in must be a multiple of 32 (clean 32-ci reduction blocks per tap).
+// The encoder permutes weights once at load time; the c_in <= 4 surface
+// (conv_in) routes h3_gpu_conv3d_thin_f32 and k1 no-pad convs route
+// h3_gpu_linear (measured faster than this kernel's kvol=1 path).
+// Families outside 7-9 decline.
+int h3_gpu_conv3d_dense_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width) {
+    H3GPU *gpu = GPU(opaque);
+    // Dilation 0 means "dense" (the probe's positional-init tables leave
+    // the fields zeroed); everything else must be >= 1.
+    const uint32_t dd = dilation_depth ? dilation_depth : 1;
+    const uint32_t dh = dilation_height ? dilation_height : 1;
+    const uint32_t dw = dilation_width ? dilation_width : 1;
+    const uint32_t ekd = dd * (kernel_depth - 1) + 1;
+    const uint32_t ekh = dh * (kernel_height - 1) + 1;
+    const uint32_t ekw = dw * (kernel_width - 1) + 1;
+    if (!batch || !depth || !height || !width || !input_channels ||
+        !output_channels || !kernel_depth || !kernel_height ||
+        !kernel_width || !stride_depth || !stride_height || !stride_width ||
+        depth < ekd || height < ekh || width < ekw ||
+        (input_channels % 32) != 0)
+        return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    uint32_t output_depth = (depth - ekd) / stride_depth + 1;
+    uint32_t output_height = (height - ekh) / stride_height + 1;
+    uint32_t output_width = (width - ekw) / stride_width + 1;
+    const uint64_t rows = (uint64_t)batch * output_depth * output_height *
+                          output_width;
+    if (rows < 32) return 0;  // dispatch-bound tiny shapes stay on the graph
+    size_t input_count  = (size_t)batch * depth * height * width *
+                          input_channels;
+    size_t weight_count = (size_t)output_channels * input_channels *
+                          kernel_depth * kernel_height * kernel_width;
+    size_t output_count = (size_t)batch * output_depth * output_height *
+                          output_width * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
+                              @"conv3d dense input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
+                              @"conv3d dense weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32,
+                              @"conv3d dense output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_F32, @"conv3d dense bias")) ||
+        !h3_gpu_require_command(gpu)) return 0;
+    // Tile pick: measured 2026-12-15 (M1 Max), m64n128 ties or beats
+    // m32n256 on every dense encoder shape (m32n256's N=256 tile wastes
+    // half its width when c_out=128), so the default is m64n128;
+    // H3_CONV3D_MMA_TILE=32|64|256 still forces for future A/B runs.
+    // Narrow-N exception: c_out <= 32 takes m256n32 — the n128 tile
+    // wastes >=75% of the MMA work at c_out=24 (LUP conv_out measured
+    // 1.19 TF ~= 6.11 x 24/128, pure waste bound); n32 cuts it to
+    // 1.33x. Only when c_out <= 32 (grid_y stays 1; wider c_out would
+    // multiply input re-reads by the extra y-tiles).
+    const char *env_tile = getenv("H3_CONV3D_MMA_TILE");
+    int force_tile = env_tile ? atoi(env_tile) : 0;
+    const char *tile_name;
+    uint32_t tile_m, tile_n;
+    if (force_tile == 32) {
+        tile_name = "h3_conv3d_m32n256_f32"; tile_m = 32; tile_n = 256;
+    } else if (force_tile == 256 ||
+               (force_tile == 0 && output_channels <= 32)) {
+        tile_name = "h3_conv3d_m256n32_f32"; tile_m = 256; tile_n = 32;
+    } else {
+        tile_name = "h3_conv3d_m64n128_f32"; tile_m = 64; tile_n = 128;
+    }
+    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+    if (!pipeline) return 0;
+    conv3d_args args = {
+        batch, depth, height, width,
+        output_depth, output_height, output_width,
+        input_channels, output_channels,
+        kernel_depth, kernel_height, kernel_width,
+        stride_depth, stride_height, stride_width,
+        bias ? 1u : 0u,
+        dd, dh, dw
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    return h3_gpu_dispatch_threadgroups(gpu, tile,
+        MTLSizeMake((rows + tile_m - 1) / tile_m,
+                    (output_channels + tile_n - 1) / tile_n, 1),
+        MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 18: thin-c_in MMA f32 conv3d (h3_conv3d_thin_m*_f32) — the
+// small-channel surfaces (c_in <= 4, e.g. the encoder's conv_in, c=3)
+// that the dense kernel's 32-ci-block gate declines. Same NDHWC /
+// caller-padded / groups=1 / stride / dilation contract as
+// h3_gpu_conv3d_dense_f32 (dilation 0 normalizes to 1), but the weight
+// must be pre-packed [c_out][blk][8 taps][4 ci slots]:
+// packed[co][blk][tap_local*4 + ci] = weight[co][blk*8 + tap_local][ci]
+// for valid taps and ci < c_in, else 0 (tail taps' slots are zero and
+// the kernel clamps their gather to the last real tap). K pads to
+// ceil(kvol/8)*32 slots. Tile: m64n128 only (conv_in's c_out=128 fills
+// it exactly). experimental: measured against the graph before any
+// caller is routed here.
+int h3_gpu_conv3d_thin_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width) {
+    H3GPU *gpu = GPU(opaque);
+    const uint32_t dd = dilation_depth ? dilation_depth : 1;
+    const uint32_t dh = dilation_height ? dilation_height : 1;
+    const uint32_t dw = dilation_width ? dilation_width : 1;
+    const uint32_t ekd = dd * (kernel_depth - 1) + 1;
+    const uint32_t ekh = dh * (kernel_height - 1) + 1;
+    const uint32_t ekw = dw * (kernel_width - 1) + 1;
+    if (!batch || !depth || !height || !width || !input_channels ||
+        !output_channels || !kernel_depth || !kernel_height ||
+        !kernel_width || !stride_depth || !stride_height || !stride_width ||
+        depth < ekd || height < ekh || width < ekw || input_channels > 4)
+        return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    uint32_t output_depth = (depth - ekd) / stride_depth + 1;
+    uint32_t output_height = (height - ekh) / stride_height + 1;
+    uint32_t output_width = (width - ekw) / stride_width + 1;
+    const uint64_t rows = (uint64_t)batch * output_depth * output_height *
+                          output_width;
+    if (rows < 32) return 0;
+    const uint32_t kvol = kernel_depth * kernel_height * kernel_width;
+    const uint32_t nblk = (kvol + 7) / 8;
+    size_t input_count  = (size_t)batch * depth * height * width *
+                          input_channels;
+    size_t weight_count = (size_t)output_channels * nblk * 32;
+    size_t output_count = (size_t)batch * output_depth * output_height *
+                          output_width * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
+                              @"conv3d thin input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
+                              @"conv3d thin weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32,
+                              @"conv3d thin output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_F32, @"conv3d thin bias")) ||
+        !h3_gpu_require_command(gpu)) return 0;
+    const char *tile_name = "h3_conv3d_thin_m64n128_f32";
+    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+    if (!pipeline) return 0;
+    conv3d_args args = {
+        batch, depth, height, width,
+        output_depth, output_height, output_width,
+        input_channels, output_channels,
+        kernel_depth, kernel_height, kernel_width,
+        stride_depth, stride_height, stride_width,
+        bias ? 1u : 0u,
+        dd, dh, dw
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    return h3_gpu_dispatch_threadgroups(gpu, tile,
+        MTLSizeMake((rows + 63) / 64,
+                    (output_channels + 127) / 128, 1),
+        MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 18 probe: NCDHW-layout MMA f32 dense conv3d (h3_conv3d_nc_m*_f32)
+// — the LUP conv surface. Same caller-padded / groups=1 / stride contract
+// and [c_out][tap][ci] weight as h3_gpu_conv3d_dense_f32, but input and
+// output are NCDHW ([b][c][d][h][w], w contiguous). The ci reduction is
+// strided by the channel plane in this layout, so this is a measured
+// prototype: the transpose sandwich (NCDHW->NDHWC, h3_gpu_conv3d_dense_f32,
+// back) may well win. experimental: measured against the graph before any
+// caller is routed here.
+int h3_gpu_conv3d_nc_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height,
+                      uint32_t width, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel_depth,
+                      uint32_t kernel_height, uint32_t kernel_width,
+                      uint32_t stride_depth, uint32_t stride_height,
+                      uint32_t stride_width) {
+    H3GPU *gpu = GPU(opaque);
+    if (!batch || !depth || !height || !width || !input_channels ||
+        !output_channels || !kernel_depth || !kernel_height ||
+        !kernel_width || !stride_depth || !stride_height || !stride_width ||
+        depth < kernel_depth || height < kernel_height ||
+        width < kernel_width || (input_channels % 32) != 0)
+        return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    uint32_t output_depth = (depth - kernel_depth) / stride_depth + 1;
+    uint32_t output_height = (height - kernel_height) / stride_height + 1;
+    uint32_t output_width = (width - kernel_width) / stride_width + 1;
+    const uint64_t rows = (uint64_t)batch * output_depth * output_height *
+                          output_width;
+    if (rows < 32) return 0;  // dispatch-bound tiny shapes stay on the graph
+    size_t input_count  = (size_t)batch * depth * height * width *
+                          input_channels;
+    size_t weight_count = (size_t)output_channels * input_channels *
+                          kernel_depth * kernel_height * kernel_width;
+    size_t output_count = (size_t)batch * output_depth * output_height *
+                          output_width * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
+                              @"conv3d nc input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
+                              @"conv3d nc weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32,
+                              @"conv3d nc output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_F32, @"conv3d nc bias")) ||
+        !h3_gpu_require_command(gpu)) return 0;
+    // Tile pick mirrors h3_gpu_conv3d_dense_f32 (m64n128 default); the nc
+    // kernel has its own env so the two can be A/B'd independently.
+    const char *env_tile = getenv("H3_CONV3D_NC_TILE");
+    int force_tile = env_tile ? atoi(env_tile) : 0;
+    const char *tile_name;
+    uint32_t tile_m, tile_n;
+    if (force_tile == 32) {
+        tile_name = "h3_conv3d_nc_m32n256_f32"; tile_m = 32; tile_n = 256;
+    } else {
+        tile_name = "h3_conv3d_nc_m64n128_f32"; tile_m = 64; tile_n = 128;
+    }
+    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+    if (!pipeline) return 0;
+    conv3d_args args = {
+        batch, depth, height, width,
+        output_depth, output_height, output_width,
+        input_channels, output_channels,
+        kernel_depth, kernel_height, kernel_width,
+        stride_depth, stride_height, stride_width,
+        bias ? 1u : 0u,
+        1u, 1u, 1u
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    return h3_gpu_dispatch_threadgroups(gpu, tile,
+        MTLSizeMake((rows + tile_m - 1) / tile_m,
+                    (output_channels + tile_n - 1) / tile_n, 1),
+        MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 18: the LUP dense-conv3d sandwich. Contract mirrors the graph's
+// h3_gpu_conv3d (NCDHW bf16, internal pad, bias mandatory, stride 1) so
+// LUP call sites can swap it in 1:1; the extras the validated NDHWC MMA
+// kernel needs are handled inside: weight OIDHW bf16 -> [c_out][tap][ci]
+// f32 (per-call for now; production permutes once at LUP load), input
+// NCDHW bf16 -> padded NDHWC f32, conv (no bias — the output transpose
+// adds it in f32 before the narrow, matching the graph's add-then-cast
+// order), NDHWC f32 -> NCDHW bf16. The MMA kernel requires c_in % 32 ==
+// 0, so the input/weight transposes ci-pad to 32 (zero-filled tail —
+// the conv_in c=24 surface rides this route). Gates: groups == 1,
+// family 7-9, rows >= 32 (the MMA kernel's own gates). Everything else
+// (dwconv groups) declines and stays on the graph until its own native
+// route lands. experimental: measured against the graph before any
+// caller is routed here.
+int h3_gpu_conv3d_sandwich_bf16(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t b,
+                      uint32_t c, uint32_t t, uint32_t h,
+                      uint32_t w, uint32_t c_out, uint32_t groups,
+                      uint32_t kt, uint32_t kh, uint32_t kw,
+                      uint32_t pt, uint32_t ph, uint32_t pw) {
+    H3GPU *gpu = GPU(opaque);
+    if (!b || !c || !t || !h || !w || !c_out || !kt || !kh || !kw ||
+        !bias || groups != 1)
+        return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    const uint32_t tp = t + 2 * pt, hp = h + 2 * ph, wp = w + 2 * pw;
+    if (tp < kt || hp < kh || wp < kw) return 0;
+    const uint32_t ot = tp - kt + 1, oh = hp - kh + 1, ow = wp - kw + 1;
+    const uint64_t rows = (uint64_t)b * ot * oh * ow;
+    if (rows < 32) return 0;
+    const uint32_t kvol = kt * kh * kw;
+    // ci-pad-to-32: the MMA kernel needs c_in % 32 == 0; pad the input
+    // and weight channel axis up to a multiple of 32 (zero tail) so
+    // shapes like conv_in's c=24 ride the validated kernel unchanged.
+    const uint32_t cp = (c + 31) & ~31u;
+    if (!h3_gpu_require_dtype(gpu, input, (size_t)b * c * t * h * w,
+                              H3_GPU_BF16, @"sandwich input") ||
+        !h3_gpu_require_dtype(gpu, weight,
+                              (size_t)c_out * c * kvol, H3_GPU_BF16,
+                              @"sandwich weight") ||
+        !h3_gpu_require_dtype(gpu, output,
+                              (size_t)b * c_out * ot * oh * ow, H3_GPU_BF16,
+                              @"sandwich output") ||
+        !h3_gpu_require_dtype(gpu, bias, c_out, H3_GPU_BF16,
+                              @"sandwich bias") ||
+        !h3_gpu_require_command(gpu))
+        return 0;
+    // f32 scratch: padded NDHWC input (cp channels), NDHWC conv output,
+    // permuted weight ([c_out][tap][cp]).
+    h3_gpu_tensor *sin = h3_gpu_tensor_new(
+        opaque, (size_t)b * tp * hp * wp * cp, H3_GPU_F32);
+    h3_gpu_tensor *sout = h3_gpu_tensor_new(opaque, rows * c_out, H3_GPU_F32);
+    h3_gpu_tensor *swt =
+        h3_gpu_tensor_new(opaque, (size_t)c_out * kvol * cp, H3_GPU_F32);
+    if (!sin || !sout || !swt) {
+        if (sin) h3_gpu_tensor_free(sin);
+        if (sout) h3_gpu_tensor_free(sout);
+        if (swt) h3_gpu_tensor_free(swt);
+        return 0;
+    }
+    int ok = 1;
+    // 1. weight: OIDHW bf16 -> [c_out][tap][ci] f32 (ci axis padded to
+    // cp; tail channels zero).
+    if (kvol == 1 && cp == c) {
+        // Fast path: [co][ci][1] is already in linear [co][ci] order —
+        // the permute is the identity, all that's needed is the widen.
+        // Reuses the production elementwise cast kernel (the tiled
+        // transpose spent scattered reads on an identity permutation).
+        // Only valid when cp == c (no channel padding to place).
+        const h3_gpu_tensor *wt = weight, *wo = swt;
+        ok = h3_gpu_dispatch_1d(
+            gpu, @"h3_cast_bf16_to_f32", (uint32_t)c_out * c,
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(wt).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(wo).buffer offset:0 atIndex:1];
+            });
+    } else {
+        // Tiled (ci, tap) transpose; grid = tap tiles x ci tiles x c_out.
+        sandwich_wperm_args wa = { c_out, c, kvol, cp };
+        const h3_gpu_tensor *wt = weight, *wo = swt;
+        ok = h3_gpu_dispatch_threadgroups(
+            gpu, @"h3_sandwich_wperm_bf16_to_f32",
+            MTLSizeMake((kvol + 31) / 32, cp / 32, c_out),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(wt).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(wo).buffer offset:0 atIndex:1];
+                [encoder setBytes:&wa length:sizeof(wa) atIndex:2];
+            });
+    }
+    // 2. input: NCDHW bf16 -> padded NDHWC f32 (cp channels, tail zero).
+    if (ok) {
+        sandwich_in_args sa = { b, c, t, h, w, pt, ph, pw, tp, hp, wp, cp };
+        const h3_gpu_tensor *ii = input, *io = sin;
+        ok = h3_gpu_dispatch_threadgroups(
+            gpu, @"h3_sandwich_in_bf16_to_f32",
+            MTLSizeMake((wp + 31) / 32, cp / 32, b * tp * hp),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(ii).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(io).buffer offset:0 atIndex:1];
+                [encoder setBytes:&sa length:sizeof(sa) atIndex:2];
+            });
+    }
+    // 3. the validated NDHWC MMA conv (no bias — step 4 adds it).
+    if (ok)
+        ok = h3_gpu_conv3d_dense_f32(opaque, sout, sin, swt, NULL, b, tp, hp,
+                                   wp, cp, c_out, kt, kh, kw, 1, 1, 1,
+                                   1, 1, 1);
+    // 4. conv output: NDHWC f32 + bf16 bias -> NCDHW bf16.
+    if (ok) {
+        sandwich_out_args so = { b, c_out, ot, oh, ow };
+        const h3_gpu_tensor *oi = sout, *ob = bias, *oo = output;
+        ok = h3_gpu_dispatch_threadgroups(
+            gpu, @"h3_sandwich_out_f32_to_bf16",
+            MTLSizeMake((ow + 31) / 32, (c_out + 31) / 32, b * ot * oh),
+            MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(oi).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(ob).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(oo).buffer offset:0 atIndex:2];
+                [encoder setBytes:&so length:sizeof(so) atIndex:3];
+            });
+    }
+    h3_gpu_tensor_free(sin);
+    h3_gpu_tensor_free(sout);
+    h3_gpu_tensor_free(swt);
+    return ok;
+}
+
+// K7 inc 18: LUP depthwise temporal conv3d (h3_conv3d_depthwise_bf16).
+// Contract: NCDHW bf16, groups == c (depthwise), kernel (kt,1,1), pad
+// (pt,0,0), stride 1, bias mandatory — output shape == input shape. The
+// graph runs this surface at 0.01 TF; the direct per-output-thread kernel
+// is bandwidth-bound (~28 MB moved at hi-res). experimental: measured
+// against the graph before any caller is routed here.
+int h3_gpu_conv3d_depthwise_bf16(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t b,
+                      uint32_t c, uint32_t t, uint32_t h,
+                      uint32_t w, uint32_t kt, uint32_t pt) {
+    H3GPU *gpu = GPU(opaque);
+    if (!b || !c || !t || !h || !w || !kt || !bias) return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    if ((uint64_t)t + 2 * (uint64_t)pt < kt) return 0;
+    const size_t in_n = (size_t)b * c * t * h * w;
+    const size_t wt_n = (size_t)c * kt;  // OIDHW [c][1][kt][1][1]
+    if (!h3_gpu_require_dtype(gpu, input, in_n, H3_GPU_BF16,
+                              @"depthwise conv input") ||
+        !h3_gpu_require_dtype(gpu, weight, wt_n, H3_GPU_BF16,
+                              @"depthwise conv weight") ||
+        !h3_gpu_require_dtype(gpu, output, in_n, H3_GPU_BF16,
+                              @"depthwise conv output") ||
+        !h3_gpu_require_dtype(gpu, bias, c, H3_GPU_BF16,
+                              @"depthwise conv bias") ||
+        !h3_gpu_require_command(gpu))
+        return 0;
+    dwconv_args args = { b, c, t, h, w, kt, pt };
+    const h3_gpu_tensor *ii = input, *ww = weight, *bb = bias, *oo = output;
+    return h3_gpu_dispatch_1d(gpu, @"h3_conv3d_depthwise_bf16",
+        (uint32_t)in_n,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(ii).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(ww).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bb).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(oo).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
 }
 
 int h3_gpu_conv1d_stride(h3_gpu *opaque, h3_gpu_tensor *output,
