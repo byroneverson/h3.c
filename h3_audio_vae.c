@@ -41,6 +41,11 @@ typedef struct {
     uint32_t dilation;
     uint32_t stride;
     int transpose;
+    /* K7 inc 19: transposed convs on families 7-9 whose channels fit
+     * the gather kernel's vector gates run natively (weight packed
+     * [k][c_in][c_out] at normalize time); everything else stays on
+     * the MPSGraph path with the IOK weight. */
+    int native;
 } audio_conv;
 
 typedef struct {
@@ -170,6 +175,9 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     conv->dilation = dilation;
     conv->stride = stride;
     conv->transpose = transpose;
+    const int family = transpose ? h3_gpu_family(audio->gpu) : 0;
+    conv->native = transpose && family >= 7 && family <= 9 &&
+        (input_channels % 4) == 0 && (output_channels % 8) == 0;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);
     if (!conv->vector) return 0;
@@ -202,9 +210,34 @@ static int normalize_conv(audio_context *audio, audio_conv *conv,
         fail(error, error_size, "audio_vae norm conv weight too large");
         return 0;
     }
-    return gpu_op(audio, h3_gpu_weight_norm(
+    if (!gpu_op(audio, h3_gpu_weight_norm(
         audio->gpu, conv->weight, conv->vector, conv->magnitude, outer,
-        (uint32_t)inner), error, error_size, "audio_vae norm conv weight norm");
+        (uint32_t)inner), error, error_size,
+        "audio_vae norm conv weight norm"))
+        return 0;
+    if (conv->transpose && conv->native) {
+        /* K7 inc 19: permute the IOK weight into the packed
+         * [k][c_in][c_out] layout the gather kernel reads. */
+        size_t elements = (size_t)outer * inner;
+        h3_gpu_tensor *packed = h3_gpu_tensor_new(
+            audio->gpu, elements, H3_GPU_F32);
+        if (!packed) {
+            fail(error, error_size,
+                 "cannot allocate packed audio_vae weight: %s",
+                 h3_gpu_error(audio->gpu));
+            return 0;
+        }
+        if (!gpu_op(audio, h3_gpu_conv_transpose1d_pack_f32(
+            audio->gpu, packed, conv->weight, conv->input_channels,
+            conv->output_channels, conv->kernel), error, error_size,
+            "audio_vae pack conv weight")) {
+            h3_gpu_tensor_free(packed);
+            return 0;
+        }
+        h3_gpu_tensor_free(conv->weight);
+        conv->weight = packed;
+    }
+    return 1;
 }
 
 static void retire_normalization_inputs(audio_conv *conv) {
@@ -461,13 +494,24 @@ static int run_activation(audio_context *audio, h3_gpu_tensor *output,
 static int run_conv(audio_context *audio, h3_gpu_tensor *output,
                     const h3_gpu_tensor *input, const audio_conv *conv,
                     uint32_t length, char *error, size_t error_size) {
-    int ok = conv->transpose ? h3_gpu_conv_transpose1d(
-        audio->gpu, output, input, conv->weight, conv->bias, STEREO, length,
-        conv->input_channels, conv->output_channels, conv->kernel, conv->stride,
-        conv->padding) : h3_gpu_conv1d(
-        audio->gpu, output, input, conv->weight, conv->bias, STEREO, length,
-        conv->input_channels, conv->output_channels, conv->kernel, conv->padding,
-        conv->dilation);
+    int ok;
+    if (conv->transpose)
+        ok = conv->native
+            /* K7 inc 19: native gather-form kernel; weight was packed
+             * [k][c_in][c_out] at normalize time. */
+            ? h3_gpu_conv_transpose1d_gather_f32(
+                audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+                length, conv->input_channels, conv->output_channels,
+                conv->kernel, conv->stride, conv->padding)
+            : h3_gpu_conv_transpose1d(
+                audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+                length, conv->input_channels, conv->output_channels,
+                conv->kernel, conv->stride, conv->padding);
+    else
+        ok = h3_gpu_conv1d(
+            audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+            length, conv->input_channels, conv->output_channels, conv->kernel,
+            conv->padding, conv->dilation);
     return gpu_op(audio, ok, error, error_size,
                   conv->transpose ? "audio_vae conv transposed" :
                                     "audio_vae conv residual");

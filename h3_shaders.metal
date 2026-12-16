@@ -4998,6 +4998,150 @@ kernel void h3_add_scaled_f32(device const float *left [[buffer(0)]],
                         right[index] * args.right_scale;
 }
 
+struct conv_transpose1d_args {
+    uint batch;
+    uint length;
+    uint out_length;
+    uint c_in;
+    uint c_out;
+    uint ksize;
+    uint stride;
+    uint padding;
+    uint has_bias;
+    uint total;
+    uint m_chunks;
+    uint n_strips;
+};
+
+/* K7 inc 19: native f32 conv_transpose1d (the audio VAE decoder's
+ * upsamples). Gather form: output l receives tap t when
+ * (l + P - t) % S == 0 and l_in = (l + P - t) / S is in range, so each
+ * output reads at most ceil(K/S) taps — no scatter, no intermediate.
+ * Outputs decompose into S residue classes mod S: class r owns
+ * l = r + m*S, its taps are t0 + j*S with t0 = (r + P) % S, and they
+ * map to consecutive input positions l_in = m + q_r - j
+ * (q_r = (r + P - t0) / S). One thread owns NC consecutive m values of
+ * one class x a TN-wide strip of output channels: every packed weight
+ * row [t][i][o] loads contiguously (coalesced across the warp) and is
+ * reused NC times, and each input row loads as float4 along i. The
+ * weight must be packed [kernel][c_in][c_out] — the caller permutes
+ * the PyTorch IOK weight once at load. Gates: c_in % 4 == 0 and
+ * c_out % 8 == 0 (every production shape passes; the entry declines
+ * otherwise). Classes whose first tap is past the kernel end have no
+ * taps and emit bias only. */
+kernel void h3_conv_transpose1d_gather_f32(
+    device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant conv_transpose1d_args &args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const uint NC = 4;
+    const uint TN = 8;
+    if (gid >= args.total) return;
+    const uint strip = gid % args.n_strips;
+    uint rest = gid / args.n_strips;
+    const uint chunk = rest % args.m_chunks;
+    rest /= args.m_chunks;
+    const uint cls = rest % args.stride;
+    const uint b = rest / args.stride;
+    const uint o0 = strip * TN;
+    const uint m0 = chunk * NC;
+    const uint t0 = (cls + args.padding) % args.stride;
+    const uint q = (cls + args.padding - t0) / args.stride;
+    const uint taps = t0 < args.ksize
+        ? (args.ksize - 1 - t0) / args.stride + 1 : 0;
+    const uint i4n = args.c_in / 4;
+
+    float acc[NC][TN];
+    #pragma unroll
+    for (uint c = 0; c < NC; c++)
+        #pragma unroll
+        for (uint n = 0; n < TN; n++)
+            acc[c][n] = args.has_bias ? bias[o0 + n] : 0.0f;
+
+    device const float4 *in4 =
+        reinterpret_cast<device const float4 *>(input) +
+        (size_t)b * args.length * args.c_in / 4;
+    const uint w_tstride = args.c_in * args.c_out;
+    for (uint j = 0; j < taps; j++) {
+        device const float4 *wj =
+            reinterpret_cast<device const float4 *>(
+                weight + (size_t)(t0 + j * args.stride) * w_tstride);
+        for (uint i4 = 0; i4 < i4n; i4++) {
+            float4 xv[NC];
+            #pragma unroll
+            for (uint c = 0; c < NC; c++) {
+                const int li = (int)m0 + (int)c + (int)q - (int)j;
+                if (li >= 0 && li < (int)args.length)
+                    xv[c] = in4[(size_t)li * (args.c_in / 4) + i4];
+                else
+                    xv[c] = float4(0.0f);
+            }
+            #pragma unroll
+            for (uint d = 0; d < 4; d++) {
+                const uint wv = ((size_t)(i4 * 4 + d) * args.c_out +
+                                 o0) / 4;
+                float4 w0 = wj[wv];
+                float4 w1 = wj[wv + 1];
+                #pragma unroll
+                for (uint c = 0; c < NC; c++) {
+                    float x;
+                    if (d == 0) x = xv[c].x;
+                    else if (d == 1) x = xv[c].y;
+                    else if (d == 2) x = xv[c].z;
+                    else x = xv[c].w;
+                    acc[c][0] = fma(x, w0.x, acc[c][0]);
+                    acc[c][1] = fma(x, w0.y, acc[c][1]);
+                    acc[c][2] = fma(x, w0.z, acc[c][2]);
+                    acc[c][3] = fma(x, w0.w, acc[c][3]);
+                    acc[c][4] = fma(x, w1.x, acc[c][4]);
+                    acc[c][5] = fma(x, w1.y, acc[c][5]);
+                    acc[c][6] = fma(x, w1.z, acc[c][6]);
+                    acc[c][7] = fma(x, w1.w, acc[c][7]);
+                }
+            }
+        }
+    }
+
+    device float4 *out4 =
+        reinterpret_cast<device float4 *>(output) +
+        (size_t)b * args.out_length * args.c_out / 4;
+    const uint row4 = args.c_out / 4;
+    #pragma unroll
+    for (uint c = 0; c < NC; c++) {
+        const uint l = cls + (m0 + c) * args.stride;
+        if (l >= args.out_length) continue;
+        device float4 *dst = out4 + (size_t)l * row4 + o0 / 4;
+        dst[0] = float4(acc[c][0], acc[c][1], acc[c][2], acc[c][3]);
+        dst[1] = float4(acc[c][4], acc[c][5], acc[c][6], acc[c][7]);
+    }
+}
+
+struct conv_transpose1d_pack_args {
+    uint c_in;
+    uint c_out;
+    uint ksize;
+    uint total;
+};
+
+/* K7 inc 19: load-time permute of a ConvTranspose1d weight from the
+ * PyTorch IOK layout [c_in][c_out][k] into the packed
+ * [k][c_in][c_out] layout the gather kernel reads. Scalar, one thread
+ * per output element — this runs once per weight at load. */
+kernel void h3_conv_transpose1d_pack_f32(
+    device const float *input [[buffer(0)]],
+    device float *output [[buffer(1)]],
+    constant conv_transpose1d_pack_args &args [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.total) return;
+    const uint o = gid % args.c_out;
+    uint rest = gid / args.c_out;
+    const uint i = rest % args.c_in;
+    const uint t = rest / args.c_in;
+    output[gid] = input[((size_t)i * args.c_out + o) * args.ksize + t];
+}
+
 struct audio_activation_args {
     uint batch;
     uint length;

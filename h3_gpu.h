@@ -339,6 +339,31 @@ int h3_gpu_conv_transpose1d(
                       uint32_t length, uint32_t input_channels,
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t stride, uint32_t padding);
+// K7 inc 19: native f32 conv_transpose1d. Gather-form direct kernel
+// for the audio VAE decoder upsamples. Same contract as
+// h3_gpu_conv_transpose1d, except the weight must be packed
+// [kernel][input_channels][output_channels] (the PyTorch IOK weight
+// permuted once at load by h3_gpu_conv_transpose1d_pack_f32),
+// input_channels % 4 == 0 and output_channels % 8 == 0. Families
+// outside 7-9 decline.
+int h3_gpu_conv_transpose1d_gather_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t stride, uint32_t padding);
+
+// K7 inc 19: load-time permute of a ConvTranspose1d weight from the
+// PyTorch IOK layout [input_channels][output_channels][kernel] into
+// the packed [kernel][input_channels][output_channels] layout that
+// h3_gpu_conv_transpose1d_gather_f32 reads. f32; runs once per weight.
+int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                                     const h3_gpu_tensor *weight,
+                                     uint32_t input_channels,
+                                     uint32_t output_channels,
+                                     uint32_t kernel);
 int h3_gpu_weight_norm(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *vector,
                        const h3_gpu_tensor *magnitude,
