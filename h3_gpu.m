@@ -679,6 +679,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // upsamples; gather-form direct, scalar — family-agnostic).
             @"h3_conv_transpose1d_gather_f32",
             @"h3_conv_transpose1d_pack_f32",
+            // K7 inc 20: native f32 dense conv1d (audio VAE resblocks;
+            // direct one-output-per-thread, scalar).
+            @"h3_conv1d_direct_f32",
+            @"h3_conv1d_pack_f32",
         ] mutableCopy];
         if (family >= 7 && family <= 9) {
             // Register-streaming simdgroup MMA dense linear for
@@ -1375,6 +1379,11 @@ typedef struct {
 } conv_transpose1d_args;
 typedef struct { uint32_t c_in, c_out, ksize, total; }
     conv_transpose1d_pack_args;
+typedef struct {
+    uint32_t batch, length, out_length, c_in, c_out, ksize, padding,
+        dilation, has_bias, total;
+} conv1d_direct_args;
+typedef struct { uint32_t c_in, c_out, ksize, total; } conv1d_pack_args;
 typedef struct { uint32_t elements; float minimum, maximum; } clip_args;
 typedef struct {
     uint32_t batch, depth, height, width, channels, depth_front;
@@ -3609,6 +3618,101 @@ int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *opaque, h3_gpu_tensor *output,
     uint32_t group_count = (uint32_t)((count + 255) / 256);
     return h3_gpu_dispatch_threadgroups(gpu,
         @"h3_conv_transpose1d_pack_f32",
+        MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
+        });
+}
+
+// K7 inc 20: native f32 dense conv1d, stride 1 (direct kernel; see
+// h3_shaders.metal). Same contract as h3_gpu_conv1d — output length
+// length + 2*padding - dilation*(kernel - 1), bias optional — except
+// the weight must be packed [kernel][input_channels][output_channels]
+// (the PyTorch OIK weight permuted once at load by
+// h3_gpu_conv1d_pack_f32), input_channels % 4 == 0 and
+// output_channels % 8 == 0. Families outside 7-9 decline. Routed from
+// h3_audio_vae.c for the small-channel resblock surfaces where the
+// graph runs below ~4 TF.
+int h3_gpu_conv1d_direct_f32(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation) {
+    H3GPU *gpu = GPU(opaque);
+    if (!batch || !length || !input_channels || !output_channels ||
+        !kernel || !dilation ||
+        (uint64_t)length + 2 * (uint64_t)padding <
+            (uint64_t)dilation * (kernel - 1) + 1 ||
+        (input_channels % 4) || (output_channels % 8))
+        return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    uint32_t output_length = (uint32_t)((uint64_t)length +
+                                        2 * (uint64_t)padding -
+                                        (uint64_t)dilation * (kernel - 1));
+    size_t input_count = (size_t)batch * length * input_channels;
+    size_t weight_count = (size_t)input_channels * output_channels * kernel;
+    size_t output_count = (size_t)batch * output_length * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
+                              @"conv1d direct input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
+                              @"conv1d direct weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32,
+                              @"conv1d direct output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_F32, @"conv1d direct bias")))
+        return 0;
+    const uint32_t n_strips = output_channels / 8;
+    const uint32_t l_chunks = (output_length + 3) / 4;
+    uint64_t total64 = (uint64_t)batch * l_chunks * n_strips;
+    if (!total64 || total64 > UINT32_MAX) return 0;
+    conv1d_direct_args args = {
+        batch, length, output_length, input_channels, output_channels,
+        kernel, padding, dilation, bias ? 1u : 0u, (uint32_t)total64
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    uint32_t group_count = (uint32_t)((total64 + 255) / 256);
+    return h3_gpu_dispatch_threadgroups(gpu,
+        @"h3_conv1d_direct_f32",
+        MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 20: load-time permute of a Conv1d weight from the PyTorch OIK
+// layout [output_channels][input_channels][kernel] into the packed
+// [kernel][input_channels][output_channels] layout that
+// h3_gpu_conv1d_direct_f32 reads. Both tensors are f32; output holds
+// input_channels * output_channels * kernel elements.
+int h3_gpu_conv1d_pack_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *weight,
+                           uint32_t input_channels,
+                           uint32_t output_channels,
+                           uint32_t kernel) {
+    H3GPU *gpu = GPU(opaque);
+    if (!input_channels || !output_channels || !kernel) return 0;
+    size_t count = (size_t)input_channels * output_channels * kernel;
+    if (count > UINT32_MAX) return 0;
+    if (!h3_gpu_require_dtype(gpu, weight, count, H3_GPU_F32,
+                              @"conv1d pack weight") ||
+        !h3_gpu_require_dtype(gpu, output, count, H3_GPU_F32,
+                              @"conv1d pack output"))
+        return 0;
+    conv1d_pack_args args = {input_channels, output_channels, kernel,
+                             (uint32_t)count};
+    uint32_t group_count = (uint32_t)((count + 255) / 256);
+    return h3_gpu_dispatch_threadgroups(gpu,
+        @"h3_conv1d_pack_f32",
         MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:0];

@@ -5142,6 +5142,154 @@ kernel void h3_conv_transpose1d_pack_f32(
     output[gid] = input[((size_t)i * args.c_out + o) * args.ksize + t];
 }
 
+struct conv1d_direct_args {
+    uint batch;
+    uint length;
+    uint out_length;
+    uint c_in;
+    uint c_out;
+    uint ksize;
+    uint padding;
+    uint dilation;
+    uint has_bias;
+    uint total;
+};
+
+/* K7 inc 20: native f32 dense conv1d (stride 1, the audio VAE's
+ * resblock/residual surface). Direct gather: output l reads input
+ * rows l + t*dilation - padding for every tap — no residue classes
+ * (stride 1), no scatter. One thread owns NC=4 consecutive output
+ * positions x a TN=8 output-channel strip: the weight stream is
+ * amortized over the NC positions (the NC=1 first cut streamed 4
+ * weight bytes per FMA and measured 0.5-1.4 TF — L2-weight-stream
+ * bound at large c_in, issue-bound at small). Loop order (t, i4,
+ * ii, n) keeps the two weight float4s in registers across the NC
+ * positions; the NC row float4s are hoisted per (t, i4) — they
+ * depend on neither ii nor the weight index, and in-loop placement
+ * measured 4x redundant loads at small c_in. Lanes run
+ * strips-then-length, so a warp reads consecutive time-major input
+ * rows (contiguous in memory) and writes contiguous output — the
+ * small-channel shapes here are bandwidth-bound and this is the
+ * coalesced structure (the inc-19 transpose kernel's NC-chunk
+ * mapping spread lanes across rows and lost ~2x at c_out=8).
+ * Weights are packed [k][c_in][c_out] (the caller permutes the
+ * PyTorch OIK weight once at load).
+ * Gates: c_in % 4 == 0 and c_out % 8 == 0; the entry declines
+ * otherwise and outside families 7-9. */
+kernel void h3_conv1d_direct_f32(
+    device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant conv1d_direct_args &args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const uint TN = 8;
+    const uint NC = 4;
+    const uint n_strips = args.c_out / TN;
+    const uint l_chunks = (args.out_length + NC - 1) / NC;
+    if (gid >= args.total) return;
+    const uint strip = gid % n_strips;
+    uint rest = gid / n_strips;
+    const uint l0 = (rest % l_chunks) * NC;
+    const uint b = rest / l_chunks;
+    const uint o0 = strip * TN;
+    const int base = (int)l0 - (int)args.padding;
+
+    float acc[NC][TN];
+    #pragma unroll
+    for (uint n = 0; n < NC; n++)
+        #pragma unroll
+        for (uint j = 0; j < TN; j++)
+            acc[n][j] = args.has_bias ? bias[o0 + j] : 0.0f;
+
+    device const float4 *in4 =
+        reinterpret_cast<device const float4 *>(input) +
+        (size_t)b * args.length * args.c_in / 4;
+    const uint row4 = args.c_in / 4;
+    const uint w_tstride = args.c_in * args.c_out;
+    for (uint t = 0; t < args.ksize; t++) {
+        device const float4 *wj = reinterpret_cast<device const float4 *>(
+            weight + (size_t)t * w_tstride);
+        for (uint i4 = 0; i4 < row4; i4++) {
+            // Row loads hoisted out of the channel-component loop —
+            // xv depends on (t, n, i4) only, and the NC=1 first cut's
+            // in-loop placement measured 4x redundant loads at small
+            // c_in (0.20 TF at s6 k3 vs 0.54 for NC=1).
+            float4 xv[NC];
+            bool row_ok[NC];
+            #pragma unroll
+            for (uint n = 0; n < NC; n++) {
+                const int li =
+                    base + (int)n + (int)t * (int)args.dilation;
+                row_ok[n] = li >= 0 && li < (int)args.length;
+                xv[n] = row_ok[n] ? in4[(size_t)li * row4 + i4]
+                                  : float4(0.0f);
+            }
+            #pragma unroll
+            for (uint ii = 0; ii < 4; ii++) {
+                const uint wv = ((size_t)(i4 * 4 + ii) * args.c_out +
+                                 o0) / 4;
+                const float4 w0 = wj[wv];
+                const float4 w1 = wj[wv + 1];
+                #pragma unroll
+                for (uint n = 0; n < NC; n++) {
+                    if (!row_ok[n]) continue;
+                    float x;
+                    if (ii == 0) x = xv[n].x;
+                    else if (ii == 1) x = xv[n].y;
+                    else if (ii == 2) x = xv[n].z;
+                    else x = xv[n].w;
+                    acc[n][0] = fma(x, w0.x, acc[n][0]);
+                    acc[n][1] = fma(x, w0.y, acc[n][1]);
+                    acc[n][2] = fma(x, w0.z, acc[n][2]);
+                    acc[n][3] = fma(x, w0.w, acc[n][3]);
+                    acc[n][4] = fma(x, w1.x, acc[n][4]);
+                    acc[n][5] = fma(x, w1.y, acc[n][5]);
+                    acc[n][6] = fma(x, w1.z, acc[n][6]);
+                    acc[n][7] = fma(x, w1.w, acc[n][7]);
+                }
+            }
+        }
+    }
+
+    device float4 *out4 =
+        reinterpret_cast<device float4 *>(output) +
+        (size_t)b * args.out_length * args.c_out / 4;
+    #pragma unroll
+    for (uint n = 0; n < NC; n++) {
+        const uint l = l0 + n;
+        if (l >= args.out_length) break;
+        device float4 *dst =
+            out4 + (size_t)l * (args.c_out / 4) + o0 / 4;
+        dst[0] = float4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
+        dst[1] = float4(acc[n][4], acc[n][5], acc[n][6], acc[n][7]);
+    }
+}
+
+struct conv1d_pack_args {
+    uint c_in;
+    uint c_out;
+    uint ksize;
+    uint total;
+};
+
+/* K7 inc 20: load-time permute of a Conv1d weight from the PyTorch
+ * OIK layout [c_out][c_in][k] into the packed [k][c_in][c_out] layout
+ * h3_conv1d_direct_f32 reads. Scalar, one thread per element, load
+ * time only. */
+kernel void h3_conv1d_pack_f32(
+    device const float *input [[buffer(0)]],
+    device float *output [[buffer(1)]],
+    constant conv1d_pack_args &args [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.total) return;
+    const uint o = gid % args.c_out;
+    uint rest = gid / args.c_out;
+    const uint i = rest % args.c_in;
+    const uint t = rest / args.c_in;
+    output[gid] = input[((size_t)o * args.c_in + i) * args.ksize + t];
+}
+
 struct audio_activation_args {
     uint batch;
     uint length;
