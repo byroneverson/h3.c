@@ -5266,6 +5266,277 @@ kernel void h3_conv1d_direct_f32(
     }
 }
 
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+// K7 inc 21: MMA implicit-GEMM f32 dense conv1d (the audio VAE's
+// residual/encoder surface — the shapes where the graph runs
+// 4.2-7.5 TF and the scalar direct kernel lost). Same register-stream
+// fragment algebra as h3_linear_tile_f32 and inc-18's
+// h3_conv3d_tile_f32 (lane map, 32-wide K blocks, float4 fragment
+// loads, N-tail weight clamp, store guard), ported to the 1D gather:
+// the GEMM view is M = flattened output positions (b * out_length),
+// N = c_out, K = tap-outer / ci-inner, so each tap's ci run is
+// contiguous in the time-major [b][L][C] input and the A load computes
+// the row's input position l - padding + tap*dilation. Unlike conv3d
+// (caller-padded NDHWC) the audio convs are NOT padded: the symmetric
+// zero padding lives in the gather, so each row carries a validity
+// flag for the tap and out-of-range rows contribute zeros (the base
+// clamps to row 0 so even a mis-predicated load stays in bounds).
+// The weight is [c_out][tap][ci] (ci fastest — the GEMM B-operand
+// order, h3_conv1d_pack_gemm_f32) so the B operand streams like the
+// GEMM. Requires c_in % 32 == 0 (clean 32-ci blocks per tap); c_out
+// and M tails clamp (weight row -> N-1, gather row -> M-1) and the
+// store guard drops the out-of-range results. Families outside 7-9
+// decline at the entry.
+struct conv1d_dense_args {
+    uint batch;
+    uint length;
+    uint out_length;
+    uint c_in;
+    uint c_out;
+    uint ksize;
+    uint padding;
+    uint dilation;
+    uint has_bias;
+};
+
+// Consume one 32-ci fragment block into the accumulator: 4 s steps
+// of FN*FM 8x8x8 MMAs (same lane algebra as the linear tiles).
+template <uint FNv, uint FMv>
+inline void h3_conv1d_mma_block(thread float2 (&acc)[FNv][FMv],
+                                thread const float4 (&xv)[FMv][2],
+                                thread const float4 (&wv)[FNv][2]) {
+#pragma unroll
+    for (uint s = 0; s < 4; ++s) {
+        vec<float, 2> b[FMv];
+#pragma unroll
+        for (uint j = 0; j < FMv; ++j)
+            b[j] = vec<float, 2>(xv[j][0][s], xv[j][1][s]);
+#pragma unroll
+        for (uint i = 0; i < FNv; ++i) {
+            const vec<float, 2> a(wv[i][0][s], wv[i][1][s]);
+#pragma unroll
+            for (uint j = 0; j < FMv; ++j)
+                h3_mma_acc<float>(acc[i][j], a, b[j]);
+        }
+    }
+}
+
+// KVOL was a compile-time kernel-size specialization (unrolled tap
+// loops) for the production k3/k7/k11 — measured NEGATIVE 2026-12-16
+// (generic runtime-tap kernels beat every specialized variant by
+// 9-18%: the unrolled bodies cost more in scheduling/i-cache than
+// the cross-tap pipelining buys; the runtime loop already schedules
+// well). Removed; the kernels below are runtime-ksize only.
+template <ushort TileM, ushort TileN>
+inline void h3_conv1d_tile_f32(device const float *input,
+                               device const float *weight,
+                               device const float *bias,
+                               device float *output,
+                               constant conv1d_dense_args &args,
+                               uint2 tg, uint sg, uint lane) {
+    const uint M = args.batch * args.out_length;
+    const uint N = args.c_out;
+    const uint c_in = args.c_in;
+    const uint kvol = args.ksize;
+
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 4;
+    constexpr uint SGN = TileN / (FN * 8);
+    static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    // Per-row static decomposition, hoisted out of the tap loop: the
+    // output position and the batch's input row offset are tap-
+    // invariant, so the tap loop only adds t*dilation (the first cut
+    // recomputed m % / m / out_length per row per tap — 16 runtime
+    // integer divisions x kvol taps per thread). Rows past M clamp to
+    // the last position (store-guarded). Bases are uint: the entry
+    // gates batch*length*c_in and M*N below UINT32_MAX (the largest
+    // production shape — 2 x 320000 x 64 — is ~41M elements).
+    uint pos[FM][2];
+    uint row_base[FM][2];
+#pragma unroll
+    for (uint j = 0; j < FM; ++j)
+#pragma unroll
+        for (uint e = 0; e < 2; ++e) {
+            uint m = row0 + 8 * j + e;
+            if (m >= M) m = M - 1;
+            pos[j][e] = m % args.out_length;
+            row_base[j][e] = (m / args.out_length) * args.length * c_in;
+        }
+
+    // c_in % 64 == 0 (every production channel count: 64/128/256/
+    // 512/1024) consumes two 32-ci blocks per iteration so 32
+    // fragment loads are in flight before the first MMA — the first
+    // cut ran one block per iteration (K = 64 per tap = 2 blocks)
+    // and the gather -> load -> MMA latency chain had nothing to
+    // hide behind (measured 0.40-0.49x on the encoder surface).
+    const bool pair = (c_in % 64) == 0;
+
+    for (uint tap = 0; tap < kvol; ++tap) {
+        // Per-row gather bases + padding validity for this tap: the
+        // tap's input position pos - padding + tap*dilation may fall
+        // in the symmetric zero padding — those rows contribute zeros.
+        // The loads stay UNCONDITIONAL (the base clamps to the row's
+        // first position, in bounds by construction) and the validity
+        // folds into a branchless mask multiply: the ternary-around-
+        // load form compiled to a branch per A load (112 branch
+        // points per thread vs the linear tile's zero) and cost 2.4x
+        // at matched geometry (measured 2026-12-16).
+        uint basel[FM][2];
+        float rowok[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const int li = (int)pos[j][e] - (int)args.padding +
+                               (int)tap * (int)args.dilation;
+                const bool ok = li >= 0 && li < (int)args.length;
+                rowok[j][e] = ok ? 1.0f : 0.0f;
+                basel[j][e] = row_base[j][e] + (ok ? li * c_in : 0u);
+            }
+        // B operand rows for this tap: weight[c_out][tap][ci], ci
+        // fastest.
+        device const float *wtap[FN];
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            const uint wrow = col0 + 8 * i;
+            wtap[i] = weight +
+                      (wrow < N ? wrow : N - 1) * (kvol * c_in) +
+                      tap * c_in + 4 * fn;
+        }
+        if (pair) {
+            for (uint ci0 = 0; ci0 < c_in; ci0 += 64) {
+                float4 xv0[FM][2], xv1[FM][2];
+                float4 wv0[FN][2], wv1[FN][2];
+#pragma unroll
+                for (uint j = 0; j < FM; ++j)
+#pragma unroll
+                    for (uint e = 0; e < 2; ++e) {
+                        const uint base = basel[j][e] + ci0 + 4 * fm;
+                        xv0[j][e] = *reinterpret_cast<
+                                        device const float4 *>(input +
+                                                               base) *
+                                    rowok[j][e];
+                        xv1[j][e] = *reinterpret_cast<
+                                        device const float4 *>(input +
+                                                               base +
+                                                               32) *
+                                    rowok[j][e];
+                    }
+#pragma unroll
+                for (uint i = 0; i < FN; ++i) {
+                    wv0[i][0] = *reinterpret_cast<device const float4 *>(
+                        wtap[i] + ci0);
+                    wv0[i][1] = *reinterpret_cast<device const float4 *>(
+                        wtap[i] + ci0 + 4);
+                    wv1[i][0] = *reinterpret_cast<device const float4 *>(
+                        wtap[i] + ci0 + 32);
+                    wv1[i][1] = *reinterpret_cast<device const float4 *>(
+                        wtap[i] + ci0 + 36);
+                }
+                h3_conv1d_mma_block<FN, FM>(acc, xv0, wv0);
+                h3_conv1d_mma_block<FN, FM>(acc, xv1, wv1);
+            }
+        } else {
+            for (uint ci0 = 0; ci0 < c_in; ci0 += 32) {
+                float4 xv[FM][2];
+                float4 wv[FN][2];
+#pragma unroll
+                for (uint j = 0; j < FM; ++j)
+#pragma unroll
+                    for (uint e = 0; e < 2; ++e)
+                        xv[j][e] =
+                            *reinterpret_cast<device const float4 *>(
+                                input + basel[j][e] + ci0 + 4 * fm) *
+                            rowok[j][e];
+#pragma unroll
+                for (uint i = 0; i < FN; ++i) {
+                    wv[i][0] = *reinterpret_cast<device const float4 *>(
+                        wtap[i] + ci0);
+                    wv[i][1] = *reinterpret_cast<device const float4 *>(
+                        wtap[i] + ci0 + 4);
+                }
+                h3_conv1d_mma_block<FN, FM>(acc, xv, wv);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
+        const float b = args.has_bias ? bias[n] : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint row = row0 + 8 * j + e;
+                if (row >= M) continue;  // M tail
+                const ulong o = (ulong)row * N + n;
+                output[o] = acc[i][j][e] + b;
+            }
+    }
+}
+
+#define H3_CONV1D_TILE_KERNEL_F32(name, tile_m, tile_n)                               \
+    kernel void name(device const float *input [[buffer(0)]],                         \
+                     device const float *weight [[buffer(1)]],                        \
+                     device const float *bias [[buffer(2)]],                          \
+                     device float *output [[buffer(3)]],                              \
+                     constant conv1d_dense_args &args [[buffer(4)]],                  \
+                     uint2 tg [[threadgroup_position_in_grid]],                       \
+                     uint sg [[simdgroup_index_in_threadgroup]],                      \
+                     uint lane [[thread_index_in_simdgroup]]) {                       \
+        h3_conv1d_tile_f32<tile_m, tile_n>(input, weight, bias, output, args, tg, sg, \
+                                           lane);                                     \
+    }
+
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m32n256_f32, 32, 256)
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m64n128_f32, 64, 128)
+// K7 inc 21: c_out=64 tile — the n128 tile wastes half its simdgroups
+// at c_out=64 (col0 fragments clamp past N and drop); m128n64
+// (SGN=2, four 32-row groups) fills the N dimension exactly.
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m128n64_f32, 128, 64)
+// Narrow-N tile for tiny c_out (same rationale as inc-18's conv3d
+// m256n32: the n128 tile wastes >=75% of the MMA work at c_out <= 32).
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m256n32_f32, 256, 32)
+#endif /* H3_GPU_FAMILY 7..9 (conv1d dense MMA) */
+
+struct conv1d_pack_gemm_args {
+    uint c_in;
+    uint ksize;
+    uint total;
+};
+
+/* K7 inc 21: load-time permute of a Conv1d weight from the PyTorch
+ * OIK layout [c_out][c_in][k] into the GEMM B-operand layout
+ * [c_out][k][c_in] (ci fastest) that h3_conv1d_dense_f32's tile
+ * kernels read. Scalar, one thread per element, load time only. */
+kernel void h3_conv1d_pack_gemm_f32(
+    device const float *input [[buffer(0)]],
+    device float *output [[buffer(1)]],
+    constant conv1d_pack_gemm_args &args [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.total) return;
+    const uint o = gid / (args.ksize * args.c_in);
+    const uint rest = gid % (args.ksize * args.c_in);
+    const uint t = rest / args.c_in;
+    const uint i = rest % args.c_in;
+    output[gid] = input[((size_t)o * args.c_in + i) * args.ksize + t];
+}
+
 struct conv1d_pack_args {
     uint c_in;
     uint c_out;

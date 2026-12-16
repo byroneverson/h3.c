@@ -390,6 +390,34 @@ int h3_gpu_conv1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                            uint32_t input_channels,
                            uint32_t output_channels,
                            uint32_t kernel);
+
+// K7 inc 21: MMA implicit-GEMM f32 dense conv1d (the audio VAE's
+// residual/encoder surface). Same contract as h3_gpu_conv1d (output
+// length length + 2*padding - dilation*(kernel-1), cross-correlation
+// taps, bias optional), except the weight must be packed
+// [output_channels][kernel][input_channels] (the GEMM B-operand order;
+// the PyTorch OIK weight permuted once at load by
+// h3_gpu_conv1d_pack_gemm_f32) and input_channels must be a multiple
+// of 32. Symmetric zero padding lives in the gather. rows < 32 and
+// families outside 7-9 decline.
+int h3_gpu_conv1d_dense_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation);
+
+// K7 inc 21: load-time permute of a Conv1d weight from the PyTorch OIK
+// layout [output_channels][input_channels][kernel] into the GEMM
+// B-operand layout [output_channels][kernel][input_channels] that
+// h3_gpu_conv1d_dense_f32 reads. f32; runs once per weight.
+int h3_gpu_conv1d_pack_gemm_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *weight,
+                           uint32_t input_channels,
+                           uint32_t output_channels,
+                           uint32_t kernel);
 int h3_gpu_weight_norm(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *vector,
                        const h3_gpu_tensor *magnitude,
