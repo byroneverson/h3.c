@@ -295,6 +295,20 @@ static int h3_gpu_require_dtype(H3GPU *gpu, const h3_gpu_tensor *tensor,
     return 1;
 }
 
+/* Caps-aware kernel-name suffix (docs/bf16-native.md): bf16 is the
+ * one dtype with two kernel forms — the native bfloat kernels (real
+ * MSL bfloat storage, hardware conversions) for family 9+, and the
+ * bf16-emu kernels (ushort storage, f32-widened math through the bit
+ * helpers) for the families without a working bfloat path. Generic
+ * per-element ops build their names through this helper so apple9+
+ * never runs an emu kernel. Cast/conversion ops keep the raw
+ * gpu_dtypes suffix: their names encode dtype pairs, not variants. */
+static NSString *h3_gpu_dtype_kernel_suffix(const H3GPU *gpu,
+                                            h3_gpu_dtype dtype) {
+    if (dtype == H3_GPU_BF16 && !gpu.caps.apple9) return @"bf16_emu";
+    return gpu_dtypes[dtype].str;
+}
+
 static id<MTLComputePipelineState> h3_gpu_pipeline(H3GPU *gpu, NSString *name) {
     id<MTLComputePipelineState> pipeline = gpu.pipelines[name];
     if (!pipeline) h3_gpu_set_error(gpu, @"missing Metal pipeline %@", name);
@@ -633,8 +647,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_patchify_f32", @"h3_unpatchify_f32",
             @"h3_pack_audio_f32", @"h3_unpack_audio_f32",
             @"h3_transpose_f32",
-            @"h3_add_f32", @"h3_add_bf16", @"h3_add_f16",
-            @"h3_silu_f32", @"h3_silu_bf16", @"h3_silu_f16",
+            @"h3_add_f32", @"h3_add_f16",
+            @"h3_silu_f32", @"h3_silu_f16",
             @"h3_rms_norm_f32", @"h3_rms_norm_bf16",
             @"h3_linear_f32", @"h3_linear_bf16", @"h3_linear_f16",
             @"h3_qkv_rope_bf16", @"h3_qkv_rope_coop_bf16", @"h3_qkv_rope_coop_uncached_bf16",
@@ -645,19 +659,17 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_swiglu_f32",
             @"h3_swiglu_scaled_f16", @"h3_scale_cast_f16_to_bf16",
             @"h3_scale_f16", @"h3_scale_bias_cast_f16_to_bf16",
-            @"h3_adaln_bf16", @"h3_gate_bf16",
+            @"h3_adaln_bf16",
             @"h3_rms_inverse_bf16", @"h3_adaln_linear_bf16",
             @"h3_gate_adaln_bf16", @"h3_gate_adaln_exact_simd_bf16",
-            @"h3_swiglu_bf16",
-            @"h3_layer_norm_bf16", @"h3_gelu_bf16",
+            @"h3_layer_norm_bf16",
             @"h3_vision_qkv_rope_bf16",
             @"h3_embedding_bf16",
             @"h3_head_rms_norm_bf16", @"h3_rope_text_bf16",
-            @"h3_gqa_causal_bf16", @"h3_sub_bf16",
+            @"h3_gqa_causal_bf16",
             @"h3_token_pool_bf16", @"h3_token_pool_adaln_bf16",
             @"h3_token_expand_delta_bf16",
             @"h3_token_expand_adaln_bf16",
-            @"h3_euler_bf16", @"h3_silu_mul_bf16",
             @"h3_weight_norm_f32", @"h3_add_scaled_f32",
             @"h3_alias_free_snake_f32", @"h3_snake1d_f32",
             @"h3_audio_qkv_split_f32", @"h3_audio_attention_pool_f32",
@@ -719,6 +731,33 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_conv1d_cin1_f32",
             @"h3_conv1d_cout1_f32",
         ] mutableCopy];
+        if (gpu.caps.apple7 && !gpu.caps.apple9) {
+            /* bf16-emu siblings of the generic elementwise ops: ushort
+             * storage with f32-widened math through the bit helpers —
+             * the live route on the families without a working bfloat
+             * path (docs/bf16-native.md, increment 1). */
+            [names addObject:@"h3_add_bf16_emu"];
+            [names addObject:@"h3_sub_bf16_emu"];
+            [names addObject:@"h3_silu_bf16_emu"];
+            [names addObject:@"h3_gelu_bf16_emu"];
+            [names addObject:@"h3_silu_mul_bf16_emu"];
+            [names addObject:@"h3_swiglu_bf16_emu"];
+            [names addObject:@"h3_euler_bf16_emu"];
+            [names addObject:@"h3_gate_bf16_emu"];
+        }
+        if (gpu.caps.apple9) {
+            /* Native bfloat siblings (real MSL bfloat storage, hardware
+             * conversions; internal f32 math where the op is exp/accum
+             * style). Family 9+ never runs an emu kernel. */
+            [names addObject:@"h3_add_bf16"];
+            [names addObject:@"h3_sub_bf16"];
+            [names addObject:@"h3_silu_bf16"];
+            [names addObject:@"h3_gelu_bf16"];
+            [names addObject:@"h3_silu_mul_bf16"];
+            [names addObject:@"h3_swiglu_bf16"];
+            [names addObject:@"h3_euler_bf16"];
+            [names addObject:@"h3_gate_bf16"];
+        }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
             // Apple7-9 (see h3_shaders.metal; dispatched from
@@ -1609,7 +1648,7 @@ int h3_gpu_add(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_elements(gpu, right, elements, @"add right") ||
         !h3_gpu_require_elements(gpu, output, elements, @"add output")) return 0;
     NSString *name = [NSString stringWithFormat:@"h3_add_%@",
-                                gpu_dtypes[output_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu, output_dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(left).buffer offset:0 atIndex:0];
@@ -1629,7 +1668,7 @@ int h3_gpu_silu(h3_gpu *opaque,
     if (!h3_gpu_require_elements(gpu, input, elements, @"SiLU input") ||
         !h3_gpu_require_elements(gpu, output, elements, @"SiLU output")) return 0;
     NSString *name = [NSString stringWithFormat:@"h3_silu_%@",
-                                gpu_dtypes[input_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu, input_dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
@@ -3124,7 +3163,7 @@ int h3_gpu_gate(h3_gpu *opaque, h3_gpu_tensor *output,
         gate_slot >= slots) return 0;
     gate_args args = {rows, width, slots, gate_slot};
     NSString *name = [NSString stringWithFormat:@"h3_gate_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:0];
@@ -3186,7 +3225,7 @@ int h3_gpu_swiglu(h3_gpu *opaque, h3_gpu_tensor *output,
                               @"SwiGLU output")) return 0;
     swiglu_args args = {rows, width};
     NSString *name = [NSString stringWithFormat:@"h3_swiglu_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(fused).buffer offset:0 atIndex:0];
@@ -5008,7 +5047,7 @@ int h3_gpu_gelu(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, elements, dtype, @"GELU output")) return 0;
     gelu_bf16_args args = {elements, approximate ? 1u : 0u};
     NSString *name = [NSString stringWithFormat:@"h3_gelu_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
@@ -5589,7 +5628,7 @@ int h3_gpu_sub(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, elements, dtype, @"subtract output"))
         return 0;
     NSString *name = [NSString stringWithFormat:@"h3_sub_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(left).buffer offset:0 atIndex:0];
@@ -5959,7 +5998,7 @@ int h3_gpu_euler(h3_gpu *opaque, h3_gpu_tensor *sample,
         return 0;
     euler_args args = {(uint32_t)sample_offset, elements, delta, ratio};
     NSString *name = [NSString stringWithFormat:@"h3_euler_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(sample).buffer offset:0 atIndex:0];
@@ -5979,7 +6018,7 @@ int h3_gpu_silu_mul(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, up, elements, dtype, @"SiLU up") ||
         !h3_gpu_require_dtype(gpu, output, elements, dtype, @"SiLU product")) return 0;
     NSString *name = [NSString stringWithFormat:@"h3_silu_mul_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(gate).buffer offset:0 atIndex:0];

@@ -366,10 +366,24 @@ kernel void h3_silu_f32(device const float *input [[buffer(0)]],
     output[gid] = value / (1.0f + exp(-value));
 }
 
-kernel void h3_silu_bf16(device const ushort *input [[buffer(0)]],
-                         device ushort *output [[buffer(1)]],
+/* The bf16 pair pattern (docs/bf16-native.md): _bf16 is the native
+ * form — real MSL bfloat storage with hardware conversions, compiled
+ * for family 9+ — and _bf16_emu is the ushort/f32-widened sibling for
+ * families 7-8. Internal math stays f32 where the op is exp/accum
+ * style; the casts themselves are the native bfloat conversions. */
+kernel void h3_silu_bf16(device const bfloat *input [[buffer(0)]],
+                         device bfloat *output [[buffer(1)]],
                          constant uint &count [[buffer(2)]],
                          uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    float value = float(input[gid]);
+    output[gid] = bfloat(value / (1.0f + exp(-value)));
+}
+
+kernel void h3_silu_bf16_emu(device const ushort *input [[buffer(0)]],
+                             device ushort *output [[buffer(1)]],
+                             constant uint &count [[buffer(2)]],
+                             uint gid [[thread_position_in_grid]]) {
     if (gid >= count) return;
     float value = h3_bf16_to_f32(input[gid]);
     output[gid] = h3_f32_to_bf16(value / (1.0f + exp(-value)));
@@ -393,11 +407,22 @@ kernel void h3_add_f32(device const float *left [[buffer(0)]],
     output[gid] = left[gid] + right[gid];
 }
 
-kernel void h3_add_bf16(device const ushort *left [[buffer(0)]],
-                        device const ushort *right [[buffer(1)]],
-                        device ushort *output [[buffer(2)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md). */
+kernel void h3_add_bf16(device const bfloat *left [[buffer(0)]],
+                        device const bfloat *right [[buffer(1)]],
+                        device bfloat *output [[buffer(2)]],
                         constant uint &count [[buffer(3)]],
                         uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    output[gid] = bfloat(float(left[gid]) + float(right[gid]));
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_add_bf16_emu(device const ushort *left [[buffer(0)]],
+                            device const ushort *right [[buffer(1)]],
+                            device ushort *output [[buffer(2)]],
+                            constant uint &count [[buffer(3)]],
+                            uint gid [[thread_position_in_grid]]) {
     if (gid >= count) return;
     output[gid] = h3_f32_to_bf16(h3_bf16_to_f32(left[gid]) + h3_bf16_to_f32(right[gid]));
 }
@@ -8198,10 +8223,38 @@ inline float h3_erf_approx(float value) {
     return sign * (1.0f - polynomial * exp(-x * x));
 }
 
-kernel void h3_gelu_bf16(device const ushort *input [[buffer(0)]],
-                         device ushort *output [[buffer(1)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md); the gelu math
+ * stays f32 (tanh/erf), only the casts go through real bfloat. */
+kernel void h3_gelu_bf16(device const bfloat *input [[buffer(0)]],
+                         device bfloat *output [[buffer(1)]],
                          constant gelu_bf16_args &args [[buffer(2)]],
                          uint index [[thread_position_in_grid]]) {
+    if (index >= args.elements) return;
+    float value = float(input[index]);
+    float activated;
+    if (args.approximate) {
+        float inner = 0.7978845608028654f *
+            (value + 0.044715f * value * value * value);
+        /* Apple GPU tanh may return NaN for large finite arguments under the
+         * runtime compiler's fast-math mode. Saturation is already exact at
+         * BF16 precision outside this range. */
+        activated = inner <= -10.0f ? 0.0f :
+                    inner >= 10.0f ? value :
+                    0.5f * value * (1.0f + tanh(inner));
+    } else {
+        activated = value <= -10.0f ? 0.0f :
+                    value >= 10.0f ? value :
+                    0.5f * value *
+                    (1.0f + h3_erf_approx(value * 0.7071067811865475f));
+    }
+    output[index] = bfloat(activated);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_gelu_bf16_emu(device const ushort *input [[buffer(0)]],
+                             device ushort *output [[buffer(1)]],
+                             constant gelu_bf16_args &args [[buffer(2)]],
+                             uint index [[thread_position_in_grid]]) {
     if (index >= args.elements) return;
     float value = h3_bf16_to_f32(input[index]);
     float activated;
@@ -8396,13 +8449,33 @@ kernel void h3_adaln_linear_bf16(
         output[row * args.output_dim + column] = h3_f32_to_bf16(sum);
 }
 
-kernel void h3_gate_bf16(device const ushort *residual [[buffer(0)]],
-                         device const ushort *branch [[buffer(1)]],
-                         device const ushort *modulation [[buffer(2)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md). */
+kernel void h3_gate_bf16(device const bfloat *residual [[buffer(0)]],
+                         device const bfloat *branch [[buffer(1)]],
+                         device const bfloat *modulation [[buffer(2)]],
                          device const uint *row_map [[buffer(3)]],
-                         device ushort *output [[buffer(4)]],
+                         device bfloat *output [[buffer(4)]],
                          constant gate_args &args [[buffer(5)]],
                          uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint base = row_map[row] * args.slots * args.width;
+    float gate = float(modulation[base + args.gate_slot * args.width + column]);
+    uint index = row * args.width + column;
+    float value = float(residual[index]) +
+                  float(branch[index]) * gate;
+    output[index] = bfloat(value);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_gate_bf16_emu(device const ushort *residual [[buffer(0)]],
+                             device const ushort *branch [[buffer(1)]],
+                             device const ushort *modulation [[buffer(2)]],
+                             device const uint *row_map [[buffer(3)]],
+                             device ushort *output [[buffer(4)]],
+                             constant gate_args &args [[buffer(5)]],
+                             uint2 gid [[thread_position_in_grid]]) {
     uint column = gid.x;
     uint row = gid.y;
     if (row >= args.rows || column >= args.width) return;
@@ -9013,10 +9086,26 @@ kernel void h3_qkv_rope_coop_bf16(
     }
 }
 
-kernel void h3_swiglu_bf16(device const ushort *fused [[buffer(0)]],
-                           device ushort *output [[buffer(1)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md). */
+kernel void h3_swiglu_bf16(device const bfloat *fused [[buffer(0)]],
+                           device bfloat *output [[buffer(1)]],
                            constant swiglu_args &args [[buffer(2)]],
                            uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint base = row * args.width * 2;
+    float gate = float(fused[base + column]);
+    float up = float(fused[base + args.width + column]);
+    output[row * args.width + column] =
+        bfloat(gate / (1.0f + exp(-gate)) * up);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_swiglu_bf16_emu(device const ushort *fused [[buffer(0)]],
+                               device ushort *output [[buffer(1)]],
+                               constant swiglu_args &args [[buffer(2)]],
+                               uint2 gid [[thread_position_in_grid]]) {
     uint column = gid.x;
     uint row = gid.y;
     if (row >= args.rows || column >= args.width) return;
@@ -9276,11 +9365,22 @@ kernel void h3_gqa_causal_bf16(
     }
 }
 
-kernel void h3_sub_bf16(device const ushort *left [[buffer(0)]],
-                         device const ushort *right [[buffer(1)]],
-                         device ushort *output [[buffer(2)]],
-                         constant uint &count [[buffer(3)]],
-                         uint gid [[thread_position_in_grid]]) {
+/* Native bfloat twin — family 9+ (docs/bf16-native.md). */
+kernel void h3_sub_bf16(device const bfloat *left [[buffer(0)]],
+                        device const bfloat *right [[buffer(1)]],
+                        device bfloat *output [[buffer(2)]],
+                        constant uint &count [[buffer(3)]],
+                        uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    output[gid] = bfloat(float(left[gid]) - float(right[gid]));
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_sub_bf16_emu(device const ushort *left [[buffer(0)]],
+                            device const ushort *right [[buffer(1)]],
+                            device ushort *output [[buffer(2)]],
+                            constant uint &count [[buffer(3)]],
+                            uint gid [[thread_position_in_grid]]) {
     if (gid >= count) return;
     output[gid] = h3_f32_to_bf16(h3_bf16_to_f32(left[gid]) -
                                   h3_bf16_to_f32(right[gid]));
@@ -9545,11 +9645,29 @@ struct h3_euler_args {
     float ratio;
 };
 
+/* Native bfloat twin — family 9+ (docs/bf16-native.md). The sample
+ * accumulator is f32 in both forms; only the velocity I/O goes
+ * through real bfloat. */
 kernel void h3_euler_bf16(device float *sample [[buffer(0)]],
-                           device const ushort *last [[buffer(1)]],
-                           device const ushort *previous [[buffer(2)]],
+                           device const bfloat *last [[buffer(1)]],
+                           device const bfloat *previous [[buffer(2)]],
                            constant h3_euler_args &args [[buffer(3)]],
                            uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.elements) return;
+    float last_value = float(last[gid]);
+    float velocity = fma(args.ratio,
+                         last_value - float(previous[gid]),
+                         last_value);
+    uint sample_index = args.sample_offset + gid;
+    sample[sample_index] = fma(args.delta, velocity, sample[sample_index]);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_euler_bf16_emu(device float *sample [[buffer(0)]],
+                              device const ushort *last [[buffer(1)]],
+                              device const ushort *previous [[buffer(2)]],
+                              constant h3_euler_args &args [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]]) {
     if (gid >= args.elements) return;
     float last_value = h3_bf16_to_f32(last[gid]);
     float velocity = fma(args.ratio,
@@ -9559,11 +9677,24 @@ kernel void h3_euler_bf16(device float *sample [[buffer(0)]],
     sample[sample_index] = fma(args.delta, velocity, sample[sample_index]);
 }
 
-kernel void h3_silu_mul_bf16(device const ushort *gate [[buffer(0)]],
-                              device const ushort *up [[buffer(1)]],
-                              device ushort *output [[buffer(2)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md). */
+kernel void h3_silu_mul_bf16(device const bfloat *gate [[buffer(0)]],
+                              device const bfloat *up [[buffer(1)]],
+                              device bfloat *output [[buffer(2)]],
                               constant uint &count [[buffer(3)]],
                               uint gid [[thread_position_in_grid]]) {
+    if (gid >= count) return;
+    float value = float(gate[gid]);
+    float other = float(up[gid]);
+    output[gid] = bfloat(value / (1.0f + exp(-value)) * other);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_silu_mul_bf16_emu(device const ushort *gate [[buffer(0)]],
+                                 device const ushort *up [[buffer(1)]],
+                                 device ushort *output [[buffer(2)]],
+                                 constant uint &count [[buffer(3)]],
+                                 uint gid [[thread_position_in_grid]]) {
     if (gid >= count) return;
     float value = h3_bf16_to_f32(gate[gid]);
     float other = h3_bf16_to_f32(up[gid]);
