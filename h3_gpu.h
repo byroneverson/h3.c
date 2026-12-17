@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 #include "h3_host.h"
+#include "h3_metal.h"
 #include "h3_veda.h"
 #include "h3_sol.h"
 
@@ -57,10 +58,16 @@ void h3_gpu_free(h3_gpu *gpu);
 /* The device's Apple GPU family (1 = Apple1 ... 11 = Apple11 / M6; 0 when
  * unknown), detected once per process through supportsFamily. */
 int h3_gpu_family(const h3_gpu *gpu);
-/* Whether the GPU is of a generation with Metal tensor ops (family >= 10,
- * M5 and later). A hardware-class predicate for tuning defaults; whether
- * tensor ops are actually enabled at runtime also depends on H3_NAX and a
- * successful tensor-ops compile (see h3_gpu_has_int8_mlp). */
+/* The family-feature flags queried at creation (h3_gpu_caps in
+ * h3_metal.h): apple7/apple8/apple9/apple10. Dispatch reads its
+ * family's field directly instead of comparing a family integer.
+ * Returns 1, or 0 with *caps zeroed when gpu is NULL. */
+int h3_gpu_get_caps(const h3_gpu *gpu, h3_gpu_caps *caps);
+/* Whether the GPU supports the apple10 family (M5 and later): Metal
+ * tensor ops, the int8 NAX surface. A hardware-class predicate for
+ * tuning defaults; whether tensor ops are actually enabled at runtime
+ * also depends on H3_NAX and a successful tensor-ops compile (see
+ * h3_gpu_has_int8_mlp). */
 int h3_gpu_has_tensor_ops(const h3_gpu *gpu);
 int h3_gpu_has_nax_mlp(const h3_gpu *gpu);
 int h3_gpu_has_int8_mlp(const h3_gpu *gpu);

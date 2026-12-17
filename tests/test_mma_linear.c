@@ -105,7 +105,8 @@ static float bf16_to_f32(uint16_t b) {
 static void test_mma_linear(h3_gpu *gpu) {
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
-    const int family = h3_gpu_family(gpu);
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
     const size_t rows = 4096;
 
     // m64n128 tile: K=32, N=256, bias on, vs CPU fp32 reference.
@@ -162,7 +163,7 @@ static void test_mma_linear(h3_gpu *gpu) {
         printf("mma m64n128 (4096x32x256, bias): max abs %.4g vs CPU fp32\n",
                worst);
         require(worst < 0.02, "mma m64n128 output exceeds f16 rounding bound");
-        if (family >= 7 && family <= 9) {
+        if (caps.apple7 && !caps.apple10) {
             require(h3_gpu_get_stats(gpu, &after),
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches ==
@@ -232,7 +233,7 @@ static void test_mma_linear(h3_gpu *gpu) {
                "(scale %.4g)\n", worst, scale);
         require(worst <= 0.01 * (scale > 1.0 ? scale : 1.0),
                 "mma m32n256 output diverges from the naive 16x16 kernel");
-        if (family >= 7 && family <= 9) {
+        if (caps.apple7 && !caps.apple10) {
             require(h3_gpu_get_stats(gpu, &after),
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches ==
@@ -250,8 +251,9 @@ static void test_mma_linear(h3_gpu *gpu) {
 static void test_linear_bf16(h3_gpu *gpu) {
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
-    const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 9;
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int gated = caps.apple7 && !caps.apple10;
     const size_t rows = 4096;
 
     // m64n128 tile: K=32, N=256, bias on, vs CPU fp32 reference.
@@ -414,8 +416,9 @@ static void test_linear_bf16(h3_gpu *gpu) {
 // SwiGLU exp can differ by an ulp between CPU and GPU, so the bound is
 // a few percent of the output scale, not exactness.
 static void test_mlp_split_f16(h3_gpu *gpu) {
-    const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 9;
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int gated = caps.apple7 && !caps.apple10;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
 
@@ -645,8 +648,9 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
 // counter by 2 per MLP; everywhere else (and with H3_DISABLE_MMA_LINEAR)
 // both calls take the naive path and the MMA counter must not advance.
 static void test_mlp_split_bf16(h3_gpu *gpu) {
-    const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 9;
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int gated = caps.apple7 && !caps.apple10;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
 
@@ -872,8 +876,9 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
 // counter by 1; everywhere else (and with H3_DISABLE_MMA_LINEAR) the
 // naive kernel runs and the MMA counter must not advance.
 static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
-    const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 9;
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int gated = caps.apple7 && !caps.apple10;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
 
@@ -1081,9 +1086,10 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
 // Counter assertions on the gated families prove the unaligned calls
 // take the MMA path rather than silently falling back.
 static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
-    const int family = h3_gpu_family(gpu);
-    const int f16_gated = family >= 7 && family <= 9;
-    const int bf16_gated = family >= 7 && family <= 9;
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int f16_gated = caps.apple7 && !caps.apple10;
+    const int bf16_gated = caps.apple7 && !caps.apple10;
     h3_gpu_stats before, after;
     require(h3_gpu_get_stats(gpu, &before), "cannot read Metal statistics");
 
@@ -1393,8 +1399,9 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
 // snapshot so the assertions stay self-contained. No fixture needed —
 // runs unconditionally under make test.
 static void test_mma_linear_universal(h3_gpu *gpu) {
-    const int family = h3_gpu_family(gpu);
-    const int gated = family >= 7 && family <= 9;
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int gated = caps.apple7 && !caps.apple10;
     h3_gpu_stats before, after;
 
     // ---- U1: off-gate rows, m32n256 pick (K >= 4096, N % 256 == 0) ----

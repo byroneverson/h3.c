@@ -175,8 +175,9 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     conv->dilation = dilation;
     conv->stride = stride;
     conv->transpose = transpose;
-    const int family = transpose ? h3_gpu_family(audio->gpu) : 0;
-    conv->native = transpose && family >= 7 && family <= 9 &&
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(audio->gpu, &caps);
+    conv->native = transpose && caps.apple7 && !caps.apple10 &&
         (input_channels % 4) == 0 && (output_channels % 8) == 0;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);

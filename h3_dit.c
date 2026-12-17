@@ -315,14 +315,16 @@ static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
                           char *error, size_t error_size,
                           const char *operation) {
     const float scale = 1.0f / sqrtf((float)HEAD_DIM);
-    /* E13 cascade: use_f16_dit wins over everything; then family 9+
-     * gets the native-bf16 kernels (hardware bfloat x bfloat MMA);
+    /* E13 cascade: use_f16_dit wins over everything; then apple9 gets
+     * the native-bf16 kernels (hardware bfloat x bfloat MMA);
      * otherwise emulated bf16 (fp32 widening) — the only correct path
-     * below 9, where the native bfloat simdgroup path silently
+     * below apple9, where the native bfloat simdgroup path silently
      * corrupts (2026-12-11 probe), and the H3_FLASH_BF16_EMULATE
-     * A/B fallback on 9+. Each entry does its own direct-vs-staged
+     * A/B fallback on apple9+. Each entry does its own direct-vs-staged
      * sequence routing. */
-    const int native_bf16 = h3_gpu_family(dit->gpu) >= 9 &&
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(dit->gpu, &caps);
+    const int native_bf16 = caps.apple9 &&
                             getenv("H3_FLASH_BF16_EMULATE") == NULL;
     const int flash = dit->use_f16_dit
         ? h3_gpu_sdpa_flash_f16(dit->gpu, output, query, key, value,

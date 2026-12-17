@@ -128,7 +128,9 @@ static int flash_bf16_auto(h3_gpu *gpu, h3_gpu_tensor *output,
                            const h3_gpu_tensor *value, uint32_t sequence,
                            uint32_t heads, uint32_t head_dim, float scale,
                            int output_head_major) {
-    const int native = h3_gpu_family(gpu) >= 9 &&
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    const int native = caps.apple9 &&
                        getenv("H3_FLASH_BF16_EMULATE") == NULL;
     return native
         ? h3_gpu_sdpa_flash_bf16(gpu, output, query, key, value, sequence,
@@ -187,8 +189,9 @@ static void cpu_attention(const uint16_t *query, const uint16_t *key,
 static void run_flash_case(h3_gpu *gpu, uint32_t sequence, uint32_t heads,
                            int output_head_major,
                            const flash_flavor *flavor, const char *name) {
-    const int family = h3_gpu_family(gpu);
-    if (family < 7 || family > 9) {
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    if (!caps.apple7 || caps.apple10) {
         printf("note: %s skipped (flash attention gate is family 7-9)\n",
                name);
         return;
@@ -701,7 +704,9 @@ int main(void) {
         }
     }
     // K7 inc 15: the f32 D=64 twin through the production entry.
-    if (h3_gpu_family(gpu) >= 7) {
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(gpu, &caps);
+    if (caps.apple7) {
         static const struct {
             uint32_t sequence;
             uint32_t heads;
@@ -723,7 +728,7 @@ int main(void) {
     }
     // K7 inc 16: the bf16 D=72 twin (vision encoder) through the
     // production entry.
-    if (h3_gpu_family(gpu) >= 7) {
+    if (caps.apple7) {
         static const struct {
             uint32_t sequence;
             uint32_t heads;
@@ -746,7 +751,7 @@ int main(void) {
     }
     // K7 inc 17: the f32 D=256 causal twin (audio VAE encoder)
     // through the production entry.
-    if (h3_gpu_family(gpu) >= 7) {
+    if (caps.apple7) {
         static const struct {
             uint32_t batch;
             uint32_t sequence;

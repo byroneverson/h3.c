@@ -277,7 +277,8 @@ int main(int argc, char **argv) {
 
     h3_gpu_stats stats;
     require(h3_gpu_get_stats(test.gpu, &stats), "cannot read Metal counters");
-    const int family = h3_gpu_family(test.gpu);
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(test.gpu, &caps);
     printf("Qwen dispatches: %llu MMA linear, %llu MPS linear, %llu direct; "
            "%.2f MiB, %llu submission\n",
            (unsigned long long)stats.mma_linear_dispatches,
@@ -292,7 +293,7 @@ int main(int argc, char **argv) {
     // the two KV projections (N = KV_DIM = 64) sit below the floor
     // and ride the naive 16x16 kernel. Below family 7 the gate
     // declines every dtype: all seven ride the naive kernel.
-    if (family >= 7 && family <= 9) {
+    if (caps.apple7 && !caps.apple10) {
         require(stats.mma_linear_dispatches == 5 &&
                     stats.mps_linear_dispatches == 0 &&
                     stats.direct_dispatches == 2,

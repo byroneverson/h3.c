@@ -409,12 +409,6 @@ static inline int h3_gpu_dispatch_threadgroups(H3GPU *gpu, NSString *name,
 /* references for the process lifetime, so per-instance teardown           */
 /* (library = nil) never frees a library another instance still uses.      */
 
-/* First Apple GPU family with Metal tensor ops (Apple10 = M5). A monotonic */
-/* floor: every family at or above it has tensor ops, so future generations */
-/* are included without a code change. Also the generation floor for other  */
-/* new-generation defaults (transformer-weight mmap).                      */
-#define H3_GPU_TENSOR_OPS_MIN_FAMILY 10
-
 /* E8.1: the longest sequence still handed to the device-direct f16
  * flash kernel (256 threads, K read from device, V from the V^T
  * pre-pass) instead of the staged one (128 threads, K/V staged per
@@ -490,8 +484,10 @@ static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
     }
     *family = h3_metal_device_family((__bridge void *)device);
     const char *nax = getenv("H3_NAX");
+    h3_gpu_caps caps;
+    h3_metal_device_caps((__bridge void *)device, &caps);
     BOOL wantsTensorOps =
-        *family >= H3_GPU_TENSOR_OPS_MIN_FAMILY &&
+        caps.apple10 &&
         (!nax || !*nax || strcmp(nax, "0") != 0);
     NSString *source = [NSString stringWithContentsOfFile:path
                                                  encoding:NSUTF8StringEncoding
@@ -705,7 +701,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_conv1d_cin1_f32",
             @"h3_conv1d_cout1_f32",
         ] mutableCopy];
-        if (family >= 7 && family <= 9) {
+        if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
             // Apple7-9 (see h3_shaders.metal; dispatched from
             // h3_gpu_linear). K2 2026-12-12: f16's cap widened 8 -> 9
@@ -713,7 +709,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m32n256_f16"];
             [names addObject:@"h3_linear_m64n128_f16"];
         }
-        if (family >= 7 && family <= 9) {
+        if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // bf16 twin of the above (gate in h3_gpu_mma_linear_tile:
             // family 7 added 2026-12-09 with user approval — the kernel
             // code is family-agnostic and was measured on M1 Max via a
@@ -724,7 +720,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m32n256_bf16_emu"];
             [names addObject:@"h3_linear_m64n128_bf16_emu"];
         }
-        if (family >= 7 && family <= 9) {
+        if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // K7 increment 9: f32 twin of the tiles above (same lane
             // map / K blocks / fp32 MMAs, 4-byte elements). Increment
             // 10: the gate selects them unconditionally (MPSGraph is
@@ -733,7 +729,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m32n256_f32"];
             [names addObject:@"h3_linear_m64n128_f32"];
         }
-        if (family >= 7) {
+        if (gpu.caps.apple7) {
             // K7 increment 4: register-MMA flash attention for the DiT
             // full (non-causal) SDPA, adapted from splash-m1's Apple7/8
             // register-matrix paged attention; dispatched from
@@ -767,7 +763,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // pre-pass.
             [names addObject:@"h3_sdpa_flash_d256_causal_direct_f32"];
             [names addObject:@"h3_sdpa_vt_f32"];
-            if (family >= 9) {
+            if (gpu.caps.apple9) {
                 [names addObject:@"h3_sdpa_flash_direct_bf16"];
                 [names addObject:@"h3_sdpa_flash_staged_bf16"];
             }
@@ -876,8 +872,19 @@ int h3_gpu_family(const h3_gpu *opaque) {
     return gpu.gpuFamily;
 }
 
+int h3_gpu_get_caps(const h3_gpu *opaque, h3_gpu_caps *caps) {
+    if (!caps) return 0;
+    memset(caps, 0, sizeof(*caps));
+    if (!opaque) return 0;
+    H3GPU *gpu = GPU((h3_gpu *)(void *)opaque);
+    *caps = gpu.caps;
+    return 1;
+}
+
 int h3_gpu_has_tensor_ops(const h3_gpu *opaque) {
-    return h3_gpu_family(opaque) >= H3_GPU_TENSOR_OPS_MIN_FAMILY;
+    if (!opaque) return 0;
+    H3GPU *gpu = GPU((h3_gpu *)(void *)opaque);
+    return gpu.caps.apple10;
 }
 
 int h3_gpu_has_nax_mlp(const h3_gpu *opaque) {
@@ -996,9 +1003,9 @@ h3_gpu_tensor *h3_gpu_tensor_load_file(h3_gpu *opaque, const char *path, uint64_
     if ((uint64_t)bytes > (uint64_t)INT64_MAX - file_offset) return NULL;
     const char *zero_copy = getenv("H3_ZERO_COPY_WEIGHTS");
     int transformer_weight = strstr(path, "/transformer/") != NULL;
-    /* Tensor-ops-class generation floor: M5 and later trust zero-copy mmap
-     * for transformer weights by default. */
-    int tensor_ops_class = gpu.gpuFamily >= H3_GPU_TENSOR_OPS_MIN_FAMILY;
+    /* Tensor-ops-class generation (apple10, M5 and later): trust
+     * zero-copy mmap for transformer weights by default. */
+    int tensor_ops_class = gpu.caps.apple10;
     int map_weight = bytes &&
         ((zero_copy && !strcmp(zero_copy, "1")) ||
          (transformer_weight &&
@@ -1803,8 +1810,7 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     // 1.03-1.19x on healthy ones) has no MPS left to trade against.
     const int f32 = dtype == H3_GPU_F32;
     if (!f16 && !bf16 && !f32) return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     // rows == 0 would dispatch zero threadgroups anyway; decline so
     // the shape keeps its previous fall-through behavior.
     if (rows == 0) return 0;
@@ -2603,8 +2609,7 @@ static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
                                 uint32_t heads, uint32_t head_dim,
                                 uint32_t expect_head_dim) {
     if (getenv("H3_DISABLE_SDPA_FLASH") != NULL) return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7) return 0;
+    if (!gpu.caps.apple7) return 0;
     if (head_dim != expect_head_dim || !sequence || !heads) return 0;
     return 1;
 }
@@ -2762,7 +2767,7 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                            uint32_t heads, uint32_t head_dim, float scale,
                            int output_head_major) {
     const H3GPU *gpu = GPU(opaque);
-    if (gpu.gpuFamily < 9) return 0;
+    if (!gpu.caps.apple9) return 0;
     const char *mode = getenv("H3_FLASH_BF16_MODE");
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
@@ -3544,8 +3549,7 @@ int h3_gpu_conv3d_dense_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         depth < ekd || height < ekh || width < ekw ||
         (input_channels % 32) != 0)
         return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     uint32_t output_depth = (depth - ekd) / stride_depth + 1;
     uint32_t output_height = (height - ekh) / stride_height + 1;
     uint32_t output_width = (width - ekw) / stride_width + 1;
@@ -3649,8 +3653,7 @@ int h3_gpu_conv3d_thin_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         !kernel_width || !stride_depth || !stride_height || !stride_width ||
         depth < ekd || height < ekh || width < ekw || input_channels > 4)
         return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     uint32_t output_depth = (depth - ekd) / stride_depth + 1;
     uint32_t output_height = (height - ekh) / stride_height + 1;
     uint32_t output_width = (width - ekw) / stride_width + 1;
@@ -3727,8 +3730,7 @@ int h3_gpu_conv3d_sandwich_bf16(
     if (!b || !c || !t || !h || !w || !c_out || !kt || !kh || !kw ||
         !bias || groups != 1)
         return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     const uint32_t tp = t + 2 * pt, hp = h + 2 * ph, wp = w + 2 * pw;
     if (tp < kt || hp < kh || wp < kw) return 0;
     const uint32_t ot = tp - kt + 1, oh = hp - kh + 1, ow = wp - kw + 1;
@@ -3849,8 +3851,7 @@ int h3_gpu_conv3d_depthwise_bf16(
                       uint32_t w, uint32_t kt, uint32_t pt) {
     H3GPU *gpu = GPU(opaque);
     if (!b || !c || !t || !h || !w || !kt || !bias) return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     if ((uint64_t)t + 2 * (uint64_t)pt < kt) return 0;
     const size_t in_n = (size_t)b * c * t * h * w;
     const size_t wt_n = (size_t)c * kt;  // OIDHW [c][1][kt][1][1]
@@ -3972,8 +3973,7 @@ int h3_gpu_conv_transpose1d_gather_f32(
             2 * (uint64_t)padding ||
         (input_channels % 4) || (output_channels % 8))
         return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     uint32_t output_length = (uint32_t)((uint64_t)(length - 1) * stride +
                                         kernel - 2 * padding);
     size_t input_count = (size_t)batch * length * input_channels;
@@ -4062,8 +4062,7 @@ int h3_gpu_conv1d_thin_f32(
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t padding, uint32_t dilation) {
     H3GPU *gpu = GPU(opaque);
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
     if (!batch || !length || !input_channels || !output_channels ||
         !kernel || !dilation || dilation != 1 ||
         (uint64_t)length + 2 * (uint64_t)padding <

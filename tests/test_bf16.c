@@ -1717,11 +1717,12 @@ int main(int argc, char **argv) {
     // dtype and all linears ride the naive kernel, so the MMA counter
     // must not advance either. (Delta, not absolute: the run's
     // earlier tests dispatch their own kernels.)
-    const int family = h3_gpu_family(test.gpu);
+    h3_gpu_caps caps;
+    h3_gpu_get_caps(test.gpu, &caps);
     require(stats.mps_linear_dispatches ==
                 setup_stats.mps_linear_dispatches,
             "MPSGraph linear dispatches must not occur (K7 inc 10)");
-    if (family >= 7 && family <= 9) {
+    if (caps.apple7 && !caps.apple10) {
         require(stats.mma_linear_dispatches ==
                     setup_stats.mma_linear_dispatches + 10,
                 "BF16 block linears did not ride the universal MMA path");
