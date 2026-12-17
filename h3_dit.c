@@ -273,13 +273,9 @@ static void fail(char *error, size_t error_size, const char *format, ...) {
 }
 
 static unsigned command_block_interval(const h3_dit *dit) {
-    const char *value = getenv("H3_DIT_COMMAND_BLOCKS");
-    if (value && *value) {
-        char *end = NULL;
-        long parsed = strtol(value, &end, 10);
-        return end != value && !*end && parsed >= 0 &&
-               parsed <= H3_DIT_BLOCKS ? (unsigned)parsed : 0;
-    }
+    int32_t value = h3_dev_get()->dev_dit_command_blocks;
+    if (value >= 0)
+        return value <= (int32_t)H3_DIT_BLOCKS ? (unsigned)value : 0;
     if (h3_gpu_has_tensor_ops(dit->gpu))
         return dit->active_block_count * 3 / 5;
     return dit->active_block_count == H3_DIT_BLOCKS ? 30u : 0u;
@@ -326,7 +322,7 @@ static int run_sdpa_flash(h3_dit *dit, h3_gpu_tensor *output,
     h3_gpu_caps caps;
     h3_gpu_get_caps(dit->gpu, &caps);
     const int native_bf16 = caps.apple9 &&
-                            getenv("H3_FLASH_BF16_EMULATE") == NULL;
+                            !h3_dev_get()->dev_flash_bf16_emulate;
     const int flash = dit->use_f16_dit
         ? h3_gpu_sdpa_flash_f16(dit->gpu, output, query, key, value,
                                 sequence, heads, HEAD_DIM, scale,
@@ -472,13 +468,14 @@ static int configure_token_reduction(h3_dit *dit, int requested,
                                      char *error, size_t error_size) {
     if (!requested) return 1;
     unsigned begin = 4, end = 30;
-    const char *range = getenv("H3_TOKEN_REDUCTION_BLOCKS");
+    const h3_dev_flags *dev = h3_dev_get();
+    const char *range = dev->dev_token_reduction_blocks;
     if (range && *range) {
         char *middle = NULL;
         unsigned long parsed_begin = strtoul(range, &middle, 10);
         if (middle == range || *middle != ':') {
             fail(error, error_size,
-                 "H3_TOKEN_REDUCTION_BLOCKS must be BEGIN:END");
+                 "dev-token-reduction-blocks must be BEGIN:END");
             return 0;
         }
         char *tail = NULL;
@@ -496,7 +493,7 @@ static int configure_token_reduction(h3_dit *dit, int requested,
      * noisy samples form. Restore earlier once fine detail starts resolving. */
     unsigned early_steps = end < 40 ? 10 : 0;
     unsigned early_end = end < 40 ? 40 : end;
-    const char *early = getenv("H3_TOKEN_REDUCTION_EARLY");
+    const char *early = dev->dev_token_reduction_early;
     if (early && *early) {
         if (!strcmp(early, "0")) {
             early_steps = 0;
@@ -506,7 +503,7 @@ static int configure_token_reduction(h3_dit *dit, int requested,
             unsigned long parsed_steps = strtoul(early, &middle, 10);
             if (middle == early || *middle != ':') {
                 fail(error, error_size,
-                     "H3_TOKEN_REDUCTION_EARLY must be STEPS:END");
+                     "dev-token-reduction-early must be STEPS:END");
                 return 0;
             }
             char *tail = NULL;
@@ -524,14 +521,12 @@ static int configure_token_reduction(h3_dit *dit, int requested,
         }
     }
     float scale = 1.0f;
-    const char *scale_text = getenv("H3_TOKEN_REDUCTION_SCALE");
-    if (scale_text && *scale_text) {
-        char *tail = NULL;
-        scale = strtof(scale_text, &tail);
-        if (tail == scale_text || *tail || !isfinite(scale) ||
-            scale < 0.0f || scale > 2.0f) {
+    float scale_value = dev->dev_token_reduction_scale;
+    if (scale_value != -1.0f) {
+        scale = scale_value;
+        if (!isfinite(scale) || scale < 0.0f || scale > 2.0f) {
             fail(error, error_size,
-                 "H3_TOKEN_REDUCTION_SCALE must be in [0, 2]");
+                 "dev-token-reduction-scale must be in [0, 2]");
             return 0;
         }
     }
@@ -1505,7 +1500,7 @@ static unsigned next_active_block(const h3_dit *dit, unsigned current) {
 }
 
 static void configure_gate_ranked_blocks(h3_dit *dit) {
-    const char *policy = getenv("H3_DIT_LAYER_POLICY");
+    const char *policy = h3_dev_get()->dev_dit_layer_policy;
     if ((policy && !strcmp(policy, "uniform")) ||
         dit->active_block_count == H3_DIT_BLOCKS) return;
     typedef struct { unsigned block; double score; } block_score;
@@ -1663,11 +1658,12 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
     size_t video = dit->video_rows;
     size_t audio_total = dit->audio_total_rows;
     size_t video_total = dit->video_total_rows;
-    dit->activation_aliases = !getenv("H3_DISABLE_DIT_ACTIVATION_ALIAS");
+    const h3_dev_flags *dev = h3_dev_get();
+    dit->activation_aliases = !dev->dev_disable_dit_activation_alias;
     dit->fused_patch_projection =
-        !getenv("H3_DISABLE_FUSED_PATCH_CAST") && !getenv("H3_SCALAR_PATCH");
+        !dev->dev_disable_fused_patch_cast && !dev->dev_scalar_patch;
     dit->fused_patch_pack = dit->fused_patch_projection &&
-        !getenv("H3_DISABLE_FUSED_PATCH_PACK");
+        !dev->dev_disable_fused_patch_pack;
     h3_gpu_dtype dtype = dit->use_f16_dit ? H3_GPU_F16 : H3_GPU_BF16;
 #define DTYPE(field, elements) dit->field = h3_gpu_tensor_new(dit->gpu, (elements), dtype)
 #define BF16(field, elements)  dit->field = h3_gpu_tensor_new(dit->gpu, (elements), H3_GPU_BF16)
@@ -1742,7 +1738,7 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
              h3_gpu_error(dit->gpu));
         return 0;
     }
-    if (getenv("H3_DISABLE_FUSED_FINAL_SLICE")) {
+    if (h3_dev_get()->dev_disable_fused_final_slice) {
         dit->final_audio_input = h3_gpu_tensor_new(
             dit->gpu, audio * HIDDEN, H3_GPU_BF16);
         dit->final_video_input = h3_gpu_tensor_new(
@@ -1754,8 +1750,8 @@ static int allocate_activations(h3_dit *dit, char *error, size_t error_size) {
             return 0;
         }
     }
-    if (!dit->bf16_final || getenv("H3_DISABLE_FUSED_FINAL_HEAD") ||
-        getenv("H3_DISABLE_FUSED_FINAL_SLICE")) {
+    if (!dit->bf16_final || h3_dev_get()->dev_disable_fused_final_head ||
+        h3_dev_get()->dev_disable_fused_final_slice) {
         dit->final_audio_norm = h3_gpu_tensor_new(
             dit->gpu, audio * HIDDEN, H3_GPU_BF16);
         dit->final_video_norm = h3_gpu_tensor_new(
@@ -2153,7 +2149,7 @@ static int refresh_sparse_pass(h3_dit *dit, char *error, size_t error_size) {
     case H3_SPARSE_VEDA: {
         h3_veda_gpu_pass_free(dit->veda);
         dit->veda = NULL;
-        if (getenv("H3_DISABLE_VEDA"))
+        if (h3_dev_get()->dev_disable_veda)
             return 1;
         dit->veda = h3_veda_gpu_pass_create(dit->gpu, dit->predictor,
                                             dit->layout, dit->ved_sparsity,
@@ -2179,7 +2175,7 @@ static int refresh_sparse_pass(h3_dit *dit, char *error, size_t error_size) {
     case H3_SPARSE_SOL: {
         h3_sol_gpu_pass_free(dit->sol);
         dit->sol = NULL;
-        if (getenv("H3_DISABLE_SOL"))
+        if (h3_dev_get()->dev_disable_sol)
             return 1;
         /* Below the gate the routing has little to route: short sequences
          * stay dense, as the sol-min-tokens config item decides. */
@@ -2331,7 +2327,7 @@ static void lup_free_dit(h3_dit *dit, int keep_core) {
  * for one-load dense comparisons. */
 static int prepare_veda(h3_dit *dit, const h3_config *config,
                         char *error, size_t error_size) {
-    if (config->sparse != H3_SPARSE_VEDA || getenv("H3_DISABLE_VEDA"))
+    if (config->sparse != H3_SPARSE_VEDA || h3_dev_get()->dev_disable_veda)
         return 1;
     if (dit->token_reduction) {
         fail(error, error_size,
@@ -2397,7 +2393,7 @@ static int prepare_veda(h3_dit *dit, const h3_config *config,
 
 static int prepare_sol(h3_dit *dit, const h3_config *config,
                        char *error, size_t error_size) {
-    if (config->sparse != H3_SPARSE_SOL || getenv("H3_DISABLE_SOL"))
+    if (config->sparse != H3_SPARSE_SOL || h3_dev_get()->dev_disable_sol)
         return 1;
     if (dit->token_reduction) {
         fail(error, error_size,
@@ -2485,12 +2481,12 @@ h3_dit *h3_dit_load(h3_config *config,
         fail(error, error_size, "out of memory creating DiT model");
         return NULL;
     }
-    dit->fused_mlp = getenv("H3_DISABLE_FUSED_MLP") == NULL;
+    dit->fused_mlp = !h3_dev_get()->dev_disable_fused_mlp;
     /* The released final heads are F32, but their inputs are already BF16.
      * Converting these small weights once selects the Iris-derived tiled
      * linear and eliminates two full-width casts plus the scalar F32 kernel.
      * Keep the old path available for close-reference diagnosis. */
-    dit->bf16_final = getenv("H3_DIT_F32_FINAL") == NULL;
+    dit->bf16_final = !h3_dev_get()->dev_dit_f32_final;
     dit->core_reuse = config->core_reuse;
     dit->ssd_streaming = config->ssd_streaming;
     dit->spatial_rope_scale = spatial_rope_scale;
@@ -2545,11 +2541,11 @@ h3_dit *h3_dit_load(h3_config *config,
     dit->use_int8_vector_qkv_rms = config->use_int8_vector_qkv_rms;
     dit->use_int8_head_major_attention_out = config->use_int8_head_major_attention_out;
     dit->keep_bf16_attention_out = dit->int8_attention_out &&
-        (getenv("H3_INT8_KEEP_BF16_ATTENTION_OUT") ||
-         getenv("H3_BENCH_INT8_ATTENTION_OUT_AB"));
+        (h3_dev_get()->dev_int8_keep_bf16_attention_out ||
+         h3_dev_get()->dev_bench_int8_attention_out_ab);
     dit->keep_bf16_qkv = dit->int8_qkv &&
-        (getenv("H3_INT8_KEEP_BF16_QKV") ||
-         getenv("H3_BENCH_INT8_QKV_AB"));
+        (h3_dev_get()->dev_int8_keep_bf16_qkv ||
+         h3_dev_get()->dev_bench_int8_qkv_ab);
     /* Before the weights load, so a bad predictor path fails fast. */
     dit->sparse_method = config->sparse;
     if (!prepare_veda(dit, config, error, error_size)) goto failed;
@@ -2571,9 +2567,9 @@ h3_dit *h3_dit_load(h3_config *config,
         dit->loras[0] = NULL;
     }
     dit->keep_bf16_mlp = dit->int8_mlp &&
-        (getenv("H3_INT8_KEEP_BF16_MLP") ||
-         getenv("H3_BENCH_INT8_MLP_AB") ||
-         getenv("H3_INT8_MLP_STAGE"));
+        (h3_dev_get()->dev_int8_keep_bf16_mlp ||
+         h3_dev_get()->dev_bench_int8_mlp_ab ||
+         h3_dev_get()->dev_int8_mlp_stage != NULL);
     h3_gpu_profile_set_label(dit->gpu, "H3 DiT");
     report(progress, progress_opaque, "refine text", 0, 1);
     if (!refine_text(dit, text, error, error_size)) goto failed;
@@ -2825,8 +2821,8 @@ static int run_block(h3_dit *dit, unsigned index, int step,
      * head-major fast path assumes the fused SDPA's layout, so it stays
      * off with Veda on. Sol-Attn reads and writes the packed order too,
      * and only once its dense-start schedule says so. */
-    int veda_attention = dit->veda != NULL && !getenv("H3_DISABLE_VEDA");
-    int sol_attention = dit->sol != NULL && !getenv("H3_DISABLE_SOL") &&
+    int veda_attention = dit->veda != NULL && !h3_dev_get()->dev_disable_veda;
+    int sol_attention = dit->sol != NULL && !h3_dev_get()->dev_disable_sol &&
         h3_sol_applies_to_step(step, h3_dit_schedule_steps(dit->schedule),
                                dit->sol_start_fraction);
     int head_major_attention_output = int8_attention_output &&
@@ -2884,7 +2880,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     }
     int fused_int8_mlp_input = dit->int8_mlp &&
         dit->use_int8_fused_inputs &&
-        !getenv("H3_INT8_MLP_STAGE");
+        h3_dev_get()->dev_int8_mlp_stage == NULL;
     if (fused_int8_mlp_input) {
         uint32_t padded_rows = (rows + 127u) & ~127u;
         OP(h3_gpu_gate_adaln_quantize_int8(
@@ -2893,7 +2889,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             dit->attention_output, weight->norm2, modulation, modulation,
             row_map, rows, padded_rows, HIDDEN, SLOTS, 2, 3, 4, 1e-5f),
            "DiT fused attention gate, MLP AdaLN and int8 quantization");
-    } else if (!getenv("H3_DISABLE_FUSED_GATE_ADALN")) {
+    } else if (!h3_dev_get()->dev_disable_fused_gate_adaln) {
         OP(h3_gpu_gate_adaln_bf16(
             dit->gpu, dit->hidden, dit->mod_mlp, dit->hidden,
             dit->attention_output, weight->norm2, modulation, modulation,
@@ -2923,7 +2919,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             dit->use_int8_fc1_known_k, dit->use_int8_row_fc2,
             fused_int8_mlp_input),
            "DiT int8 fused MLP");
-    } else if (dit->nax_mlp && !getenv("H3_DISABLE_NAX_MLP")) {
+    } else if (dit->nax_mlp && !h3_dev_get()->dev_disable_nax_mlp) {
         OP(h3_gpu_mlp_nax_bf16(dit->gpu, mlp_output, dit->activated,
             dit->mod_mlp, weight->fc1, weight->fc2, rows, HIDDEN, FFN,
             HIDDEN), "DiT NAX fused MLP");
@@ -3117,7 +3113,7 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             if (use_token_reduction &&
                 block == dit->token_reduction_begin) {
                 fused_token_adaln = dit->block_active[block] &&
-                    !getenv("H3_DISABLE_FUSED_TOKEN_POOL_ADALN");
+                    !h3_dev_get()->dev_disable_fused_token_pool_adaln;
                 if (fused_token_adaln) {
                     if (!enter_token_reduction_adaln(
                             dit, block, step, error, error_size)) return 0;
@@ -3127,7 +3123,7 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             }
             if (use_token_reduction && block == token_reduction_end) {
                 fused_token_adaln = dit->block_active[block] &&
-                    !getenv("H3_DISABLE_FUSED_TOKEN_ADALN");
+                    !h3_dev_get()->dev_disable_fused_token_adaln;
                 if (fused_token_adaln) {
                     if (!leave_token_reduction_adaln(
                             dit, block, step, error, error_size)) return 0;
@@ -3141,7 +3137,7 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 (next_block == dit->token_reduction_begin ||
                  next_block == token_reduction_end);
             int fuse_next_attention =
-                !getenv("H3_DISABLE_FUSED_CROSS_BLOCK_ADALN") &&
+                !h3_dev_get()->dev_disable_fused_cross_block_adaln &&
                 next_block < H3_DIT_BLOCKS &&
                 dit->block_active[next_block] && !next_is_token_boundary;
             h3_dit_block streamed_weight;
@@ -3246,8 +3242,8 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
     dit->core_forward_count++;
     const h3_gpu_tensor *final = h3_dit_schedule_final(dit->schedule);
     int fused_final_head = dit->bf16_final &&
-        !getenv("H3_DISABLE_FUSED_FINAL_HEAD") &&
-        !getenv("H3_DISABLE_FUSED_FINAL_SLICE");
+        !h3_dev_get()->dev_disable_fused_final_head &&
+        !h3_dev_get()->dev_disable_fused_final_slice;
     if (fused_final_head) {
         OP(h3_gpu_adaln_linear_bf16(
             dit->gpu, dit->audio_output_bf16, dit->final_audio_inverse,
@@ -3263,7 +3259,7 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             dit->final_video_w, dit->final_video_b, dit->video_rows, HIDDEN,
             VIDEO_PATCH, FINAL_SLOTS, 0, 1, 1e-5f),
            "fused final video AdaLN/head");
-    } else if (getenv("H3_DISABLE_FUSED_FINAL_SLICE")) {
+    } else if (h3_dev_get()->dev_disable_fused_final_slice) {
         OP(h3_gpu_copy(dit->gpu, dit->final_audio_input, 0, dit->hidden,
             (size_t)dit->audio_target_start * HIDDEN,
             (size_t)dit->audio_rows * HIDDEN), "slice final audio");
@@ -3530,12 +3526,8 @@ static int apply_reuse_steps(const h3_config *config, int steps,
 }
 
 static unsigned gpu_sampler_window(void) {
-    const char *value = getenv("H3_GPU_SAMPLER_WINDOW");
-    if (!value || !*value) return 1;
-    char *end = NULL;
-    long parsed = strtol(value, &end, 10);
-    return end != value && !*end && parsed >= 0 && parsed <= H3_MAX_STEPS
-        ? (unsigned)parsed : 1;
+    int32_t value = h3_dev_get()->dev_gpu_sampler_window;
+    return value >= 0 && value <= (int32_t)H3_MAX_STEPS ? (unsigned)value : 1;
 }
 
 /* Re-creates the cheap lup shell on a cached DiT reused after a lup
@@ -3662,7 +3654,7 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     // TODO: Get rid if this, determine a rational approach if
     unsigned window = gpu_sampler_window();
     int disable_command_split = window == 1 &&
-                                getenv("H3_DIT_COMMAND_BLOCKS") == NULL;
+                                h3_dev_get()->dev_dit_command_blocks < 0;
     if (h3_gpu_profile_is_enabled())
         fprintf(stderr, "h3: sampler encode window is %s; internal split "
                 "%s\n", window ? "bounded" : "unbounded",

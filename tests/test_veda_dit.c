@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
     if (!video_dense || !audio_dense || !video_veda || !audio_veda)
         die("out of memory allocating latents");
 
-    setenv("H3_DISABLE_VEDA", "1", 1);
+    config.dev_disable_veda = true;
     if (!h3_dit_denoise(dit, &config, &video_out, &audio_out, NULL, NULL,
                         NULL, NULL, error, sizeof(error)))
         die(error);
@@ -134,7 +134,7 @@ int main(int argc, char **argv) {
         die("cannot read the dense latents");
     h3_gpu_tensor_free(video_out);
     h3_gpu_tensor_free(audio_out);
-    unsetenv("H3_DISABLE_VEDA");
+    config.dev_disable_veda = false;
 
     if (!h3_dit_reset_run(dit, &text, NULL, NULL, error, sizeof(error)))
         die(error);

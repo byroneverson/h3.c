@@ -1,9 +1,10 @@
 /* Sol-Attn sparse attention against dense attention on the real DiT
  * weights: the same render pipeline (h3_dit_load + h3_dit_denoise) twice on
- * one model, toggling H3_DISABLE_SOL between the runs, and the PSNR of the
- * latents as the gate (>= 20 dB; H3_SOL_DIT_MIN_PSNR overrides). Sol needs
- * no predictor, only the weights, and the config lowers the sol-min-tokens
- * gate and the dense-start fraction so this small geometry actually routes.
+ * one model, toggling config.dev_disable_sol between the runs, and the
+ * PSNR of the latents as the gate (>= 20 dB; H3_SOL_DIT_MIN_PSNR
+ * overrides). Sol needs no predictor, only the weights, and the config
+ * lowers the sol-min-tokens gate and the dense-start fraction so this
+ * small geometry actually routes.
  *
  * Usage (from h3c/): ./h3_sol_dit_test [model-root]
  */
@@ -119,7 +120,7 @@ int main(int argc, char **argv) {
     if (!video_dense || !audio_dense || !video_sol || !audio_sol)
         die("out of memory allocating latents");
 
-    setenv("H3_DISABLE_SOL", "1", 1);
+    config.dev_disable_sol = true;
     if (!h3_dit_denoise(dit, &config, &video_out, &audio_out, NULL, NULL,
                         NULL, NULL, error, sizeof(error)))
         die(error);
@@ -128,7 +129,7 @@ int main(int argc, char **argv) {
         die("cannot read the dense latents");
     h3_gpu_tensor_free(video_out);
     h3_gpu_tensor_free(audio_out);
-    unsetenv("H3_DISABLE_SOL");
+    config.dev_disable_sol = false;
 
     if (!h3_dit_reset_run(dit, &text, NULL, NULL, error, sizeof(error)))
         die(error);
