@@ -723,6 +723,13 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_conv1d_m64n128_f32"];
             [names addObject:@"h3_conv1d_m128n64_f32"];
             [names addObject:@"h3_conv1d_m256n32_f32"];
+            // K7 inc 22: small-threadgroup tiles (MPSGraph-structured —
+            // one 32x32 output tile per 1-simdgroup threadgroup). See
+            // gemm-probe/mps-conv1d-structure.txt.
+            [names addObject:@"h3_conv1d_m32n32_f32"];
+            [names addObject:@"h3_conv1d_m32n64_f32"];
+            [names addObject:@"h3_conv1d_m64n32_f32"];
+            [names addObject:@"h3_conv1d_m64n64_f32"];
         }
         if (family >= 7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -3799,7 +3806,17 @@ int h3_gpu_conv1d_dense_f32(
     int force_tile = env_tile ? atoi(env_tile) : 0;
     const char *tile_name;
     uint32_t tile_m, tile_n;
-    if (force_tile == 32) {
+    char forced_name[40];
+    if (force_tile >= 1000) {
+        // K7 inc 22: explicit TileMxTileN (code = TileM*100 + TileN,
+        // e.g. 3232 -> m32n32, 6464 -> m64n64) for the small-threadgroup
+        // MPS-emulation sweep (gemm-probe/mps-conv1d-structure.txt).
+        tile_m = (uint32_t)(force_tile / 100);
+        tile_n = (uint32_t)(force_tile % 100);
+        snprintf(forced_name, sizeof(forced_name), "h3_conv1d_m%un%u_f32",
+                 tile_m, tile_n);
+        tile_name = forced_name;
+    } else if (force_tile == 32) {
         tile_name = "h3_conv1d_m32n256_f32"; tile_m = 32; tile_n = 256;
     } else if (force_tile == 64) {
         tile_name = "h3_conv1d_m64n128_f32"; tile_m = 64; tile_n = 128;
@@ -3814,6 +3831,15 @@ int h3_gpu_conv1d_dense_f32(
     NSString *tile = [NSString stringWithUTF8String:tile_name];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
     if (!pipeline) return 0;
+    // Threadgroup size = 32 * rowgroups * SGN, mirroring the shader's
+    // simdgroup decomposition: FM = TileM<32 ? TileM/8 : 4, rowgroups =
+    // TileM/(FM*8), SGN = TileN/32. The inc-21 tiles all land on 256
+    // (8 simdgroups); the inc-22 MPS-emulation m32n32 lands on 32 (one
+    // simdgroup per 32x32 output tile, MPS's exact structure).
+    const uint32_t fm = tile_m < 32 ? tile_m / 8 : 4;
+    const uint32_t rowgroups = tile_m / (fm * 8);
+    const uint32_t sgn = tile_n / 32;
+    const uint32_t threads = 32 * rowgroups * sgn;
     conv1d_dense_args args = {
         batch, length, output_length, input_channels, output_channels,
         kernel, padding, dilation, bias ? 1u : 0u
@@ -3822,7 +3848,7 @@ int h3_gpu_conv1d_dense_f32(
     return h3_gpu_dispatch_threadgroups(gpu, tile,
         MTLSizeMake((uint32_t)((rows + tile_m - 1) / tile_m),
                     (output_channels + tile_n - 1) / tile_n, 1),
-        MTLSizeMake(256, 1, 1),
+        MTLSizeMake(threads, 1, 1),
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];

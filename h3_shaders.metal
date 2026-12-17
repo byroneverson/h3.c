@@ -5512,6 +5512,20 @@ H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m128n64_f32, 128, 64)
 // Narrow-N tile for tiny c_out (same rationale as inc-18's conv3d
 // m256n32: the n128 tile wastes >=75% of the MMA work at c_out <= 32).
 H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m256n32_f32, 256, 32)
+// K7 inc 22: small-threadgroup tiles emulating MPSGraph's compiled conv
+// structure (captured 2026-12-16 via dispatch hooks — see
+// gemm-probe/mps-conv1d-structure.txt). MPS runs each 32x32 output tile
+// as its OWN 32-thread (1-simdgroup) threadgroup with a huge grid, rather
+// than packing eight 32x32 sub-tiles into one 256-thread group like the
+// tiles above. Per-simdgroup work is identical (32 acc/thread, no
+// threadgroup memory); the difference is scheduling granularity — 8x more
+// independent threadgroups for the scheduler to co-reside and hide the
+// gather latency. m32n32 is the exact MPS shape (SGN=1, rowgroups=1,
+// 32 threads); the m32n64/m64n32/m64n64 variants sweep 2-4 simdgroups.
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m32n32_f32, 32, 32)
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m32n64_f32, 32, 64)
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m64n32_f32, 64, 32)
+H3_CONV1D_TILE_KERNEL_F32(h3_conv1d_m64n64_f32, 64, 64)
 #endif /* H3_GPU_FAMILY 7..9 (conv1d dense MMA) */
 
 struct conv1d_pack_gemm_args {
