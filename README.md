@@ -415,8 +415,8 @@ step counts warn but run. It cannot be combined with `"token-reduction"`;
 the latent upscaler is supported — the Veda pass is rebuilt for the hi-res
 layout at the lup transition (using the nearest tile plan the predictor was
 trained for, which the render logs). `H3_DISABLE_VEDA=1` turns it
-off per process (handy for A/B renders); `H3_VEDA_SPARSITY` and
-`H3_VEDA_REFERENCE_SPARSITY` override the config. In the interactive session,
+off per process (handy for A/B renders; the config keys above still
+describe the render). In the interactive session,
 use `!sparse veda` and `!veda-sparsity 0.9`.
 
 **Sol-Attn** (`"sparse": "sol"`) is the training-free method (arXiv 2607.24027):

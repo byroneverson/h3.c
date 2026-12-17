@@ -2325,10 +2325,9 @@ static void lup_free_dit(h3_dit *dit, int keep_core) {
 /* Veda sparse attention turns on with the "sparse" config key set to
  * "veda"; the predictor bundle is "veda-predictor" (defaulting to the
  * released bundle under the model directory), with "veda-sparsity" (0.9)
- * and "veda-reference-sparsity" (0) beside it. H3_DISABLE_VEDA turns it
- * off again and H3_VEDA_PREDICTOR / H3_VEDA_SPARSITY /
- * H3_VEDA_REFERENCE_SPARSITY override the config, which the studio Env
- * field can set per render for A/B runs. */
+ * and "veda-reference-sparsity" (0) beside it. The config keys are the
+ * single source of truth; H3_DISABLE_VEDA remains as a runtime A/B kill
+ * for one-load dense comparisons. */
 static int prepare_veda(h3_dit *dit, const h3_config *config,
                         char *error, size_t error_size) {
     if (config->sparse != H3_SPARSE_VEDA || getenv("H3_DISABLE_VEDA"))
@@ -2339,9 +2338,8 @@ static int prepare_veda(h3_dit *dit, const h3_config *config,
         return 0;
     }
     char derived[1024];
-    const char *path = getenv("H3_VEDA_PREDICTOR");
-    if ((!path || !*path) && config->veda_predictor &&
-        *config->veda_predictor)
+    const char *path = NULL;
+    if (config->veda_predictor && *config->veda_predictor)
         path = config->veda_predictor;
     if ((!path || !*path) && config->model_dir) {
         snprintf(derived, sizeof(derived), "%s/%s", config->model_dir,
@@ -2367,31 +2365,22 @@ static int prepare_veda(h3_dit *dit, const h3_config *config,
     }
     double sparsity = config->veda_sparsity > 0.0f ?
         config->veda_sparsity : H3_VEDA_DEFAULT_SPARSITY;
-    const char *text = getenv("H3_VEDA_SPARSITY");
-    if (text && *text) {
-        char *end = NULL;
-        sparsity = strtod(text, &end);
-        if (!end || *end || !(sparsity > 0.0) || sparsity > 0.99) {
-            fail(error, error_size, "H3_VEDA_SPARSITY must be in (0, 0.99]");
-            h3_veda_free(predictor);
-            return 0;
-        }
+    /* Range-checked here as well as in h3_valid_config: a direct
+     * h3_dit_load caller bypasses the config validation. */
+    if (!(sparsity > 0.0) || sparsity > 0.99) {
+        fail(error, error_size, "veda-sparsity must be in (0, 0.99]");
+        h3_veda_free(predictor);
+        return 0;
     }
     double reference_sparsity = config->veda_reference_sparsity > 0.0f ?
         (double)config->veda_reference_sparsity : 0.0;
-    text = getenv("H3_VEDA_REFERENCE_SPARSITY");
-    if (text && *text) {
-        char *end = NULL;
-        reference_sparsity = strtod(text, &end);
-        if (!end || *end || !(reference_sparsity >= 0.0) ||
-            reference_sparsity > 0.99) {
-            fail(error, error_size,
-                 "H3_VEDA_REFERENCE_SPARSITY must be in [0, 0.99]");
-            h3_veda_free(predictor);
-            return 0;
-        }
+    if (!(reference_sparsity >= 0.0) || reference_sparsity > 0.99) {
+        fail(error, error_size,
+             "veda-reference-sparsity must be in [0, 0.99]");
+        h3_veda_free(predictor);
+        return 0;
     }
-    /* Params resolved once (config + env overrides); refresh builds the
+    /* Params resolved once from the config; refresh builds the
      * pass for the current layout and re-builds it at every lup transition
      * and lo-res restore. */
     dit->ved_sparsity = (float)sparsity;

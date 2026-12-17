@@ -2,8 +2,9 @@
  * the same render pipeline (h3_dit_load + h3_dit_denoise) twice on one
  * model, toggling H3_DISABLE_VEDA between the runs, and the PSNR of the
  * latents as the gate (>= 23 dB, the level Spark/mmh3 report Veda holds at
- * 90% sparsity; H3_VEDA_DIT_MIN_PSNR overrides). The predictor comes from
- * H3_VEDA_PREDICTOR, which the DiT load reads to build the Veda pass; a
+ * 90% sparsity; H3_VEDA_DIT_MIN_PSNR overrides). The predictor path goes
+ * in through the config veda_predictor field, which the DiT load reads to
+ * build the Veda pass; a
  * small text-only geometry keeps the run cheap once the weights are
  * resident.
  *
@@ -77,8 +78,6 @@ int main(int argc, char **argv) {
         snprintf(predictor, sizeof(predictor), "%s/%s", model_root,
                  H3_VEDA_DEFAULT_PREDICTOR);
     }
-    setenv("H3_VEDA_PREDICTOR", predictor, 1);
-
     char weights[1024];
     snprintf(weights, sizeof(weights), "%s/FL2VA/transformer", model_root);
     h3_text_embedding text = {
@@ -109,6 +108,7 @@ int main(int argc, char **argv) {
     config.core_reuse = 1;
     config.token_reduction = false;
     config.sparse = H3_SPARSE_VEDA;
+    config.veda_predictor = predictor; /* non-owning; lives in main */
     config.preview_mode = H3_PREVIEW_RAW;
 
     h3_dit *dit = h3_dit_load(&config, weights, "h3_shaders.metal", &text,
