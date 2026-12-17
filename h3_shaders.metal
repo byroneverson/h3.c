@@ -5266,6 +5266,131 @@ kernel void h3_conv1d_direct_f32(
     }
 }
 
+/* K7 inc 23: native f32 conv1d specializations for the audio VAE's
+ * extreme-geometry tails — the shapes the dense/direct kernels decline
+ * and where MPSGraph's implicit GEMM leaves most of its 32x32 tile
+ * empty (measured 135.9 GB/s on ENC-in and 40.3 GB/s on DEC-post vs a
+ * ~400 GB/s ceiling). Both read the PyTorch OIK weight
+ * [c_out][c_in][k] directly — the weights are tiny, no repack — and run
+ * stride 1 on families 7-9.
+ *
+ * h3_conv1d_cin1_f32 — c_in == 1 (encoder initial conv 1->64 k7).
+ * Output-write bound: every output reads one tap window of the single
+ * input channel. One thread owns NC=4 consecutive positions x V=4
+ * output channels (a float4 store); the tap gather is branchless
+ * (clamped index x 0/1 mask, the inc-20 lesson) and the weight scalars
+ * are L2-resident and reused across the NC positions.
+ * Gates: c_in == 1, dilation == 1, c_out % 4 == 0.
+ *
+ * h3_conv1d_cout1_f32 — c_out == 1 (decoder output conv 8->1 k7).
+ * Input-read bound reduction: each output sums k*c_in inputs over a
+ * sliding window. A threadgroup stages a TILE=256-position input tile
+ * (halo included) in threadgroup memory with a +1 column stride (bank
+ * conflict free) and a branchless clamped load, then one thread per
+ * position reduces the window; the weights broadcast from L2 and the
+ * writes are contiguous (c_out=1). A no-threadgroup direct-read variant
+ * was measured and lost badly (20.3 GB/s vs 53.7 — the stride-8 gathers
+ * do not coalesce and L2 does not absorb them), so the tile stays.
+ * Gates: c_out == 1, c_in <= 8, k <= 16, dilation == 1. */
+kernel void h3_conv1d_cin1_f32(
+    device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant conv1d_direct_args &args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const uint NC = 4;
+    const uint V = 4;
+    const uint o_blocks = args.c_out / V;
+    const uint l_chunks = (args.out_length + NC - 1) / NC;
+    if (gid >= args.total) return;
+    const uint oblk = gid % o_blocks;
+    const uint rest = gid / o_blocks;
+    const uint l0 = (rest % l_chunks) * NC;
+    const uint b = rest / l_chunks;
+    const uint o0 = oblk * V;
+    const int len = (int)args.length;
+
+    float acc[NC][V];
+    #pragma unroll
+    for (uint n = 0; n < NC; n++)
+        #pragma unroll
+        for (uint j = 0; j < V; j++)
+            acc[n][j] = args.has_bias ? bias[o0 + j] : 0.0f;
+
+    device const float *in_b = input + (size_t)b * args.length;
+    for (uint t = 0; t < args.ksize; t++) {
+        float wv[V];
+        #pragma unroll
+        for (uint j = 0; j < V; j++)
+            wv[j] = weight[(size_t)(o0 + j) * args.ksize + t];
+        #pragma unroll
+        for (uint n = 0; n < NC; n++) {
+            const int li = (int)l0 + (int)n - (int)args.padding +
+                           (int)t * (int)args.dilation;
+            const int safe = min(max(li, 0), len - 1);
+            const float x =
+                in_b[safe] * (float)((li >= 0) & (li < len));
+            #pragma unroll
+            for (uint j = 0; j < V; j++)
+                acc[n][j] = fma(x, wv[j], acc[n][j]);
+        }
+    }
+
+    device float4 *out4 = reinterpret_cast<device float4 *>(output);
+    const uint row4 = args.c_out / 4;
+    #pragma unroll
+    for (uint n = 0; n < NC; n++) {
+        const uint l = l0 + n;
+        if (l >= args.out_length) break;
+        out4[((size_t)b * args.out_length + l) * row4 + oblk] =
+            float4(acc[n][0], acc[n][1], acc[n][2], acc[n][3]);
+    }
+}
+
+kernel void h3_conv1d_cout1_f32(
+    device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant conv1d_direct_args &args [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint2 tgid [[threadgroup_position_in_grid]]) {
+    const uint TILE = 256;
+    const uint STRIDE = 9;  // c_in <= 8 gated; +1 pad column
+    const uint TP = TILE + args.ksize - 1;  // tile positions, dilation 1
+    threadgroup float tile[272 * 9];
+    const uint b = tgid.y;
+    const uint l0 = tgid.x * TILE;
+
+    // Cooperative coalesced tile load: tile[m][i] = input[b][l0-padding+m][i].
+    // Branchless (clamped index x 0/1 mask): the ternary-around-load form
+    // compiles to a branch per element (the inc-20 lesson).
+    for (uint idx = tid; idx < TP * args.c_in; idx += 256) {
+        const uint m = idx / args.c_in;
+        const uint i = idx % args.c_in;
+        const int li = (int)l0 - (int)args.padding + (int)m;
+        const int safe = min(max(li, 0), (int)args.length - 1);
+        tile[m * STRIDE + i] =
+            input[(size_t)b * args.length * args.c_in +
+                  (size_t)safe * args.c_in + i] *
+            (float)((li >= 0) & (li < (int)args.length));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint l = l0 + tid;
+    if (l < args.out_length) {
+        float acc = args.has_bias ? bias[0] : 0.0f;
+        for (uint t = 0; t < args.ksize; t++) {
+            const uint m = tid + t;
+            for (uint i = 0; i < args.c_in; i++)
+                acc = fma(tile[m * STRIDE + i],
+                          weight[(size_t)i * args.ksize + t], acc);
+        }
+        output[(size_t)b * args.out_length + l] = acc;
+    }
+}
+
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
 // K7 inc 21: MMA implicit-GEMM f32 dense conv1d (the audio VAE's
 // residual/encoder surface — the shapes where the graph runs

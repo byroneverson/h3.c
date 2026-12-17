@@ -381,6 +381,31 @@ int h3_gpu_conv1d_direct_f32(
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t padding, uint32_t dilation);
 
+// K7 inc 23: native f32 conv1d for the audio VAE's extreme-geometry
+// tails (stride 1, dilation 1): c_in == 1 (encoder initial 1->64) and
+// c_out == 1 (decoder output 8->1). Same contract as h3_gpu_conv1d
+// (output length length + 2*padding - (kernel-1), cross-correlation
+// taps, bias optional); the weight is the plain PyTorch OIK
+// [output_channels][input_channels][kernel] (no repack). Declines
+// c_in != 1 with c_out % 4 != 0, c_out != 1 with c_in > 8 or
+// kernel > 16, and families outside 7-9, so the caller falls back.
+//
+// Measurement (tail_probe, production L=320000 shapes): the c_out==1
+// leg beats MPSGraph 1.10-1.17x consistently and is routed in
+// h3_audio_vae's run_conv. The c_in==1 leg is NOT routed: the graph's
+// warm steady state (0.72-0.92 ms after shader-cache warming) beats the
+// kernel (0.84-1.09 ms) even though the cold first-run graph (1.2-1.56
+// ms) loses to it. Production never rebuilds per generation, so the
+// warm state is what ships.
+int h3_gpu_conv1d_thin_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation);
+
 // K7 inc 20: load-time permute of a Conv1d weight from the PyTorch OIK
 // layout [output_channels][input_channels][kernel] into the packed
 // [kernel][input_channels][output_channels] layout that

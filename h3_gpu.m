@@ -686,6 +686,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 inc 21: load-time OIK -> [c_out][k][c_in] GEMM-B pack
             // for the conv1d dense MMA tiles below (family-agnostic).
             @"h3_conv1d_pack_gemm_f32",
+            // K7 inc 23: native f32 conv1d extreme-geometry tails
+            // (encoder initial 1->64 output-write bound; decoder output
+            // 8->1 input-read bound). Scalar/threadgroup, family-gated
+            // at dispatch like the direct kernel above.
+            @"h3_conv1d_cin1_f32",
+            @"h3_conv1d_cout1_f32",
         ] mutableCopy];
         if (family >= 7 && family <= 9) {
             // Register-streaming simdgroup MMA dense linear for
@@ -3704,6 +3710,90 @@ int h3_gpu_conv1d_direct_f32(
     return h3_gpu_dispatch_threadgroups(gpu,
         @"h3_conv1d_direct_f32",
         MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 23: native f32 conv1d for the audio VAE's extreme-geometry
+// tails (stride 1). c_in == 1 (encoder initial 1->64) rides
+// h3_conv1d_cin1_f32; c_out == 1 (decoder output 8->1) rides
+// h3_conv1d_cout1_f32. These are the shapes the dense/direct kernels
+// decline (their c_in % 4 / c_out % 8 gates) and where MPSGraph's
+// implicit GEMM leaves its tile mostly empty (measured 135.9 / 40.3 GB/s
+// vs a ~400 GB/s ceiling). The OIK weight [c_out][c_in][k] is read
+// directly — the weights are tiny, no repack. Returns 0 for every other
+// shape so the caller falls back to MPSGraph.
+int h3_gpu_conv1d_thin_f32(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation) {
+    H3GPU *gpu = GPU(opaque);
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    if (!batch || !length || !input_channels || !output_channels ||
+        !kernel || !dilation || dilation != 1 ||
+        (uint64_t)length + 2 * (uint64_t)padding <
+            (uint64_t)dilation * (kernel - 1) + 1)
+        return 0;
+    // Only the two extreme tails; everything else declines to the graph.
+    const int cin_tail =
+        (input_channels == 1 && (output_channels % 4) == 0);
+    const int cout_tail = (output_channels == 1 && input_channels <= 8 &&
+                           kernel <= 16);
+    if (!cin_tail && !cout_tail) return 0;
+    uint32_t output_length = (uint32_t)((uint64_t)length +
+                                        2 * (uint64_t)padding -
+                                        (uint64_t)dilation * (kernel - 1));
+    size_t input_count = (size_t)batch * length * input_channels;
+    size_t weight_count = (size_t)output_channels * input_channels * kernel;
+    size_t output_count = (size_t)batch * output_length * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
+                              @"conv1d thin input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
+                              @"conv1d thin weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32,
+                              @"conv1d thin output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_F32, @"conv1d thin bias")))
+        return 0;
+    conv1d_direct_args args = {
+        batch, length, output_length, input_channels, output_channels,
+        kernel, padding, dilation, bias ? 1u : 0u, 0
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    if (cin_tail) {
+        const uint32_t l_chunks = (output_length + 3) / 4;
+        const uint32_t o_blocks = output_channels / 4;
+        uint64_t total64 = (uint64_t)batch * l_chunks * o_blocks;
+        if (!total64 || total64 > UINT32_MAX) return 0;
+        args.total = (uint32_t)total64;
+        uint32_t group_count = (uint32_t)((total64 + 255) / 256);
+        return h3_gpu_dispatch_threadgroups(gpu,
+            @"h3_conv1d_cin1_f32",
+            MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+                [encoder setBytes:&args length:sizeof(args) atIndex:4];
+            });
+    }
+    // cout_tail: one threadgroup per 256-output-position tile, per batch.
+    const uint32_t tiles = (output_length + 255) / 256;
+    if (!tiles) return 0;
+    return h3_gpu_dispatch_threadgroups(gpu,
+        @"h3_conv1d_cout1_f32",
+        MTLSizeMake(tiles, batch, 1), MTLSizeMake(256, 1, 1),
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];

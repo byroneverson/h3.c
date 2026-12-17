@@ -507,11 +507,25 @@ static int run_conv(audio_context *audio, h3_gpu_tensor *output,
                 audio->gpu, output, input, conv->weight, conv->bias, STEREO,
                 length, conv->input_channels, conv->output_channels,
                 conv->kernel, conv->stride, conv->padding);
-    else
-        ok = h3_gpu_conv1d(
+    else {
+        /* K7 inc 23: the decoder output conv (8->1) rides the native
+         * threadgroup-tile kernel, measured 1.10-1.17x over MPSGraph
+         * across warm and cold shader-cache states. Every other
+         * non-transpose shape (residual convs c_out >= 8) is declined
+         * by the thin kernel's gates and falls through to the graph;
+         * the encoder's 1->64 initial conv does not go through
+         * run_conv and stays on the graph on purpose (the thin c_in==1
+         * kernel loses to the graph's warm JIT, 0.84-0.90x). */
+        ok = h3_gpu_conv1d_thin_f32(
             audio->gpu, output, input, conv->weight, conv->bias, STEREO,
-            length, conv->input_channels, conv->output_channels, conv->kernel,
-            conv->padding, conv->dilation);
+            length, conv->input_channels, conv->output_channels,
+            conv->kernel, conv->padding, conv->dilation);
+        if (!ok)
+            ok = h3_gpu_conv1d(
+                audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+                length, conv->input_channels, conv->output_channels,
+                conv->kernel, conv->padding, conv->dilation);
+    }
     return gpu_op(audio, ok, error, error_size,
                   conv->transpose ? "audio_vae conv transposed" :
                                     "audio_vae conv residual");
