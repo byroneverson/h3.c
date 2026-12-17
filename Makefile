@@ -17,7 +17,7 @@ TOBJDIR := $(OBJDIR)/tests
 TESTDIR := $(BUILD)/tests
 
 LIB_C := h3.c h3_cache.c h3_conditioning.c h3_references.c h3_host.c h3_safetensors.c h3_weights.c h3_text_encoder.c \
-	h3_dit_schedule.c h3_dit.c h3_lup.c h3_veda.c h3_sol.c
+	h3_dit_schedule.c h3_dit.c h3_lup.c h3_veda.c h3_sol.c h3_dev.c
 
 LIB_C += h3_video_decoder.c h3_video_encoder.c h3_audio_vae.c h3_ffmpeg.c \
 	h3_terminal.c h3_vision_encoder.c h3_multimodal.c

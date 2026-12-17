@@ -1,4 +1,5 @@
 #include "h3_cache.h"
+#include "h3_dev.h"
 #include "h3_dit.h"
 #include "h3_video_decoder.h"
 
@@ -177,6 +178,15 @@ char *h3_cache_prepared_key(const char *conditioning,
         if (!h3_cache_key_append(&key, "|lup-lora-%zu=%s:%g", index, path,
                                  (double)config->lup_loras[index].strength))
             goto failed;
+    }
+    /* Dev flags key the prepared cache only when at least one is
+     * non-default, so ordinary renders keep their keys stable while a
+     * dev-flag change cannot collide with a cached prepared output. */
+    char *dev_segment = h3_dev_cache_segment();
+    if (dev_segment) {
+        int appended = h3_cache_key_append(&key, "%s", dev_segment);
+        free(dev_segment);
+        if (!appended) goto failed;
     }
     return key.text;
 failed:

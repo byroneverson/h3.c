@@ -1,4 +1,5 @@
 #include "h3_config.h"
+#include "h3_dev.h"
 #include "h3_gpu.h"
 #include "h3_internal.h"
 #include "h3_audio_vae.h"
@@ -655,6 +656,10 @@ h3_result *h3_generate(h3_ctx *ctx,
         return NULL;
     }
     if (!h3_valid_config(ctx, config, on_frame)) return NULL;
+    /* The dev-* config keys replace the H3_* env instruments; applied
+     * per render (idempotent - h3_dit_load and h3_dit_denoise re-apply
+     * for direct callers). */
+    h3_dev_apply(config);
     /* The config "profile" key is the single source of truth for
      * profiling; it replaced the old H3_PROFILE env var. */
     h3_gpu_profile_set_enabled(config->profile);

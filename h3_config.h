@@ -189,6 +189,85 @@ typedef struct {
     bool use_int8_vector_qkv_rms;
     bool use_int8_head_major_attention_out;
 
+    // Development flags (the dev-* JSON keys): replacements for the
+    // H3_* env-var instruments, all defaulting to the old env-unset
+    // behavior. See h3_dev.h — the prefix marks the whole set as
+    // non-production.
+    bool dev_disable_veda;
+    bool dev_disable_sol;
+    bool dev_dit_f32_final;
+    bool dev_disable_fused_mlp;
+    bool dev_disable_dit_activation_alias;
+    bool dev_disable_fused_patch_cast;
+    bool dev_scalar_patch;
+    bool dev_disable_fused_patch_pack;
+    bool dev_disable_fused_final_slice;
+    bool dev_disable_fused_final_head;
+    bool dev_disable_fused_gate_adaln;
+    bool dev_disable_nax_mlp;
+    bool dev_disable_fused_token_pool_adaln;
+    bool dev_disable_fused_token_adaln;
+    bool dev_disable_fused_cross_block_adaln;
+    bool dev_int8_keep_bf16_attention_out;
+    bool dev_int8_keep_bf16_qkv;
+    bool dev_int8_keep_bf16_mlp;
+    bool dev_bench_int8_attention_out_ab;
+    bool dev_bench_int8_qkv_ab;
+    bool dev_bench_int8_mlp_ab;
+    bool dev_flash_bf16_emulate;
+    bool dev_disable_graph_data_cache;
+    bool dev_debug_gpu_memory;
+    bool dev_zero_copy_weights;
+    bool dev_disable_mma_linear;
+    bool dev_disable_nax_linear;
+    bool dev_disable_nax_linear_morton4;
+    bool dev_disable_coop_qkv;
+    bool dev_disable_cached_qkv;
+    bool dev_disable_split_nax_qkv;
+    bool dev_disable_head_major_sdpa;
+    bool dev_disable_sdpa_flash;
+    bool dev_disable_nax_morton;
+    bool dev_disable_nax_morton_fc1;
+    bool dev_disable_nax_morton_fc2;
+    bool dev_disable_nax_morton4;
+    bool dev_disable_nax_morton4_fc1;
+    bool dev_disable_nax_morton4_fc2;
+    bool dev_int8_vector_quant;
+    bool dev_disable_int8_local_scales;
+    bool dev_disable_int8_linear_known;
+    bool dev_disable_int8_group_fc2_threadgroup;
+    bool dev_int8_group_fc2_local128;
+    bool dev_int8_fc1_local;
+    bool dev_disable_fc1_full_k;
+    bool dev_disable_exact_simd_gate_adaln;
+    bool dev_disable_vector_gate_adaln;
+    bool dev_disable_qkv_local_scales;
+    bool dev_disable_qkv_full_k;
+    bool dev_disable_vector_qkv_rope;
+    bool dev_nax_split_rows;
+    bool dev_audio_encoder_trace;
+    bool dev_debug_vision;
+    bool dev_debug_vision_steps;
+    int32_t dev_dit_command_blocks;      // -1: unset
+    int32_t dev_gpu_sampler_window;      // -1: unset
+    int32_t dev_qwen_prefetch;           // -1: unset
+    int32_t dev_qwen_prefetch_depth;     // -1: unset
+    int32_t dev_vae_tile_pixels;         // -1: unset
+    int32_t dev_conv3d_mma_tile;         // -1: unset (read site maps to 0)
+    float dev_token_reduction_scale;     // -1: unset
+    float dev_int8_activation_clip;      // -1: unset
+    const char *dev_token_reduction_blocks;      // NULL: unset
+    const char *dev_token_reduction_early;       // NULL: unset
+    const char *dev_dit_layer_policy;            // NULL: unset
+    const char *dev_flash_bf16_mode;             // NULL: unset
+    const char *dev_flash_f16_mode;              // NULL: unset
+    const char *dev_int8_mlp_stage;              // NULL: unset
+    const char *dev_int8_group_quant_128_cache;  // NULL: unset
+    const char *dev_reuse_mps_command;           // NULL: unset
+    const char *dev_veda_mpp;                    // NULL: unset
+    const char *dev_ffmpeg;                      // NULL: unset
+    const char *dev_ffprobe;                     // NULL: unset
+
     // Utility
     bool profile;
     bool info;
@@ -253,6 +332,80 @@ typedef struct {
     .use_int8_fused_qkv_rope = true, \
     .use_int8_vector_qkv_rms = true, \
     .use_int8_head_major_attention_out = true, \
+    .dev_disable_veda = false, \
+    .dev_disable_sol = false, \
+    .dev_dit_f32_final = false, \
+    .dev_disable_fused_mlp = false, \
+    .dev_disable_dit_activation_alias = false, \
+    .dev_disable_fused_patch_cast = false, \
+    .dev_scalar_patch = false, \
+    .dev_disable_fused_patch_pack = false, \
+    .dev_disable_fused_final_slice = false, \
+    .dev_disable_fused_final_head = false, \
+    .dev_disable_fused_gate_adaln = false, \
+    .dev_disable_nax_mlp = false, \
+    .dev_disable_fused_token_pool_adaln = false, \
+    .dev_disable_fused_token_adaln = false, \
+    .dev_disable_fused_cross_block_adaln = false, \
+    .dev_int8_keep_bf16_attention_out = false, \
+    .dev_int8_keep_bf16_qkv = false, \
+    .dev_int8_keep_bf16_mlp = false, \
+    .dev_bench_int8_attention_out_ab = false, \
+    .dev_bench_int8_qkv_ab = false, \
+    .dev_bench_int8_mlp_ab = false, \
+    .dev_flash_bf16_emulate = false, \
+    .dev_disable_graph_data_cache = false, \
+    .dev_debug_gpu_memory = false, \
+    .dev_zero_copy_weights = false, \
+    .dev_disable_mma_linear = false, \
+    .dev_disable_nax_linear = false, \
+    .dev_disable_nax_linear_morton4 = false, \
+    .dev_disable_coop_qkv = false, \
+    .dev_disable_cached_qkv = false, \
+    .dev_disable_split_nax_qkv = false, \
+    .dev_disable_head_major_sdpa = false, \
+    .dev_disable_sdpa_flash = false, \
+    .dev_disable_nax_morton = false, \
+    .dev_disable_nax_morton_fc1 = false, \
+    .dev_disable_nax_morton_fc2 = false, \
+    .dev_disable_nax_morton4 = false, \
+    .dev_disable_nax_morton4_fc1 = false, \
+    .dev_disable_nax_morton4_fc2 = false, \
+    .dev_int8_vector_quant = false, \
+    .dev_disable_int8_local_scales = false, \
+    .dev_disable_int8_linear_known = false, \
+    .dev_disable_int8_group_fc2_threadgroup = false, \
+    .dev_int8_group_fc2_local128 = false, \
+    .dev_int8_fc1_local = false, \
+    .dev_disable_fc1_full_k = false, \
+    .dev_disable_exact_simd_gate_adaln = false, \
+    .dev_disable_vector_gate_adaln = false, \
+    .dev_disable_qkv_local_scales = false, \
+    .dev_disable_qkv_full_k = false, \
+    .dev_disable_vector_qkv_rope = false, \
+    .dev_nax_split_rows = false, \
+    .dev_audio_encoder_trace = false, \
+    .dev_debug_vision = false, \
+    .dev_debug_vision_steps = false, \
+    .dev_dit_command_blocks = -1, \
+    .dev_gpu_sampler_window = -1, \
+    .dev_qwen_prefetch = -1, \
+    .dev_qwen_prefetch_depth = -1, \
+    .dev_vae_tile_pixels = -1, \
+    .dev_conv3d_mma_tile = -1, \
+    .dev_token_reduction_scale = -1.0f, \
+    .dev_int8_activation_clip = -1.0f, \
+    .dev_token_reduction_blocks = NULL, \
+    .dev_token_reduction_early = NULL, \
+    .dev_dit_layer_policy = NULL, \
+    .dev_flash_bf16_mode = NULL, \
+    .dev_flash_f16_mode = NULL, \
+    .dev_int8_mlp_stage = NULL, \
+    .dev_int8_group_quant_128_cache = NULL, \
+    .dev_reuse_mps_command = NULL, \
+    .dev_veda_mpp = NULL, \
+    .dev_ffmpeg = NULL, \
+    .dev_ffprobe = NULL, \
     .profile = false, \
     .info = false \
 }

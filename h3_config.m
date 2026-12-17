@@ -67,6 +67,34 @@ h3_config *h3_config_load(const char *filepath) {
             @"use-int8-fc1-known-k", @"use-int8-128t-quantizer",
             @"use-int8-fused-qkv-rope", @"use-int8-vector-qkv-rms",
             @"use-int8-head-major-attention-out",
+            // Development flags (dev-*): replacements for the
+            // H3_* env-var instruments; see h3_dev.h.
+            @"dev-disable-veda", @"dev-disable-sol", @"dev-dit-f32-final",
+            @"dev-disable-fused-mlp", @"dev-disable-dit-activation-alias", @"dev-disable-fused-patch-cast",
+            @"dev-scalar-patch", @"dev-disable-fused-patch-pack", @"dev-disable-fused-final-slice",
+            @"dev-disable-fused-final-head", @"dev-disable-fused-gate-adaln", @"dev-disable-nax-mlp",
+            @"dev-disable-fused-token-pool-adaln", @"dev-disable-fused-token-adaln", @"dev-disable-fused-cross-block-adaln",
+            @"dev-int8-keep-bf16-attention-out", @"dev-int8-keep-bf16-qkv", @"dev-int8-keep-bf16-mlp",
+            @"dev-bench-int8-attention-out-ab", @"dev-bench-int8-qkv-ab", @"dev-bench-int8-mlp-ab",
+            @"dev-flash-bf16-emulate", @"dev-disable-graph-data-cache", @"dev-debug-gpu-memory",
+            @"dev-zero-copy-weights", @"dev-disable-mma-linear", @"dev-disable-nax-linear",
+            @"dev-disable-nax-linear-morton4", @"dev-disable-coop-qkv", @"dev-disable-cached-qkv",
+            @"dev-disable-split-nax-qkv", @"dev-disable-head-major-sdpa", @"dev-disable-sdpa-flash",
+            @"dev-disable-nax-morton", @"dev-disable-nax-morton-fc1", @"dev-disable-nax-morton-fc2",
+            @"dev-disable-nax-morton4", @"dev-disable-nax-morton4-fc1", @"dev-disable-nax-morton4-fc2",
+            @"dev-int8-vector-quant", @"dev-disable-int8-local-scales", @"dev-disable-int8-linear-known",
+            @"dev-disable-int8-group-fc2-threadgroup", @"dev-int8-group-fc2-local128", @"dev-int8-fc1-local",
+            @"dev-disable-fc1-full-k", @"dev-disable-exact-simd-gate-adaln", @"dev-disable-vector-gate-adaln",
+            @"dev-disable-qkv-local-scales", @"dev-disable-qkv-full-k", @"dev-disable-vector-qkv-rope",
+            @"dev-nax-split-rows", @"dev-audio-encoder-trace", @"dev-debug-vision",
+            @"dev-debug-vision-steps", @"dev-dit-command-blocks", @"dev-gpu-sampler-window",
+            @"dev-qwen-prefetch", @"dev-qwen-prefetch-depth", @"dev-vae-tile-pixels",
+            @"dev-conv3d-mma-tile", @"dev-token-reduction-scale", @"dev-int8-activation-clip",
+            @"dev-token-reduction-blocks", @"dev-token-reduction-early", @"dev-dit-layer-policy",
+            @"dev-flash-bf16-mode", @"dev-flash-f16-mode", @"dev-int8-mlp-stage",
+            @"dev-int8-group-quant-128-cache", @"dev-reuse-mps-command", @"dev-veda-mpp",
+            @"dev-ffmpeg", @"dev-ffprobe",
+
             // Deprecated inverted aliases of the use-int8-* keys above;
             // honored when the new key is absent (see the parse block).
             @"use-slower-bf16-mlp", @"use-slower-bf16-qkv",
@@ -473,6 +501,83 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-row-major-attention-output", @"use-int8-head-major-attention-out", config->use_int8_head_major_attention_out);
         PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-unfused-qkv-rope", @"use-int8-fused-qkv-rope", config->use_int8_fused_qkv_rope);
         PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-scalar-qkv-rms", @"use-int8-vector-qkv-rms", config->use_int8_vector_qkv_rms);
+
+        // --- Development flags (dev-*): the env-to-config phase 3
+        // conversion. All default to the old env-unset behavior.
+        PARSE_BOOL(@"dev-disable-veda", config->dev_disable_veda);
+        PARSE_BOOL(@"dev-disable-sol", config->dev_disable_sol);
+        PARSE_BOOL(@"dev-dit-f32-final", config->dev_dit_f32_final);
+        PARSE_BOOL(@"dev-disable-fused-mlp", config->dev_disable_fused_mlp);
+        PARSE_BOOL(@"dev-disable-dit-activation-alias", config->dev_disable_dit_activation_alias);
+        PARSE_BOOL(@"dev-disable-fused-patch-cast", config->dev_disable_fused_patch_cast);
+        PARSE_BOOL(@"dev-scalar-patch", config->dev_scalar_patch);
+        PARSE_BOOL(@"dev-disable-fused-patch-pack", config->dev_disable_fused_patch_pack);
+        PARSE_BOOL(@"dev-disable-fused-final-slice", config->dev_disable_fused_final_slice);
+        PARSE_BOOL(@"dev-disable-fused-final-head", config->dev_disable_fused_final_head);
+        PARSE_BOOL(@"dev-disable-fused-gate-adaln", config->dev_disable_fused_gate_adaln);
+        PARSE_BOOL(@"dev-disable-nax-mlp", config->dev_disable_nax_mlp);
+        PARSE_BOOL(@"dev-disable-fused-token-pool-adaln", config->dev_disable_fused_token_pool_adaln);
+        PARSE_BOOL(@"dev-disable-fused-token-adaln", config->dev_disable_fused_token_adaln);
+        PARSE_BOOL(@"dev-disable-fused-cross-block-adaln", config->dev_disable_fused_cross_block_adaln);
+        PARSE_BOOL(@"dev-int8-keep-bf16-attention-out", config->dev_int8_keep_bf16_attention_out);
+        PARSE_BOOL(@"dev-int8-keep-bf16-qkv", config->dev_int8_keep_bf16_qkv);
+        PARSE_BOOL(@"dev-int8-keep-bf16-mlp", config->dev_int8_keep_bf16_mlp);
+        PARSE_BOOL(@"dev-bench-int8-attention-out-ab", config->dev_bench_int8_attention_out_ab);
+        PARSE_BOOL(@"dev-bench-int8-qkv-ab", config->dev_bench_int8_qkv_ab);
+        PARSE_BOOL(@"dev-bench-int8-mlp-ab", config->dev_bench_int8_mlp_ab);
+        PARSE_BOOL(@"dev-flash-bf16-emulate", config->dev_flash_bf16_emulate);
+        PARSE_BOOL(@"dev-disable-graph-data-cache", config->dev_disable_graph_data_cache);
+        PARSE_BOOL(@"dev-debug-gpu-memory", config->dev_debug_gpu_memory);
+        PARSE_BOOL(@"dev-zero-copy-weights", config->dev_zero_copy_weights);
+        PARSE_BOOL(@"dev-disable-mma-linear", config->dev_disable_mma_linear);
+        PARSE_BOOL(@"dev-disable-nax-linear", config->dev_disable_nax_linear);
+        PARSE_BOOL(@"dev-disable-nax-linear-morton4", config->dev_disable_nax_linear_morton4);
+        PARSE_BOOL(@"dev-disable-coop-qkv", config->dev_disable_coop_qkv);
+        PARSE_BOOL(@"dev-disable-cached-qkv", config->dev_disable_cached_qkv);
+        PARSE_BOOL(@"dev-disable-split-nax-qkv", config->dev_disable_split_nax_qkv);
+        PARSE_BOOL(@"dev-disable-head-major-sdpa", config->dev_disable_head_major_sdpa);
+        PARSE_BOOL(@"dev-disable-sdpa-flash", config->dev_disable_sdpa_flash);
+        PARSE_BOOL(@"dev-disable-nax-morton", config->dev_disable_nax_morton);
+        PARSE_BOOL(@"dev-disable-nax-morton-fc1", config->dev_disable_nax_morton_fc1);
+        PARSE_BOOL(@"dev-disable-nax-morton-fc2", config->dev_disable_nax_morton_fc2);
+        PARSE_BOOL(@"dev-disable-nax-morton4", config->dev_disable_nax_morton4);
+        PARSE_BOOL(@"dev-disable-nax-morton4-fc1", config->dev_disable_nax_morton4_fc1);
+        PARSE_BOOL(@"dev-disable-nax-morton4-fc2", config->dev_disable_nax_morton4_fc2);
+        PARSE_BOOL(@"dev-int8-vector-quant", config->dev_int8_vector_quant);
+        PARSE_BOOL(@"dev-disable-int8-local-scales", config->dev_disable_int8_local_scales);
+        PARSE_BOOL(@"dev-disable-int8-linear-known", config->dev_disable_int8_linear_known);
+        PARSE_BOOL(@"dev-disable-int8-group-fc2-threadgroup", config->dev_disable_int8_group_fc2_threadgroup);
+        PARSE_BOOL(@"dev-int8-group-fc2-local128", config->dev_int8_group_fc2_local128);
+        PARSE_BOOL(@"dev-int8-fc1-local", config->dev_int8_fc1_local);
+        PARSE_BOOL(@"dev-disable-fc1-full-k", config->dev_disable_fc1_full_k);
+        PARSE_BOOL(@"dev-disable-exact-simd-gate-adaln", config->dev_disable_exact_simd_gate_adaln);
+        PARSE_BOOL(@"dev-disable-vector-gate-adaln", config->dev_disable_vector_gate_adaln);
+        PARSE_BOOL(@"dev-disable-qkv-local-scales", config->dev_disable_qkv_local_scales);
+        PARSE_BOOL(@"dev-disable-qkv-full-k", config->dev_disable_qkv_full_k);
+        PARSE_BOOL(@"dev-disable-vector-qkv-rope", config->dev_disable_vector_qkv_rope);
+        PARSE_BOOL(@"dev-nax-split-rows", config->dev_nax_split_rows);
+        PARSE_BOOL(@"dev-audio-encoder-trace", config->dev_audio_encoder_trace);
+        PARSE_BOOL(@"dev-debug-vision", config->dev_debug_vision);
+        PARSE_BOOL(@"dev-debug-vision-steps", config->dev_debug_vision_steps);
+        PARSE_INT(@"dev-dit-command-blocks", config->dev_dit_command_blocks);
+        PARSE_INT(@"dev-gpu-sampler-window", config->dev_gpu_sampler_window);
+        PARSE_INT(@"dev-qwen-prefetch", config->dev_qwen_prefetch);
+        PARSE_INT(@"dev-qwen-prefetch-depth", config->dev_qwen_prefetch_depth);
+        PARSE_INT(@"dev-vae-tile-pixels", config->dev_vae_tile_pixels);
+        PARSE_INT(@"dev-conv3d-mma-tile", config->dev_conv3d_mma_tile);
+        PARSE_FLOAT(@"dev-token-reduction-scale", config->dev_token_reduction_scale);
+        PARSE_FLOAT(@"dev-int8-activation-clip", config->dev_int8_activation_clip);
+        config->dev_token_reduction_blocks = h3_dup_string(dict, @"dev-token-reduction-blocks", &hasError);
+        config->dev_token_reduction_early = h3_dup_string(dict, @"dev-token-reduction-early", &hasError);
+        config->dev_dit_layer_policy = h3_dup_string(dict, @"dev-dit-layer-policy", &hasError);
+        config->dev_flash_bf16_mode = h3_dup_string(dict, @"dev-flash-bf16-mode", &hasError);
+        config->dev_flash_f16_mode = h3_dup_string(dict, @"dev-flash-f16-mode", &hasError);
+        config->dev_int8_mlp_stage = h3_dup_string(dict, @"dev-int8-mlp-stage", &hasError);
+        config->dev_int8_group_quant_128_cache = h3_dup_string(dict, @"dev-int8-group-quant-128-cache", &hasError);
+        config->dev_reuse_mps_command = h3_dup_string(dict, @"dev-reuse-mps-command", &hasError);
+        config->dev_veda_mpp = h3_dup_string(dict, @"dev-veda-mpp", &hasError);
+        config->dev_ffmpeg = h3_dup_string(dict, @"dev-ffmpeg", &hasError);
+        config->dev_ffprobe = h3_dup_string(dict, @"dev-ffprobe", &hasError);
         PARSE_BOOL(@"use-int8-mlp", config->use_int8_mlp);
         PARSE_BOOL(@"use-int8-qkv", config->use_int8_qkv);
         PARSE_BOOL(@"use-int8-attention-out", config->use_int8_attention_out);
@@ -513,6 +618,17 @@ void h3_config_free(h3_config *config) {
     free(config->frames_dir);
     free(config->veda_predictor);
     free(config->reuse_steps);
+    free((char *)config->dev_token_reduction_blocks);
+    free((char *)config->dev_token_reduction_early);
+    free((char *)config->dev_dit_layer_policy);
+    free((char *)config->dev_flash_bf16_mode);
+    free((char *)config->dev_flash_f16_mode);
+    free((char *)config->dev_int8_mlp_stage);
+    free((char *)config->dev_int8_group_quant_128_cache);
+    free((char *)config->dev_reuse_mps_command);
+    free((char *)config->dev_veda_mpp);
+    free((char *)config->dev_ffmpeg);
+    free((char *)config->dev_ffprobe);
 
     if (config->references) {
         for (size_t i = 0; i < config->reference_count; i++) {

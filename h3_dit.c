@@ -1,6 +1,7 @@
 #include "h3_dit.h"
 
 #include "h3_config.h"
+#include "h3_dev.h"
 #include "h3_dit_schedule.h"
 #include "h3_gpu.h"
 #include "h3_host.h"
@@ -2457,6 +2458,10 @@ h3_dit *h3_dit_load(h3_config *config,
                     h3_dit_progress progress, void *progress_opaque,
                     char *error, size_t error_size) {
     if (error && error_size) error[0] = '\0';
+    /* Dev flags are read throughout load (kernel selection); apply the
+     * config's dev-* keys first so direct h3_dit_load callers (tests,
+     * the REPL API) get per-render semantics like h3_generate. */
+    h3_dev_apply(config);
     if (!weight_directory || !shader_source_path || !layout || !sigmas ||
         (config->lup_config.enabled && !lup_layout) ||
         (config->ssd_streaming != 0 && config->ssd_streaming != 1) ||
@@ -3579,6 +3584,10 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     h3_gpu *gpu = dit->gpu;
     int ok = 1;
     if (error && error_size) error[0] = '\0';
+    /* Re-apply the config's dev-* keys: a direct h3_dit_denoise caller
+     * (tests, the REPL API) may have changed them since load, and the
+     * runtime route kills (dev_disable_veda/sol) are read per run. */
+    h3_dev_apply(config);
 
     // Check for valid dit denoise parameters
     if (!dit ||
