@@ -129,6 +129,7 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic) BOOL tensorOpsEnabled;
 @property(nonatomic) NSUInteger tensorOpsMode;
 @property(nonatomic) int gpuFamily;
+@property(nonatomic) h3_gpu_caps caps;
 @property(nonatomic) BOOL headMajorSDPAInputs;
 @property(nonatomic) h3_gpu_stats profileStartStats;
 @property(nonatomic) h3_gpu_stats profileMarkStats;
@@ -598,6 +599,13 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             return NULL;
         }
         gpu.gpuFamily = family;
+        /* Queried once per instance, right after the family lands: the
+         * capabilities the kernel dispatch branches on (native bf16 vs
+         * bf16-emu, int8 NAX tensor ops), instead of re-deriving them
+         * from the family integer at every check site. */
+        h3_gpu_caps caps;
+        h3_metal_device_caps((__bridge void *)gpu.device, &caps);
+        gpu.caps = caps;
         gpu.tensorOpsEnabled = tensorOps;
         gpu.tensorOpsMode = tensorMode;
         NSMutableArray<NSString *> *names = [@[
