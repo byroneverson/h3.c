@@ -273,22 +273,6 @@ static int h3_valid_config(h3_ctx *ctx,
         h3_set_error(ctx, "token reduction must be zero or one");
         return 0;
     }
-    /* The sparse method can also be overridden per process, which the
-     * studio Env field can set per render for A/B runs; the override lands
-     * before validation and the prepared cache key, which see it. */
-    const char *sparse_env = getenv("H3_SPARSE");
-    if (sparse_env && *sparse_env) {
-        if (!strcasecmp(sparse_env, "off"))
-            config->sparse = H3_SPARSE_OFF;
-        else if (!strcasecmp(sparse_env, "sol"))
-            config->sparse = H3_SPARSE_SOL;
-        else if (!strcasecmp(sparse_env, "veda"))
-            config->sparse = H3_SPARSE_VEDA;
-        else {
-            h3_set_error(ctx, "H3_SPARSE must be off, sol or veda");
-            return 0;
-        }
-    }
     if (config->sparse > H3_SPARSE_VEDA) {
         h3_set_error(ctx, "sparse must be off, sol or veda");
         return 0;
@@ -666,6 +650,9 @@ h3_result *h3_generate(h3_ctx *ctx,
         return NULL;
     }
     if (!h3_valid_config(ctx, config, on_frame)) return NULL;
+    /* The config "profile" key is the single source of truth for
+     * profiling; it replaced the old H3_PROFILE env var. */
+    h3_gpu_profile_set_enabled(config->profile);
     int render_width = config->render_width ? config->render_width :
                                                config->width;
     int render_height = config->render_height ? config->render_height :

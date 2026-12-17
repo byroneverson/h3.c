@@ -186,9 +186,22 @@ static double h3_gpu_now(void) {
     return (double)time.tv_sec + (double)time.tv_nsec * 1e-9;
 }
 
+/* Process-wide profiling flag, set from the config "profile" key by the
+ * orchestration layer (h3_generate). Replaces the old H3_PROFILE env
+ * var: config is the single source of truth, so a saved config fully
+ * describes a run. */
+static int h3_gpu_profile_flag = 0;
+
+void h3_gpu_profile_set_enabled(int enabled) {
+    h3_gpu_profile_flag = enabled != 0;
+}
+
+int h3_gpu_profile_is_enabled(void) {
+    return h3_gpu_profile_flag;
+}
+
 static int h3_gpu_profile_enabled(void) {
-    const char *value = getenv("H3_PROFILE");
-    return value && *value && strcmp(value, "0");
+    return h3_gpu_profile_flag;
 }
 
 static uint64_t h3_gpu_counter_delta(uint64_t value, uint64_t start) {
@@ -4642,9 +4655,6 @@ static int h3_gpu_quantize_bf16_int8_groups(
         !h3_gpu_require_dtype(gpu, scales, (size_t)dispatch_rows * groups, H3_GPU_F32, @"grouped int8 scales") ||
         !h3_gpu_require_command(gpu)) return 0;
     BOOL scalar128 = use_int8_128t_quantizer && rows <= 2048;
-    const char *quantizer_override = getenv("H3_INT8_GROUP_QUANT_128");
-    if (quantizer_override)
-        scalar128 = *quantizer_override && strcmp(quantizer_override, "0");
     BOOL cached128 = scalar128 && group_size == 1024;
     const char *cache_override = getenv("H3_INT8_GROUP_QUANT_128_CACHE");
     if (cache_override)
@@ -4896,10 +4906,6 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         getenv("H3_INT8_FC1_LOCAL") != NULL;
     BOOL int8_fc1_known = int8_fc1 && input_dim == 5376 &&
         use_int8_fc1_known_k;
-    const char *known_override = getenv("H3_INT8_FC1_KNOWN");
-    if (known_override)
-        int8_fc1_known = int8_fc1 && input_dim == 5376 &&
-            strcmp(known_override, "0") != 0;
     BOOL int8_fc1_full = int8_fc1_known &&
         getenv("H3_DISABLE_FC1_FULL_K") == NULL;
     uint32_t row_tiles = padded_rows / 128;
@@ -5354,8 +5360,7 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     if (!input_is_quantized && !h3_gpu_quantize_bf16_int8_rows(
             opaque, quantized_input, input_scales, input, rows, padded_rows,
             input_dim, 1.0f, @"int8 QKV input")) return 0;
-    BOOL fused_rope = use_int8_fused_qkv_rope &&
-        getenv("H3_DISABLE_FUSED_INT8_QKV_ROPE") == NULL;
+    BOOL fused_rope = use_int8_fused_qkv_rope;
     BOOL local_scales = fused_rope && rows > 2048 &&
         use_int8_cached_scales &&
         getenv("H3_DISABLE_QKV_LOCAL_SCALES") == NULL;
@@ -5386,8 +5391,7 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     /* The historical layout field now carries fused-epilogue mode bits:
      * bit 1 selects ordered BF16x4 RMS loads, bit 2 packs norm/RoPE by four. */
     uint32_t rms_mode = 1u;
-    if (fused_rope && rows <= 2048 && use_int8_vector_qkv_rms &&
-        getenv("H3_DISABLE_VECTOR_QKV_RMS") == NULL)
+    if (fused_rope && rows <= 2048 && use_int8_vector_qkv_rms)
         rms_mode |= 2u;
     if (fused_rope && getenv("H3_DISABLE_VECTOR_QKV_ROPE") == NULL)
         rms_mode |= 4u;

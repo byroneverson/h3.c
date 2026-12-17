@@ -928,7 +928,7 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
                         &decoder->y_axis, error, error_size) ||
         !tile_axis_build(latent_width * SPATIAL_RATIO, tile_pixels,
                         &decoder->x_axis, error, error_size)) goto failed;
-    if (getenv("H3_PROFILE"))
+    if (h3_gpu_profile_is_enabled())
         fprintf(stderr, "h3: resident video vae tiles %dx%d at %d pixels\n",
                 decoder->x_axis.count, decoder->y_axis.count, tile_pixels);
     vae->latent_h = decoder->y_axis.length / SPATIAL_RATIO;
@@ -1077,7 +1077,7 @@ static int decode_chunked(const char *weight_directory,
         tile_axis_free(&y_axis); tile_axis_free(&x_axis);
         return 0;
     }
-    if (getenv("H3_PROFILE"))
+    if (h3_gpu_profile_is_enabled())
         fprintf(stderr, "h3: video vae tiles %dx%d at %d pixels\n",
                 x_axis.count, y_axis.count, tile_pixels);
     vae_context vae;

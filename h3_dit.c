@@ -469,9 +469,7 @@ static int validate_layout(h3_dit *dit, const h3_text_embedding *text,
 
 static int configure_token_reduction(h3_dit *dit, int requested,
                                      char *error, size_t error_size) {
-    const char *enabled = getenv("H3_TOKEN_REDUCTION");
-    if (!requested &&
-        (!enabled || !*enabled || !strcmp(enabled, "0"))) return 1;
+    if (!requested) return 1;
     unsigned begin = 4, end = 30;
     const char *range = getenv("H3_TOKEN_REDUCTION_BLOCKS");
     if (range && *range) {
@@ -1532,7 +1530,7 @@ static void configure_gate_ranked_blocks(h3_dit *dit) {
     unsigned skipped = H3_DIT_BLOCKS - dit->active_block_count;
     for (unsigned index = 0; index < skipped; index++)
         dit->block_active[scores[index].block] = 0;
-    if (getenv("H3_PROFILE")) {
+    if (h3_gpu_profile_is_enabled()) {
         fprintf(stderr, "h3: gate-ranked DiT skips");
         for (unsigned index = 0; index < skipped; index++)
             fprintf(stderr, " %u(%.4g)", scores[index].block,
@@ -2807,7 +2805,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         OP(h3_gpu_adaln(dit->gpu, dit->mod_attention, dit->hidden,
             weight->norm1, modulation, row_map, rows, HIDDEN, SLOTS,
             0, 1, 1e-5f), "DiT attention AdaLN");
-    if (dit->int8_qkv && !getenv("H3_DISABLE_INT8_QKV")) {
+    if (dit->int8_qkv) {
         OP(h3_gpu_grouped_qkv_linear_rope_int8(
             dit->gpu, dit->query, dit->key, dit->value,
             dit->int8_activation, dit->int8_activation_scales,
@@ -2844,8 +2842,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     int head_major_attention_output = int8_attention_output &&
         !veda_attention && !sol_attention &&
         dit->use_int8_head_major_attention_out &&
-        dit->use_int8_cached_scales &&
-        !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
+        dit->use_int8_cached_scales;
     if (veda_attention) {
         OP(h3_veda_gpu_pass_attend(dit->veda, dit->gpu, dit->attention_heads,
                                    dit->query, dit->key, dit->value, rows,
@@ -2897,7 +2894,6 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     }
     int fused_int8_mlp_input = dit->int8_mlp &&
         dit->use_int8_fused_inputs &&
-        !getenv("H3_DISABLE_FUSED_INT8_MLP_INPUT") &&
         !getenv("H3_INT8_MLP_STAGE");
     if (fused_int8_mlp_input) {
         uint32_t padded_rows = (rows + 127u) & ~127u;
@@ -2925,9 +2921,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     }
     h3_gpu_tensor *mlp_output = dit->activation_aliases ?
         dit->attention_output : dit->mlp_output;
-    if (dit->int8_mlp &&
-        (!getenv("H3_DISABLE_INT8_MLP") ||
-         !weight->fc1 || !weight->fc2)) {
+    if (dit->int8_mlp) {
         OP(h3_gpu_mlp_int8_bf16(
             dit->gpu, mlp_output, dit->activated, dit->int8_activation,
             dit->int8_activation_scales, dit->mod_mlp,
@@ -2965,9 +2959,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         const h3_gpu_tensor *next_modulation = h3_dit_schedule_block(
             dit->schedule, next_index);
         int fuse_int8_qkv_input = dit->int8_qkv &&
-            dit->use_int8_fused_inputs &&
-            !getenv("H3_DISABLE_INT8_QKV") &&
-            !getenv("H3_DISABLE_FUSED_INT8_QKV_INPUT");
+            dit->use_int8_fused_inputs;
         if (fuse_int8_qkv_input) {
             uint32_t padded_rows = (rows + 127u) & ~127u;
             OP(h3_gpu_gate_adaln_quantize_int8(
@@ -3110,8 +3102,7 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         !dit->core_residual_ready ||
         dit->core_forward_count % dit->core_reuse == 0 ||
         step == h3_dit_schedule_steps(dit->schedule) - 1;
-    int use_token_reduction = evaluate_core && dit->token_reduction &&
-        !getenv("H3_DISABLE_TOKEN_REDUCTION");
+    int use_token_reduction = evaluate_core && dit->token_reduction;
     unsigned token_reduction_end =
         dit->token_reduction_early_steps &&
         (unsigned)step < dit->token_reduction_early_steps ?
@@ -3667,7 +3658,7 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
         return 0;
     }
     if (custom_count > 0) selected_count = custom_count;
-    if (config->reuse > 1 && getenv("H3_PROFILE"))
+    if (config->reuse > 1 && h3_gpu_profile_is_enabled())
         fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
                 custom_count > 0 ? "custom" : "selected", selected_count);
     // Only allocate reuse velocity tensors if needed
@@ -3680,7 +3671,7 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     unsigned window = gpu_sampler_window();
     int disable_command_split = window == 1 &&
                                 getenv("H3_DIT_COMMAND_BLOCKS") == NULL;
-    if (getenv("H3_PROFILE"))
+    if (h3_gpu_profile_is_enabled())
         fprintf(stderr, "h3: sampler encode window is %s; internal split "
                 "%s\n", window ? "bounded" : "unbounded",
                 disable_command_split ? "disabled" : "enabled");
@@ -3949,7 +3940,7 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
                     return 0;
                 }
                 if (custom_count > 0) selected_count = custom_count;
-                if (config->reuse > 1 && getenv("H3_PROFILE"))
+                if (config->reuse > 1 && h3_gpu_profile_is_enabled())
                     fprintf(stderr, "h3: %s reuse schedule has %d evaluations\n",
                             custom_count > 0 ? "custom" : "selected", selected_count);
                 // Only allocate reuse velocity tensors if needed
@@ -4027,7 +4018,7 @@ void h3_dit_free(h3_dit *dit) {
     free_previous_velocities(dit);
     free_activations(dit);
     h3_dit_schedule_free(&dit->schedule);
-    if (dit->veda && getenv("H3_PROFILE")) {
+    if (dit->veda && h3_gpu_profile_is_enabled()) {
         uint32_t kept = 0;
         uint64_t possible = 0;
         if (h3_veda_gpu_pass_read_kept_slots(dit->veda, &kept, &possible) &&
@@ -4039,7 +4030,7 @@ void h3_dit_free(h3_dit *dit) {
     }
     h3_veda_gpu_pass_free(dit->veda);
     h3_veda_free(dit->predictor);
-    if (dit->sol && getenv("H3_PROFILE")) {
+    if (dit->sol && h3_gpu_profile_is_enabled()) {
         uint64_t routed = 0, slots = 0;
         if (h3_sol_gpu_pass_read_routed(dit->sol, &routed, &slots) && slots)
             fprintf(stderr,
@@ -4073,7 +4064,7 @@ void h3_dit_free(h3_dit *dit) {
         dit->lup_layout != dit->lores_layout)
         consume_layout(dit->lup_layout);
     free_tensor(&dit->refined_text);
-    if (dit->ssd_streaming && getenv("H3_PROFILE")) {
+    if (dit->ssd_streaming && h3_gpu_profile_is_enabled()) {
         double gib = (double)dit->stream_bytes / (1024.0 * 1024.0 * 1024.0);
         fprintf(stderr,
                 "h3: stream %.3f GiB read in %.3fs (%.3f GiB/s), "

@@ -277,7 +277,6 @@ int main(int argc, char **argv) {
                 config->frames_dir, strerror(errno));
         return 1;
     }
-    if (config->profile) setenv("H3_PROFILE", "1", 1);
     h3_ctx *ctx = h3_load_dir(config->model_dir);
     if (!ctx) {
         fprintf(stderr, "h3: %s\n", h3_last_error(NULL));

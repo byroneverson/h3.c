@@ -384,8 +384,7 @@ the close path.
 ### Sparse attention
 
 `"sparse"` selects the block-sparse attention method; at most one runs at a
-time (`"off"`, `"sol"`, or `"veda"`; default `"off"`). The environment
-variable `H3_SPARSE` overrides the method per process.
+time (`"off"`, `"sol"`, or `"veda"`; default `"off"`).
 
 **Veda** replaces dense attention in every DiT block with learned
 block-sparse attention: a distilled predictor scores 128-token video tiles
@@ -436,8 +435,8 @@ rebuilt for the hi-res layout at the lup transition, and the dense gate is
 re-evaluated against the longer hi-res sequence (a lo-res-dense render may
 start routing at hi-res). `H3_DISABLE_SOL=1` turns it off per process (handy
 for A/B renders);
-`H3_SOL_TAU` overrides the threshold. `H3_PROFILE` reports the routed
-fraction. Note that typical h3c renders stay under the default
+`H3_SOL_TAU` overrides the threshold. The config `"profile"` key reports the
+routed fraction. Note that typical h3c renders stay under the default
 `"sol-min-tokens"` (a 512-square 21-frame clip is about 1,700 tokens; a
 768×1344 121-frame clip is about 32,000), so lower it to see Sol take effect
 on short clips.
@@ -831,8 +830,9 @@ checkpoint-offset order; the current Metal command buffer runs concurrently.
 Darwin uncached reads avoid retaining a second copy in the filesystem cache.
 The first active block is prefetched again during the final block, so a cached
 interactive DiT is ready for its next denoiser evaluation. Measurements reached
-about 13--14.6 GiB/s from the internal SSD. `H3_PROFILE=1` reports total bytes,
-read throughput, and the part of the read wait that was not hidden by GPU work.
+about 13--14.6 GiB/s from the internal SSD. The config `"profile"` key reports
+total bytes, read throughput, and the part of the read wait that was not
+hidden by GPU work.
 
 ### Metal 4 and TensorOps paths
 
