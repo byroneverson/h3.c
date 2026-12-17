@@ -339,6 +339,110 @@ int h3_gpu_conv_transpose1d(
                       uint32_t length, uint32_t input_channels,
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t stride, uint32_t padding);
+// K7 inc 19: native f32 conv_transpose1d. Gather-form direct kernel
+// for the audio VAE decoder upsamples. Same contract as
+// h3_gpu_conv_transpose1d, except the weight must be packed
+// [kernel][input_channels][output_channels] (the PyTorch IOK weight
+// permuted once at load by h3_gpu_conv_transpose1d_pack_f32),
+// input_channels % 4 == 0 and output_channels % 8 == 0. Families
+// outside 7-9 decline.
+int h3_gpu_conv_transpose1d_gather_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t stride, uint32_t padding);
+
+// K7 inc 19: load-time permute of a ConvTranspose1d weight from the
+// PyTorch IOK layout [input_channels][output_channels][kernel] into
+// the packed [kernel][input_channels][output_channels] layout that
+// h3_gpu_conv_transpose1d_gather_f32 reads. f32; runs once per weight.
+int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                                     const h3_gpu_tensor *weight,
+                                     uint32_t input_channels,
+                                     uint32_t output_channels,
+                                     uint32_t kernel);
+
+// K7 inc 20: native f32 dense conv1d, stride 1. Same contract as
+// h3_gpu_conv1d (output length length + 2*padding -
+// dilation*(kernel-1), bias optional), except the weight must be
+// packed [kernel][input_channels][output_channels] (the PyTorch OIK
+// weight permuted once at load by h3_gpu_conv1d_pack_f32),
+// input_channels % 4 == 0 and output_channels % 8 == 0. Families
+// outside 7-9 decline.
+int h3_gpu_conv1d_direct_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation);
+
+// K7 inc 23: native f32 conv1d for the audio VAE's extreme-geometry
+// tails (stride 1, dilation 1): c_in == 1 (encoder initial 1->64) and
+// c_out == 1 (decoder output 8->1). Same contract as h3_gpu_conv1d
+// (output length length + 2*padding - (kernel-1), cross-correlation
+// taps, bias optional); the weight is the plain PyTorch OIK
+// [output_channels][input_channels][kernel] (no repack). Declines
+// c_in != 1 with c_out % 4 != 0, c_out != 1 with c_in > 8 or
+// kernel > 16, and families outside 7-9, so the caller falls back.
+//
+// Measurement (tail_probe, production L=320000 shapes): the c_out==1
+// leg beats MPSGraph 1.10-1.17x consistently and is routed in
+// h3_audio_vae's run_conv. The c_in==1 leg is NOT routed: the graph's
+// warm steady state (0.72-0.92 ms after shader-cache warming) beats the
+// kernel (0.84-1.09 ms) even though the cold first-run graph (1.2-1.56
+// ms) loses to it. Production never rebuilds per generation, so the
+// warm state is what ships.
+int h3_gpu_conv1d_thin_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation);
+
+// K7 inc 20: load-time permute of a Conv1d weight from the PyTorch OIK
+// layout [output_channels][input_channels][kernel] into the packed
+// [kernel][input_channels][output_channels] layout that
+// h3_gpu_conv1d_direct_f32 reads. f32; runs once per weight.
+int h3_gpu_conv1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *weight,
+                           uint32_t input_channels,
+                           uint32_t output_channels,
+                           uint32_t kernel);
+
+// K7 inc 21: MMA implicit-GEMM f32 dense conv1d (the audio VAE's
+// residual/encoder surface). Same contract as h3_gpu_conv1d (output
+// length length + 2*padding - dilation*(kernel-1), cross-correlation
+// taps, bias optional), except the weight must be packed
+// [output_channels][kernel][input_channels] (the GEMM B-operand order;
+// the PyTorch OIK weight permuted once at load by
+// h3_gpu_conv1d_pack_gemm_f32) and input_channels must be a multiple
+// of 32. Symmetric zero padding lives in the gather. rows < 32 and
+// families outside 7-9 decline.
+int h3_gpu_conv1d_dense_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation);
+
+// K7 inc 21: load-time permute of a Conv1d weight from the PyTorch OIK
+// layout [output_channels][input_channels][kernel] into the GEMM
+// B-operand layout [output_channels][kernel][input_channels] that
+// h3_gpu_conv1d_dense_f32 reads. f32; runs once per weight.
+int h3_gpu_conv1d_pack_gemm_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                           const h3_gpu_tensor *weight,
+                           uint32_t input_channels,
+                           uint32_t output_channels,
+                           uint32_t kernel);
 int h3_gpu_weight_norm(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *vector,
                        const h3_gpu_tensor *magnitude,
