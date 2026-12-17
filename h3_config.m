@@ -58,6 +58,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"lup-enabled", @"lup-scale", @"lup-denoise", @"lup-steps",
             @"lup-shift", @"lup-start-offset",
             @"token-reduction", @"ssd-streaming", @"use-int8-row-fc2", @"use-reference-rope",
+            @"use-tensor-ops", @"tensor-ops-mode",
             @"sparse", @"sol-tau", @"sol-min-tokens", @"sol-start-fraction",
             @"veda-predictor", @"veda-sparsity", @"veda-reference-sparsity",
             @"use-int8-mlp", @"use-int8-qkv", @"use-int8-attention-out",
@@ -408,6 +409,25 @@ h3_config *h3_config_load(const char *filepath) {
             h3_dup_string(dict, @"veda-predictor", &hasError);
         PARSE_FLOAT(@"veda-sparsity", config->veda_sparsity);
         PARSE_FLOAT(@"veda-reference-sparsity", config->veda_reference_sparsity);
+        // Tensor ops (Metal 4 / neural accelerators): the master
+        // enablement surface, replacing the old H3_NAX env var. The
+        // mode key only acts when use_tensor_ops is true.
+        PARSE_BOOL(@"use-tensor-ops", config->use_tensor_ops);
+        if (dict[@"tensor-ops-mode"]) {
+            id modeVal = dict[@"tensor-ops-mode"];
+            if ([modeVal isKindOfClass:[NSString class]]) {
+                if ([modeVal caseInsensitiveCompare:@"attn"] == NSOrderedSame) config->tensor_ops_mode = H3_TENSOR_OPS_ATTN;
+                else if ([modeVal caseInsensitiveCompare:@"qkv-attn"] == NSOrderedSame) config->tensor_ops_mode = H3_TENSOR_OPS_QKV_ATTN;
+                else if ([modeVal caseInsensitiveCompare:@"qkv"] == NSOrderedSame) config->tensor_ops_mode = H3_TENSOR_OPS_QKV;
+                else if ([modeVal caseInsensitiveCompare:@"mlp"] == NSOrderedSame) config->tensor_ops_mode = H3_TENSOR_OPS_MLP;
+                else {
+                    fprintf(stderr, "Config Error: 'tensor-ops-mode' must be 'attn', 'qkv', 'qkv-attn', or 'mlp'\n");
+                    hasError = YES;
+                }
+            } else {
+                hasError = YES;
+            }
+        }
         // int8 route tuning: new use-int8-* keys are canonical (default
         // true); the old use-slower-* keys survive as deprecated inverted
         // aliases so existing config files and studio keep working.

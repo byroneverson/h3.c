@@ -79,6 +79,17 @@ enum {
     H3_SPARSE_VEDA  // Veda: learned predictor over 128-token video tiles
 };
 
+// Tensor-ops route selection (the Metal 4 / neural-accelerator
+// surface). The mode key selects which tensor-op routes are active;
+// the hardware gate is the apple10 capability, so neither key can
+// enable tensor ops on their own.
+enum {
+    H3_TENSOR_OPS_ATTN = 0,      // attention-output tensor ops only
+    H3_TENSOR_OPS_QKV_ATTN = 1,  // default: QKV + attention output
+    H3_TENSOR_OPS_QKV = 2,       // QKV linear only
+    H3_TENSOR_OPS_MLP = 3        // QKV + attention output + fused NAX MLP
+};
+
 // Main configuration structure containing all scheduler and runtime parameters
 typedef struct {
     // Core Paths & Prompt
@@ -148,6 +159,15 @@ typedef struct {
     char *veda_predictor;          // NULL: <model-dir>/veda/<released bundle>
     float veda_sparsity;           // fraction of video tiles dropped
     float veda_reference_sparsity; // 0: references stay dense-global
+    // Tensor ops (Metal 4 / neural accelerators) master switch. True
+    // (default) uses the tensor-op routes wherever the hardware allows
+    // it (apple10); false opts the whole surface back to the non-
+    // tensor-op routes. tensor_ops_mode (H3_TENSOR_OPS_*) selects
+    // which routes are active and only acts when use_tensor_ops is
+    // true. The int8 use_int8_* keys tune variants inside this
+    // surface and stay dark when it is off.
+    bool use_tensor_ops;
+    uint32_t tensor_ops_mode;
     // int8 (NAX) route tuning. All default true: use the int8 path
     // wherever the hardware allows it (apple10 / tensor ops). None of
     // these can enable int8 on their own — the hardware gate is the
@@ -214,6 +234,8 @@ typedef struct {
     .veda_predictor = NULL, \
     .veda_sparsity = 0.9f, \
     .veda_reference_sparsity = 0.0f, \
+    .use_tensor_ops = true, \
+    .tensor_ops_mode = H3_TENSOR_OPS_QKV_ATTN, \
     .use_int8_mlp = true, \
     .use_int8_qkv = true, \
     .use_int8_attention_out = true, \

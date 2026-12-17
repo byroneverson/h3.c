@@ -204,6 +204,21 @@ static int h3_gpu_profile_enabled(void) {
     return h3_gpu_profile_flag;
 }
 
+/* Process-wide tensor-ops policy, set from the config use-tensor-ops /
+ * tensor-ops-mode keys by the orchestration layer (h3_generate); it
+ * replaced the old H3_NAX env var. The library cache compiles tensor-ops
+ * kernels on any apple10 hardware; this policy decides whether instances
+ * use them at all, and in which mode (the runtime mode bits: 2 = attn,
+ * 3 = qkv-attn, 4 = qkv, 5 = mlp). Defaults match the old H3_NAX
+ * default: enabled, mode qkv-attn. */
+static int h3_gpu_tensor_ops_policy_enabled = 1;
+static NSUInteger h3_gpu_tensor_ops_policy_mode = 3;
+
+void h3_gpu_set_tensor_ops_policy(int enabled, unsigned mode) {
+    h3_gpu_tensor_ops_policy_enabled = enabled != 0;
+    h3_gpu_tensor_ops_policy_mode = mode;
+}
+
 static uint64_t h3_gpu_counter_delta(uint64_t value, uint64_t start) {
     return value >= start ? value - start : 0;
 }
@@ -473,17 +488,18 @@ static NSString *s_library_path = nil;
 static id<MTLLibrary> s_library = nil;
 static int s_library_family = 0;
 static BOOL s_library_tensor_ops = NO;
-static NSUInteger s_library_tensor_mode = 0;
 
 /* Return the process-shared compiled kernel library for (device, path),
- * compiling it exactly once. On failure with tensor ops requested, retry
+ * compiling it exactly once. Tensor-ops kernels compile whenever the
+ * hardware supports them (apple10); whether instances use them, and in
+ * which mode, is the tensor-ops policy (h3_gpu_set_tensor_ops_policy),
+ * applied per instance at creation. On tensor-ops compile failure, retry
  * without them: an older runtime must retain the ordinary MPSGraph/direct
  * Metal implementation. Returns nil with *error set on failure. */
 static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
                                                NSString *path,
                                                int *family,
                                                BOOL *tensor_ops,
-                                               NSUInteger *tensor_mode,
                                                NSError **error) {
     NSLock *lock = library_cache_lock();
     [lock lock];
@@ -491,17 +507,13 @@ static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
         [s_library_path isEqualToString:path]) {
         *family = s_library_family;
         *tensor_ops = s_library_tensor_ops;
-        *tensor_mode = s_library_tensor_mode;
         [lock unlock];
         return s_library;
     }
     *family = h3_metal_device_family((__bridge void *)device);
-    const char *nax = getenv("H3_NAX");
     h3_gpu_caps caps;
     h3_metal_device_caps((__bridge void *)device, &caps);
-    BOOL wantsTensorOps =
-        caps.apple10 &&
-        (!nax || !*nax || strcmp(nax, "0") != 0);
+    BOOL wantsTensorOps = caps.apple10;
     NSString *source = [NSString stringWithContentsOfFile:path
                                                  encoding:NSUTF8StringEncoding
                                                     error:error];
@@ -518,26 +530,16 @@ static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
         library = [device newLibraryWithSource:source options:options error:error];
         if (library && wantsTensorOps) {
             *tensor_ops = YES;
-            const char *mode = nax && *nax ? nax : "qkv-attn";
-            *tensor_mode = !strcmp(mode, "attn") ? 2u :
-                           !strcmp(mode, "qkv-attn") ? 3u :
-                           !strcmp(mode, "qkv") ? 4u :
-                           !strcmp(mode, "mlp") ? 5u : 1u;
         } else {
             *tensor_ops = NO;
-            *tensor_mode = 0;
         }
         if (!library && wantsTensorOps) {
             /* TensorOps is optional: an older runtime must retain the
              * ordinary MPSGraph/direct Metal implementation. */
-            if (getenv("H3_NAX_DIAGNOSTIC"))
-                fprintf(stderr, "h3: TensorOps compile failed: %s\n",
-                        (*error).localizedDescription.UTF8String);
             options.preprocessorMacros = @{ @"H3_GPU_FAMILY": familyMacro };
             *error = nil;
             library = [device newLibraryWithSource:source options:options error:error];
             *tensor_ops = NO;
-            *tensor_mode = 0;
         }
     }
     if (library) {
@@ -546,7 +548,6 @@ static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
         s_library = library;
         s_library_family = *family;
         s_library_tensor_ops = *tensor_ops;
-        s_library_tensor_mode = *tensor_mode;
     }
     [lock unlock];
     return library;
@@ -595,10 +596,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         NSError *libraryError = nil;
         int family = 0;
         BOOL tensorOps = NO;
-        NSUInteger tensorMode = 0;
         gpu.library = h3_library_cache_acquire(gpu.device, path, &family,
-                                               &tensorOps, &tensorMode,
-                                               &libraryError);
+                                               &tensorOps, &libraryError);
         if (!gpu.library) {
             if (error && error_size) {
                 const char *description = libraryError.localizedDescription.UTF8String;
@@ -615,8 +614,13 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         h3_gpu_caps caps;
         h3_metal_device_caps((__bridge void *)gpu.device, &caps);
         gpu.caps = caps;
-        gpu.tensorOpsEnabled = tensorOps;
-        gpu.tensorOpsMode = tensorMode;
+        /* The hardware compiled tensor-ops kernels (apple10); whether
+         * this instance uses them, and in which mode, is the process
+         * tensor-ops policy set from the config use-tensor-ops /
+         * tensor-ops-mode keys (h3_gpu_set_tensor_ops_policy). */
+        gpu.tensorOpsEnabled = tensorOps &&
+            h3_gpu_tensor_ops_policy_enabled;
+        gpu.tensorOpsMode = tensorOps ? h3_gpu_tensor_ops_policy_mode : 0;
         NSMutableArray<NSString *> *names = [@[
             @"h3_linear_tiled_f32",
             @"h3_linear_tiled_f32_to_bf16",

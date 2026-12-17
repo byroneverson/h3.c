@@ -63,11 +63,19 @@ int h3_gpu_family(const h3_gpu *gpu);
  * family's field directly instead of comparing a family integer.
  * Returns 1, or 0 with *caps zeroed when gpu is NULL. */
 int h3_gpu_get_caps(const h3_gpu *gpu, h3_gpu_caps *caps);
+/* Process-wide tensor-ops policy, set from the config use-tensor-ops /
+ * tensor-ops-mode keys by the orchestration layer (h3_generate);
+ * replaces the old H3_NAX env var. Applied per h3_gpu instance at
+ * creation: enabled false darkens the whole tensor-op surface (the
+ * apple10 hardware gate still applies on top); mode selects the active
+ * routes (2 = attn, 3 = qkv-attn, 4 = qkv, 5 = mlp — the runtime mode
+ * bits). Defaults match the old H3_NAX default: on, qkv-attn. */
+void h3_gpu_set_tensor_ops_policy(int enabled, unsigned mode);
 /* Whether the GPU supports the apple10 family (M5 and later): Metal
  * tensor ops, the int8 NAX surface. A hardware-class predicate for
  * tuning defaults; whether tensor ops are actually enabled at runtime
- * also depends on H3_NAX and a successful tensor-ops compile (see
- * h3_gpu_has_int8_mlp). */
+ * also depends on the tensor-ops policy and a successful tensor-ops
+ * compile (see h3_gpu_has_int8_mlp). */
 int h3_gpu_has_tensor_ops(const h3_gpu *gpu);
 int h3_gpu_has_nax_mlp(const h3_gpu *gpu);
 int h3_gpu_has_int8_mlp(const h3_gpu *gpu);
@@ -531,7 +539,7 @@ int h3_gpu_vae_encoder_group_norm_silu(
                       uint32_t channels, uint32_t groups, float epsilon);
 
 /* Experimental M5 Metal 4 paired FC1/SwiGLU plus direct FC2 path. Available
- * only when the context was created with H3_NAX=mlp. */
+ * only when the tensor-ops mode is mlp (config tensor-ops-mode). */
 int h3_gpu_mlp_nax_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                         h3_gpu_tensor *activated,
                         const h3_gpu_tensor *input,

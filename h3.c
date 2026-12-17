@@ -277,6 +277,11 @@ static int h3_valid_config(h3_ctx *ctx,
         h3_set_error(ctx, "sparse must be off, sol or veda");
         return 0;
     }
+    if (config->tensor_ops_mode > H3_TENSOR_OPS_MLP) {
+        h3_set_error(ctx,
+            "tensor ops mode must be attn, qkv, qkv-attn or mlp");
+        return 0;
+    }
     if (config->sparse == H3_SPARSE_SOL) {
         if (!(config->sol_tau > 0.0f)) {
             h3_set_error(ctx, "Sol's routing threshold must be positive");
@@ -653,6 +658,14 @@ h3_result *h3_generate(h3_ctx *ctx,
     /* The config "profile" key is the single source of truth for
      * profiling; it replaced the old H3_PROFILE env var. */
     h3_gpu_profile_set_enabled(config->profile);
+    /* Tensor-ops policy from config (replaces the H3_NAX env var):
+     * config enum -> h3_gpu runtime mode bits (2 = attn, 3 = qkv-attn,
+     * 4 = qkv, 5 = mlp). The apple10 hardware gate applies on top —
+     * this can darken the tensor-op surface, never enable it on other
+     * hardware. */
+    static const unsigned h3_tensor_ops_mode_bits[] = { 2u, 3u, 4u, 5u };
+    h3_gpu_set_tensor_ops_policy(config->use_tensor_ops,
+        h3_tensor_ops_mode_bits[config->tensor_ops_mode]);
     int render_width = config->render_width ? config->render_width :
                                                config->width;
     int render_height = config->render_height ? config->render_height :

@@ -844,19 +844,17 @@ improves a complete 512x512 50-block forward by about 2% across repeated IT/US
 M5 Max runs. For 2,049-3,072 rows, including 864x480, two row-offset Morton
 dispatches preserve the efficient tile geometry and improve the complete
 forward by about 2% in balanced runs. Still larger sequences stay on MPSGraph.
-`H3_NAX=0` disables TensorOps for exact A/B diagnosis. The selection is guarded
-at runtime and falls back to the unchanged portable library if compilation is
-unavailable.
+The config `"use-tensor-ops": false` disables TensorOps for exact A/B
+diagnosis; the hardware gate (M5 class) applies on top, so these keys can only
+darken the tensor-op surface. The selection is guarded at runtime and falls
+back to the unchanged portable library if compilation is unavailable.
 
-`H3_NAX=1` forces the broader native BF16 linear path. It passes the complete
-50-block MLX fixture, but remains opt-in: exact-shape microbenchmarks favor its
-128-row tile while full DiT runs currently favor MPSGraph scheduling. This
-keeps a working NAX integration available for later quantized/fused kernels
-without making a benchmark regression the default.
-`H3_NAX=mlp` selects a more specialized Metal 4 path: paired FC1 gate/up
+The `"tensor-ops-mode"` key selects the active routes: `"attn"` (attention
+output only), `"qkv"` (QKV only), `"qkv-attn"` (default), or `"mlp"`.
+`"mlp"` selects a more specialized Metal 4 path: paired FC1 gate/up
 TensorOps tiles apply SwiGLU in threadgroup memory and write only the
 14,336-wide activated intermediate, then FC2 also stays on TensorOps.
-`H3_DISABLE_NAX_MLP=1` keeps the MPSGraph MLP in a context created this way for
+`H3_DISABLE_NAX_MLP=1` keeps the MPSGraph MLP in a context with this mode for
 same-process A/B testing. The path is deliberately opt-in because scheduling
 depends on the OS GPU stack: the primary macOS 26.5.2 M5 Max gained 1.3-2.0%
 in isolated real-weight MLP runs but lost about 1-3% in a complete 50-block forward,

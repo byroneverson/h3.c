@@ -133,6 +133,7 @@ char *h3_cache_prepared_key(const char *conditioning,
             "|sparse=%d|sol-tau=%g|sol-min-tokens=%u|sol-start=%g"
             "|veda-sp=%g|veda-ref-sp=%g|f16=%d"
             "|lup=%d,%g,%g,%u,%u,%g"
+            "|tensor-ops=%d,%u"
             "|int8=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, config->frames,
             config->steps, config->layers, config->core_reuse,
@@ -147,6 +148,7 @@ char *h3_cache_prepared_key(const char *conditioning,
             config->lup_config.enabled, (double)config->lup_config.scale,
             (double)config->lup_config.denoise, config->lup_config.steps,
             config->lup_config.shift, (double)config->lup_config.start_offset,
+            config->use_tensor_ops, config->tensor_ops_mode,
             config->use_int8_mlp,
             config->use_int8_qkv,
             config->use_int8_attention_out,
