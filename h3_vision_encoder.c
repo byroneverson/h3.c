@@ -1,5 +1,6 @@
 #include "h3_vision_encoder.h"
 
+#include "h3_dev.h"
 #include "h3_weights.h"
 
 #include <math.h>
@@ -69,7 +70,7 @@ static void free_tensor(h3_gpu_tensor **tensor) {
 
 static void debug_tensor(const char *label, const h3_gpu_tensor *tensor,
                          size_t elements) {
-    if (!getenv("H3_DEBUG_VISION") || !tensor) return;
+    if (!h3_dev_get()->dev_debug_vision || !tensor) return;
     uint16_t *values = malloc(elements * sizeof(*values));
     if (!values || !h3_gpu_tensor_read(tensor, values, elements)) {
         free(values);
@@ -107,7 +108,7 @@ static int gpu_op(h3_gpu *gpu, int ok, const char *operation,
 static int debug_sync(h3_gpu *gpu, const char *label,
                       const h3_gpu_tensor *tensor, size_t elements,
                       char *error, size_t error_size) {
-    if (!getenv("H3_DEBUG_VISION_STEPS")) return 1;
+    if (!h3_dev_get()->dev_debug_vision_steps) return 1;
     if (!gpu_op(gpu, h3_gpu_submit(gpu), "submit vision debug step",
                 error, error_size)) return 0;
     debug_tensor(label, tensor, elements);
@@ -527,7 +528,7 @@ int h3_vision_encode_bf16(const char *weight_directory,
             rope_cos, rope_sin, error, error_size);
         free_block_weights(&block);
         if (!ok) break;
-        if (getenv("H3_DEBUG_VISION")) {
+        if (h3_dev_get()->dev_debug_vision) {
             char label[64];
             snprintf(label, sizeof(label), "block %d", layer);
             debug_tensor(label, hidden, hidden_elements);

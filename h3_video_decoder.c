@@ -1,5 +1,6 @@
 #include "h3_video_decoder.h"
 
+#include "h3_dev.h"
 #include "h3_gpu.h"
 #include "h3_weights.h"
 
@@ -643,13 +644,10 @@ static int tile_count_for_extent(int extent, int tile_pixels) {
 }
 
 static int configured_tile_pixels(int pixel_height, int pixel_width) {
-    const char *value = getenv("H3_VAE_TILE_PIXELS");
-    if (value && *value) {
-        char *end = NULL;
-        long pixels = strtol(value, &end, 10);
-        if (end && !*end && pixels >= TILE_PIXELS && pixels <= 512 &&
-            pixels % SPATIAL_RATIO == 0) return (int)pixels;
-    }
+    int32_t value = h3_dev_get()->dev_vae_tile_pixels;
+    if (value >= TILE_PIXELS && value <= 512 &&
+        value % SPATIAL_RATIO == 0)
+        return (int)value;
     int best = TILE_PIXELS;
     uint64_t best_score = UINT64_MAX;
     for (int pixels = TILE_PIXELS; pixels <= 320;

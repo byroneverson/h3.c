@@ -1,6 +1,7 @@
 #include "h3_text_encoder.h"
 
 #include "h3.h"
+#include "h3_dev.h"
 #include "h3_gpu.h"
 #include "h3_weights.h"
 #include "h3_host.h"
@@ -149,24 +150,20 @@ static h3_gpu_tensor *load(load_context *ctx, const char *name) {
 }
 
 static int text_prefetch_threads(void) {
-    const char *value = getenv("H3_QWEN_PREFETCH");
-    if (!value || !*value) return 8;
-    if (!strcmp(value, "0")) return 0;
-    char *tail = NULL;
-    long threads = strtol(value, &tail, 10);
-    if (!tail || *tail || threads < 1) threads = 1;
-    if (threads > 8) threads = 8;
-    return (int)threads;
+    int32_t value = h3_dev_get()->dev_qwen_prefetch;
+    if (value == -1) return 8;
+    if (value == 0) return 0;
+    if (value < 1) value = 1;
+    if (value > 8) value = 8;
+    return (int)value;
 }
 
 static int text_prefetch_depth(const h3_gpu *gpu) {
-    const char *value = getenv("H3_QWEN_PREFETCH_DEPTH");
-    if (!value || !*value) return h3_gpu_has_tensor_ops(gpu) ? 3 : 2;
-    char *tail = NULL;
-    long depth = strtol(value, &tail, 10);
-    if (!tail || *tail || depth < 1) depth = 1;
-    if (depth > 6) depth = 6;
-    return (int)depth;
+    int32_t value = h3_dev_get()->dev_qwen_prefetch_depth;
+    if (value == -1) return h3_gpu_has_tensor_ops(gpu) ? 3 : 2;
+    if (value < 1) value = 1;
+    if (value > 6) value = 6;
+    return (int)value;
 }
 
 static inline void text_encode_init(int text_enc_size) {

@@ -1,5 +1,7 @@
 #include "h3_ffmpeg.h"
 
+#include "h3_dev.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -15,12 +17,12 @@
 extern char **environ;
 
 static const char *ffmpeg_program(void) {
-    const char *override = getenv("H3_FFMPEG");
+    const char *override = h3_dev_get()->dev_ffmpeg;
     return override && *override ? override : "ffmpeg";
 }
 
 static const char *ffprobe_program(void) {
-    const char *override = getenv("H3_FFPROBE");
+    const char *override = h3_dev_get()->dev_ffprobe;
     return override && *override ? override : "ffprobe";
 }
 
