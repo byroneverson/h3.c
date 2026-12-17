@@ -365,22 +365,6 @@ int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                                      uint32_t output_channels,
                                      uint32_t kernel);
 
-// K7 inc 20: native f32 dense conv1d, stride 1. Same contract as
-// h3_gpu_conv1d (output length length + 2*padding -
-// dilation*(kernel-1), bias optional), except the weight must be
-// packed [kernel][input_channels][output_channels] (the PyTorch OIK
-// weight permuted once at load by h3_gpu_conv1d_pack_f32),
-// input_channels % 4 == 0 and output_channels % 8 == 0. Families
-// outside 7-9 decline.
-int h3_gpu_conv1d_direct_f32(
-                      h3_gpu *gpu, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t padding, uint32_t dilation);
-
 // K7 inc 23: native f32 conv1d for the audio VAE's extreme-geometry
 // tails (stride 1, dilation 1): c_in == 1 (encoder initial 1->64) and
 // c_out == 1 (decoder output 8->1). Same contract as h3_gpu_conv1d
@@ -406,43 +390,6 @@ int h3_gpu_conv1d_thin_f32(
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t padding, uint32_t dilation);
 
-// K7 inc 20: load-time permute of a Conv1d weight from the PyTorch OIK
-// layout [output_channels][input_channels][kernel] into the packed
-// [kernel][input_channels][output_channels] layout that
-// h3_gpu_conv1d_direct_f32 reads. f32; runs once per weight.
-int h3_gpu_conv1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
-                           const h3_gpu_tensor *weight,
-                           uint32_t input_channels,
-                           uint32_t output_channels,
-                           uint32_t kernel);
-
-// K7 inc 21: MMA implicit-GEMM f32 dense conv1d (the audio VAE's
-// residual/encoder surface). Same contract as h3_gpu_conv1d (output
-// length length + 2*padding - dilation*(kernel-1), cross-correlation
-// taps, bias optional), except the weight must be packed
-// [output_channels][kernel][input_channels] (the GEMM B-operand order;
-// the PyTorch OIK weight permuted once at load by
-// h3_gpu_conv1d_pack_gemm_f32) and input_channels must be a multiple
-// of 32. Symmetric zero padding lives in the gather. rows < 32 and
-// families outside 7-9 decline.
-int h3_gpu_conv1d_dense_f32(
-                      h3_gpu *gpu, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t padding, uint32_t dilation);
-
-// K7 inc 21: load-time permute of a Conv1d weight from the PyTorch OIK
-// layout [output_channels][input_channels][kernel] into the GEMM
-// B-operand layout [output_channels][kernel][input_channels] that
-// h3_gpu_conv1d_dense_f32 reads. f32; runs once per weight.
-int h3_gpu_conv1d_pack_gemm_f32(h3_gpu *gpu, h3_gpu_tensor *output,
-                           const h3_gpu_tensor *weight,
-                           uint32_t input_channels,
-                           uint32_t output_channels,
-                           uint32_t kernel);
 int h3_gpu_weight_norm(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *vector,
                        const h3_gpu_tensor *magnitude,
@@ -538,21 +485,6 @@ int h3_gpu_conv3d_thin_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       uint32_t stride_height, uint32_t stride_width,
                       uint32_t dilation_depth, uint32_t dilation_height,
                       uint32_t dilation_width);
-// K7 inc 18 probe: NCDHW-layout f32 dense conv3d — documented negative
-// result (the layout the LUP surface wanted, but the transpose sandwich
-// won; kept on the branch per the E10.1 precedent). Same caller-padded /
-// groups=1 contract and [c_out][tap][ci] weight as
-// h3_gpu_conv3d_dense_f32, but input and output are NCDHW
-// ([b][c][d][h][w]); c_in % 32 == 0.
-int h3_gpu_conv3d_nc_f32(h3_gpu *gpu, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t depth, uint32_t height, uint32_t width,
-                      uint32_t input_channels, uint32_t output_channels,
-                      uint32_t kernel_depth, uint32_t kernel_height,
-                      uint32_t kernel_width, uint32_t stride_depth,
-                      uint32_t stride_height, uint32_t stride_width);
 // K7 inc 18: the LUP dense-conv3d route (routed). Contract mirrors the
 // graph's h3_gpu_conv3d (NCDHW bf16, internal pad, bias mandatory,
 // stride 1); groups must be 1. Wraps the validated NDHWC dense kernel
