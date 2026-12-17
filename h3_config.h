@@ -110,6 +110,11 @@ typedef struct {
     // Execution & Iteration
     uint32_t steps;
     uint32_t reuse;
+    // Optional custom reuse schedule: step indices that must be
+    // increasing and include 0 and steps-1 (NULL: the default
+    // schedule for "reuse").
+    int32_t *reuse_steps;
+    size_t reuse_steps_count;
     uint32_t layers;
     uint32_t core_reuse;
 
@@ -202,6 +207,8 @@ typedef struct {
     .seconds = 1.0f, \
     .steps = H3_DEFAULT_STEPS, \
     .reuse = 1, \
+    .reuse_steps = NULL, \
+    .reuse_steps_count = 0, \
     .layers = H3_DEFAULT_DIT_LAYERS, \
     .core_reuse = 1, \
     .seed = H3_DEFAULT_SEED, \

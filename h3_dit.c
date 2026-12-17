@@ -3503,25 +3503,23 @@ int h3_dit_reuse_schedule(int steps, int reuse_interval, uint8_t *selected,
     return count;
 }
 
-// TODO: Move to config "reuse_steps" array
-static int parse_reuse_steps(int steps, uint8_t *selected) {
-    const char *text = getenv("H3_REUSE_STEPS");
-    if (!text || !*text) return 0;
+// The "reuse-steps" config key carries a custom reuse schedule: an
+// array of step indices that must be increasing and include 0 and
+// steps-1. Returns the selected count, or -1 when the schedule does
+// not satisfy those constraints; 0 when the key is unset (the caller
+// falls back to the default schedule for "reuse").
+static int apply_reuse_steps(const h3_config *config, int steps,
+                             uint8_t *selected) {
+    if (!config->reuse_steps || !config->reuse_steps_count) return 0;
     memset(selected, 0, (size_t)steps);
     int count = 0;
     int previous = -1;
-    while (*text) {
-        char *end = NULL;
-        long value = strtol(text, &end, 10);
-        if (end == text || value < 0 || value >= steps ||
-            value <= previous) return -1;
+    for (size_t i = 0; i < config->reuse_steps_count; i++) {
+        int value = config->reuse_steps[i];
+        if (value < 0 || value >= steps || value <= previous) return -1;
         selected[value] = 1;
-        previous = (int)value;
+        previous = value;
         count++;
-        if (!*end) break;
-        if (*end != ',') return -1;
-        text = end + 1;
-        if (!*text) return -1;
     }
     return selected[0] && selected[steps - 1] ? count : -1;
 }
@@ -3635,10 +3633,10 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
     int selected_count = h3_dit_reuse_schedule(
         dit->sigmas.steps, config->reuse, selected, sizeof(selected));
     int custom_count = config->reuse > 1 ?
-        parse_reuse_steps(dit->sigmas.steps, selected) : 0;
+        apply_reuse_steps(config, dit->sigmas.steps, selected) : 0;
     if (selected_count < 0 || custom_count < 0) {
         fail(error, error_size,
-             "H3_REUSE_STEPS must be increasing and include 0 and %d",
+             "reuse-steps must be increasing and include 0 and %d",
              dit->sigmas.steps - 1);
         return 0;
     }
@@ -3917,10 +3915,10 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
                 selected_count = h3_dit_reuse_schedule(
                     dit->sigmas.steps, config->reuse, selected, sizeof(selected));
                 custom_count = config->reuse > 1 ?
-                    parse_reuse_steps(dit->sigmas.steps, selected) : 0;
+                    apply_reuse_steps(config, dit->sigmas.steps, selected) : 0;
                 if (selected_count < 0 || custom_count < 0) {
                     fail(error, error_size,
-                         "H3_REUSE_STEPS must be increasing and include 0 and %d",
+                         "reuse-steps must be increasing and include 0 and %d",
                          dit->sigmas.steps - 1);
                     return 0;
                 }

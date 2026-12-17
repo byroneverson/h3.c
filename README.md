@@ -259,7 +259,10 @@ This is deliberately not the most aggressive configuration:
 
 - `"steps": 20` performs the default 20 denoising passes.
 - `"reuse": 2` computes 11 fresh denoiser velocities instead of all 20 and
-  extrapolates the skipped transitions.
+  extrapolates the skipped transitions. `"reuse-steps"` takes an array of
+  step indices to evaluate instead of the default schedule; the indices must
+  increase and include `0` and the last step (it acts only when `"reuse"` is
+  greater than 1).
 - `"layers": 45` runs 45 of the 50 transformer blocks, reducing both time and
   unified-memory use.
 - `"show": true` is optional. It supports Kitty/Ghostty and

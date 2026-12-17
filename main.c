@@ -36,6 +36,8 @@ static void usage(const char *program) {
         "  • Iteration:\n"
         "      \"steps\"              Denoising passes (default: 20)\n"
         "      \"reuse\"              Denoiser reuse: 1 close, 2 fast, 3 aggressive\n"
+        "      \"reuse-steps\"        Custom reuse schedule: increasing step\n"
+        "                            indices incl. 0 and the last step\n"
         "      \"layers\"             DiT blocks: 50 exact, 45 fast, 40 aggressive\n"
         "      \"core-reuse\"         Core refresh: 1 exact, 4 fast, 6 aggressive\n"
         "  • Seed:\n"

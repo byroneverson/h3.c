@@ -51,6 +51,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"model-dir", @"prompt", @"output",
             @"width", @"height", @"render-width", @"render-height", @"frames", @"seconds",
             @"steps", @"reuse", @"layers", @"core-reuse", @"seed",
+            @"reuse-steps",
             @"first-frame", @"last-frame", @"ref-image-size", @"frames-dir",
             @"references",
             @"show", @"zoom", @"preview-frames", @"preview-mode", @"preview-denoise",
@@ -169,6 +170,37 @@ h3_config *h3_config_load(const char *filepath) {
 
         PARSE_INT(@"steps", config->steps);
         PARSE_INT(@"reuse", config->reuse);
+        // Custom reuse schedule: an array of step indices. Increasing
+        // and must include 0 and steps-1 (validated where the sigma
+        // schedule is known, h3_dit_denoise).
+        {
+            NSArray *reuseStepsArray = dict[@"reuse-steps"];
+            if (reuseStepsArray) {
+                if (![reuseStepsArray isKindOfClass:[NSArray class]]) {
+                    fprintf(stderr, "Config Error: 'reuse-steps' must be an array.\n");
+                    hasError = YES;
+                } else {
+                    NSUInteger count = reuseStepsArray.count;
+                    if (count > 0) {
+                        config->reuse_steps =
+                            (int32_t *)calloc(count, sizeof(int32_t));
+                        config->reuse_steps_count = count;
+                        for (NSUInteger i = 0; i < count; i++) {
+                            id stepVal = reuseStepsArray[i];
+                            if (![stepVal isKindOfClass:[NSNumber class]] ||
+                                [stepVal doubleValue] < 0 ||
+                                [stepVal doubleValue] > 2147483647.0 ||
+                                [stepVal doubleValue] != (double)(NSInteger)[stepVal doubleValue]) {
+                                fprintf(stderr, "Config Error: 'reuse-steps' entries must be non-negative integers.\n");
+                                hasError = YES;
+                                break;
+                            }
+                            config->reuse_steps[i] = (int32_t)[stepVal intValue];
+                        }
+                    }
+                }
+            }
+        }
         PARSE_INT(@"layers", config->layers);
         PARSE_INT(@"core-reuse", config->core_reuse);
 
@@ -480,6 +512,7 @@ void h3_config_free(h3_config *config) {
     free(config->last_frame);
     free(config->frames_dir);
     free(config->veda_predictor);
+    free(config->reuse_steps);
 
     if (config->references) {
         for (size_t i = 0; i < config->reference_count; i++) {
