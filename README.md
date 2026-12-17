@@ -433,9 +433,8 @@ sparse, default 0.2); the interactive session takes `!sol-tau`,
 with `"token-reduction"`; the latent upscaler is supported — the Sol pass is
 rebuilt for the hi-res layout at the lup transition, and the dense gate is
 re-evaluated against the longer hi-res sequence (a lo-res-dense render may
-start routing at hi-res). `H3_DISABLE_SOL=1` turns it off per process (handy
-for A/B renders);
-`H3_SOL_TAU` overrides the threshold. The config `"profile"` key reports the
+start routing at hi-res). `H3_DISABLE_SOL=1` turns it off per process
+(handy for A/B renders). The config `"profile"` key reports the
 routed fraction. Note that typical h3c renders stay under the default
 `"sol-min-tokens"` (a 512-square 21-frame clip is about 1,700 tokens; a
 768×1344 121-frame clip is about 32,000), so lower it to see Sol take effect

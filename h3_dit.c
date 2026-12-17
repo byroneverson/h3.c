@@ -2406,14 +2406,11 @@ static int prepare_sol(h3_dit *dit, const h3_config *config,
     dit->sol_start_fraction = config->sol_start_fraction;
     dit->sol_min_tokens = config->sol_min_tokens;
     float tau = config->sol_tau;
-    const char *text = getenv("H3_SOL_TAU");
-    if (text && *text) {
-        char *end = NULL;
-        tau = strtof(text, &end);
-        if (!end || *end || !(tau > 0.0f) || !isfinite(tau)) {
-            fail(error, error_size, "H3_SOL_TAU must be positive");
-            return 0;
-        }
+    /* Range-checked here as well as in h3_valid_config: a direct
+     * h3_dit_load caller bypasses the config validation. */
+    if (!(tau > 0.0f) || !isfinite(tau)) {
+        fail(error, error_size, "sol-tau must be positive");
+        return 0;
     }
     dit->sol_tau = tau;
     /* The dense gate and the pass build live in refresh_sparse_pass so the
@@ -2817,8 +2814,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             rope_cos, rope_sin, rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
             "DiT QKV projection/norm/RoPE");
     }
-    int int8_attention_output = dit->int8_attention_out &&
-        !getenv("H3_DISABLE_INT8_ATTENTION_OUT");
+    int int8_attention_output = dit->int8_attention_out;
     /* Veda attends from the packed Q/K/V in any of the tensor dtypes and
      * scatters its FP32 result back into the packed head layout; the
      * head-major fast path assumes the fused SDPA's layout, so it stays
