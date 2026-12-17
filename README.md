@@ -28,6 +28,14 @@ full key reference. Minimal example:
 }
 ```
 
+Development and A/B measurement instruments are exposed as `"dev-*"` keys
+(for example `"dev-disable-veda": true` or `"dev-dit-command-blocks": 0`);
+they replace the old `H3_*` environment variables. All default to the old
+env-unset behavior and none is needed to describe an ordinary run — the
+prefix marks the whole set as development-only. The prepared-DiT cache key
+includes any set `"dev-*"` values, so flipping one can never collide with a
+cached output.
+
 ## Key Features & Modifications
 
 * **F16 DiT Support**: Native FP16 precision support for the Diffusion Transformer (DiT) utilizing exact-math overflow protection. Originally created to enable fast execution on NVIDIA GPUs (such as Volta/V100) that lack native BF16 tensor core support. Adapted for use with the Apple M1 due to lack of native bf16 support.
@@ -417,8 +425,8 @@ used. The released predictor was trained for 8-step Turbo LoRA renders; other
 step counts warn but run. It cannot be combined with `"token-reduction"`;
 the latent upscaler is supported — the Veda pass is rebuilt for the hi-res
 layout at the lup transition (using the nearest tile plan the predictor was
-trained for, which the render logs). `H3_DISABLE_VEDA=1` turns it
-off per process (handy for A/B renders; the config keys above still
+trained for, which the render logs). The `dev-disable-veda` config key
+turns it off (handy for A/B renders; the config keys above still
 describe the render). In the interactive session,
 use `!sparse veda` and `!veda-sparsity 0.9`.
 
@@ -436,8 +444,8 @@ sparse, default 0.2); the interactive session takes `!sol-tau`,
 with `"token-reduction"`; the latent upscaler is supported — the Sol pass is
 rebuilt for the hi-res layout at the lup transition, and the dense gate is
 re-evaluated against the longer hi-res sequence (a lo-res-dense render may
-start routing at hi-res). `H3_DISABLE_SOL=1` turns it off per process
-(handy for A/B renders). The config `"profile"` key reports the
+start routing at hi-res). The `dev-disable-sol` config key turns it
+off (handy for A/B renders). The config `"profile"` key reports the
 routed fraction. Note that typical h3c renders stay under the default
 `"sol-min-tokens"` (a 512-square 21-frame clip is about 1,700 tokens; a
 768×1344 121-frame clip is about 32,000), so lower it to see Sol take effect
@@ -661,7 +669,7 @@ direct Metal correctness fallbacks. `make parity` runs only those Metal/MLX
 checks.
 
 FFmpeg and FFprobe must be available on `PATH` for media inputs and MP4 output
-(`H3_FFMPEG` and `H3_FFPROBE` may select explicit executables). Generated RGB24 and
+(the `dev-ffmpeg` and `dev-ffprobe` config keys may select explicit executables). Generated RGB24 and
 32 kHz stereo F32 PCM are fed through concurrent pipes; no intermediate
 uncompressed media file is created.
 
@@ -700,16 +708,16 @@ AdaLN. The rounded BF16 residual is still written exactly, but the same row is
 kept in threadgroup memory for normalization, eliminating one dispatch and one
 global reread. Away from token-reduction boundaries, the MLP residual gate also
 produces the next block's attention AdaLN and carries that normalized state
-across the loop. `H3_DISABLE_FUSED_GATE_ADALN=1` and
-`H3_DISABLE_FUSED_CROSS_BLOCK_ADALN=1` restore the two-kernel oracles.
+across the loop. The `dev-disable-fused-gate-adaln` and
+`dev-disable-fused-cross-block-adaln` config keys restore the two-kernel oracles.
 The final audio/video AdaLN kernels bind directly to offsets in the residual
 stream, avoiding two slice blits and 18.8 MiB of scratch at 512x512 (29.4 MiB
 at the 864-class benchmark shape).
-`H3_DISABLE_FUSED_FINAL_SLICE=1` restores the copy-plus-AdaLN oracle at load.
+The `dev-disable-fused-final-slice` config key restores the copy-plus-AdaLN oracle at load.
 The BF16 final heads then apply AdaLN while loading their 16x16 projection
 tiles, preserving the standalone rounding and accumulation order while
 removing another equally sized normalized activation. The two optimizations
-together save 37.5/58.9 MiB. `H3_DISABLE_FUSED_FINAL_HEAD=1` restores the
+together save 37.5/58.9 MiB. The `dev-disable-fused-final-head` config key restores the
 offset-AdaLN-plus-linear oracle at load.
 
 ### Token-reduction internals
@@ -739,11 +747,10 @@ was 5.56%/15.14%. First/middle/last fox frames retained one clean muzzle,
 coherent legs, and sharp fur; an independent surfer remained consistent with
 one rider and board through the wave spray. It changes composition and is
 therefore opt-in rather than the close-reference default.
-`H3_TOKEN_REDUCTION_BLOCKS` can override the later `4:30` interval;
-`H3_TOKEN_REDUCTION_EARLY=STEPS:END` overrides the early schedule and `0`
-disables it. `H3_DISABLE_TOKEN_REDUCTION=1` provides an in-context exact oracle.
-`H3_DISABLE_FUSED_TOKEN_POOL_ADALN=1` and
-`H3_DISABLE_FUSED_TOKEN_ADALN=1` independently restore the two-kernel entry and
+The `dev-token-reduction-blocks` config key can override the later `4:30`
+interval; `dev-token-reduction-early` (`"STEPS:END"`) overrides the early
+schedule and `"0"` disables it. The `dev-disable-fused-token-pool-adaln` and
+`dev-disable-fused-token-adaln` config keys independently restore the two-kernel entry and
 exit boundaries for diagnosis.
 Token reduction composes cleanly with the validated `"layers": 45, "reuse": 2`
 settings: on the same 512 benchmark it reduced that profile from 16.69 to
@@ -768,7 +775,7 @@ same-cost spatial-RoPE adaptation described above; it remains a fast composition
 preview rather than a substitute for a 512- or 768-class final render.
 The video VAE automatically chooses a 256-320 pixel spatial tile from the
 requested canvas geometry, minimizing repeated overlap work while keeping peak
-storage bounded. `H3_VAE_TILE_PIXELS=256` restores the original conservative
+storage bounded. The `dev-vae-tile-pixels: 256` config key restores the original conservative
 tile plan for close-reference diagnosis.
 
 ### Sparse-attention internals
@@ -790,7 +797,7 @@ attention-output fast path stays off while Veda is on. On M5 GPUs the attend
 step runs on the matrix units (`h3_attention_sparse_128_mpp`, after mmh3's
 `mpp_sparse_attention_128`): the gather writes FP16 copies and each SIMD group
 holds 16 query rows' scores, softmax and output in cooperative-tensor
-fragments. `H3_VEDA_MPP=0` forces the scalar FP32 kernel for A/B runs; the
+fragments. The `dev-veda-mpp: "0"` config key forces the scalar FP32 kernel for A/B runs; the
 load announces which path runs. The load also announces the chosen plan and
 whether it was trained for the exact video grid. Tests:
 `h3_veda_tests` (host tiling/selection/reference), `h3_veda_gpu_tests`
@@ -816,14 +823,14 @@ FP32 and BF16, exact routed-fraction match), and `h3_sol_dit_test`
 On M5-class GPUs, persistent transformer weights are mapped directly from their
 safetensor shards instead of copied into anonymous shared buffers. This keeps
 the 37 GiB model file-backed/reclaimable and slightly improves total transformer
-time; M3 uses the faster copied-buffer path. `H3_ZERO_COPY_WEIGHTS=0` disables
+time; M3 uses the faster copied-buffer path. The `dev-zero-copy-weights: "0"` config key disables
 the M5 selection for diagnostics.
 The streamed Qwen text encoder preallocates a small ring of future layer
 buffers and fills them on eight I/O workers while Metal executes the current
 layer. The default ring depth is two layers on M3/older hardware and three on
-M5, where the target machine has 128 GiB. `H3_QWEN_PREFETCH=0` restores the
+M5, where the target machine has 128 GiB. The `dev-qwen-prefetch: 0` config key restores the
 single-layer synchronous reference path; values 1-8 select the worker count,
-and `H3_QWEN_PREFETCH_DEPTH=1` through `6` overrides the ring depth.
+and `dev-qwen-prefetch-depth` (`1` through `6`) overrides the ring depth.
 
 `"ssd-streaming": true` is a separate, more aggressive residency mode for the DiT.
 Only its small per-block normalization weights remain resident. Two complete
@@ -856,7 +863,7 @@ output only), `"qkv"` (QKV only), `"qkv-attn"` (default), or `"mlp"`.
 `"mlp"` selects a more specialized Metal 4 path: paired FC1 gate/up
 TensorOps tiles apply SwiGLU in threadgroup memory and write only the
 14,336-wide activated intermediate, then FC2 also stays on TensorOps.
-`H3_DISABLE_NAX_MLP=1` keeps the MPSGraph MLP in a context with this mode for
+The `dev-disable-nax-mlp` config key keeps the MPSGraph MLP in a context with this mode for
 same-process A/B testing. The path is deliberately opt-in because scheduling
 depends on the OS GPU stack: the primary macOS 26.5.2 M5 Max gained 1.3-2.0%
 in isolated real-weight MLP runs but lost about 1-3% in a complete 50-block forward,
@@ -872,7 +879,7 @@ BF16 activations. At the production 320-render geometry, isolated paired-head
 measurements are 2.30x faster on M3 Max and 1.83x faster on M5 Max, with
 relative L2 `8.64e-4`; the absolute M5 saving is about 0.6 ms per evaluated
 step. Full fox and surfer sequences remained clean and measured 29.9/38.4 dB
-against the F32-head renders. `H3_DIT_F32_FINAL=1` restores the close-reference
+against the F32-head renders. The `dev-dit-f32-final` config key restores the close-reference
 head and its extra activation buffers.
 The F32 `96->5376` video and `32->5376` audio patch projections use a dedicated
 16x16 cooperative tile, retaining F32 weights, inputs and accumulation while
@@ -881,8 +888,8 @@ Paired production-shape measurements are 1.77x faster on M3 and 1.62-1.78x
 on M5; the complete generated RGB stream is byte-identical to the scalar path.
 Fusing the final cast improves the 2835-row tile itself from 2.499 to 1.734 ms
 on M3 and 1.555 to 1.186 ms on M5, and removes 38.27/59.66 MiB of F32 scratch
-at 512/864-class geometry. `H3_DISABLE_FUSED_PATCH_CAST=1` restores the tiled
-F32 output plus standalone cast; `H3_SCALAR_PATCH=1` selects the scalar
+at 512/864-class geometry. The `dev-disable-fused-patch-cast` config key restores the tiled
+F32 output plus standalone cast; `dev-scalar-patch` selects the scalar
 diagnostic path.
 The same tile binds its output directly into the packed hidden stream, removing
 the BF16 media staging buffers and their blits. This saves another 19.13/29.83
@@ -890,7 +897,7 @@ MiB and improves the 2835-row boundary from 1.847 to 1.730 ms on M3 and 1.282
 to 1.184 ms on M5. Contiguous T2VA uses byte offsets; FL2VA/Ref2VA use compact
 destination-row maps so each modality remains one large dispatch. A complete
 six-segment Ref2VA M5 ABBA remained byte-identical and improved 5.067 to 5.033
-seconds per measured forward pair. `H3_DISABLE_FUSED_PATCH_PACK=1` restores the
+seconds per measured forward pair. The `dev-disable-fused-patch-pack` config key restores the
 staging buffers and packing blits.
 
 ### Scheduling and activation memory
@@ -900,25 +907,25 @@ of the first part overlaps CPU encoding of the second. Thermal-balanced ABBA
 measurements select a 60%-depth split on M5 (30/50, 27/45, and 24/40), with
 roughly 0.5-1.8% wins; M3 automatically splits only the validated 30/50 case,
 which measured 1.2% faster, because 24/40 regressed there. The operation order
-and generated bytes are unchanged. `H3_DIT_COMMAND_BLOCKS=0` restores one
+and generated bytes are unchanged. The `dev-dit-command-blocks: 0` config key restores one
 command buffer; values 1-50 override the split for further tuning.
 DiT activation buffers also follow their actual intra-block lifetimes: the QKV
 projection arena is reused first for attention heads and then for the normalized
 MLP input, while the current attention-output arena becomes the MLP output after
 its branch has been consumed. This removes 61.25 MiB at 512-class geometry and
 99.63 MiB at 864-class geometry without changing dispatches or arithmetic.
-`H3_DISABLE_DIT_ACTIVATION_ALIAS=1` restores separate diagnostic buffers.
+The `dev-disable-dit-activation-alias` config key restores separate diagnostic buffers.
 MPSGraph tensor-data wrappers for immutable DiT weights and biases are retained
 with their resident buffers. This avoids rebuilding the same binding metadata
 for every block and denoiser evaluation without copying tensor storage; measured
 ABBA gains were 1.6% on M3 Max and 0.4-1.1% on M5 Max. Activation wrappers stay
 transient because retaining them regressed the M5. The outputs remain
-byte-identical, and `H3_DISABLE_GRAPH_DATA_CACHE=1` restores transient wrappers
+byte-identical, and the `dev-disable-graph-data-cache` config key restores transient wrappers
 for all tensors.
 On M3/older hardware, the four MPSGraph segments in each DiT block also reuse
 one `MPSCommandBuffer` wrapper for their shared underlying Metal command buffer.
 Repeated thermal-balanced runs measured 1.0-1.6% faster on M3 Max; M5 measured
-neutral, so it retains fresh wrappers. `H3_REUSE_MPS_COMMAND=0` or `1` overrides
+neutral, so it retains fresh wrappers. The `dev-reuse-mps-command` config key (`"0"` or `"1"`) overrides
 the automatic selection. Results are byte-identical.
 On M5, the serving Euler sampler keeps its patch-packed F32 latents and cached
 BF16 velocities in Metal buffers. Each selected denoiser refresh is completed
@@ -927,9 +934,7 @@ intermediate latent/velocity readbacks and repacking. Two warm eight-run A/B
 sequences measured small 0.1% and 0.3% gains with byte-identical final latents;
 the path also saves roughly 16 bytes of transient host state per video-latent
 element (about 136 MB at the 768p shape). M3 and older GPUs retain the CPU
-sampler by default. `H3_CPU_SAMPLER=1` restores it on M5;
-`H3_GPU_SAMPLER=1` selects the GPU-state path explicitly, and
-`H3_GPU_SAMPLER_WINDOW=0` enables the slower unbounded encode-ahead diagnostic.
+sampler by default. The `dev-gpu-sampler-window: 0` config key enables the slower unbounded encode-ahead diagnostic.
 
 ### Checkpoint layout and media pipeline
 
@@ -980,7 +985,7 @@ accordingly.
 
 The DiT fast path evaluates each BF16 `fc1 -> SwiGLU -> fc2` block as one cached
 graph, avoiding separate graph boundaries and persistent intermediate tensors.
-Set `H3_DISABLE_FUSED_MLP=1` to retain the close-reference operation boundaries
+Set the `dev-disable-fused-mlp` config key to retain the close-reference operation boundaries
 for numerical diagnosis.
 
 On supported M5 Metal 4 TensorOps hardware, the native int8 MLP engine is the
