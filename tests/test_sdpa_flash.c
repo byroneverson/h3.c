@@ -16,6 +16,7 @@
 // also asserts both dispatches advanced the counter; elsewhere the
 // gate correctly returns 0 and the test skips.
 // No fixture needed — runs unconditionally under make test.
+#include "h3_dev.h"
 #include "h3_gpu.h"
 
 #include <math.h>
@@ -38,6 +39,17 @@ static void require_gpu(h3_gpu *gpu, int condition, const char *operation) {
     fprintf(stderr, "FAIL tests/test_sdpa_flash.c: %s: %s\n", operation,
             h3_gpu_error(gpu));
     exit(1);
+}
+
+/* The flash structure pins and the bf16-emulate switch used to be
+ * driven by the H3_FLASH_*_MODE / H3_FLASH_BF16_EMULATE env vars;
+ * dev flags are process-wide and set per render via h3_dev_apply,
+ * so the test applies a minimal config each way (NULL clears). */
+static void dev_flash_mode(int f16, const char *mode) {
+    h3_config config = H3_CONFIG_DEFAULT;
+    if (f16) config.dev_flash_f16_mode = mode;
+    else config.dev_flash_bf16_mode = mode;
+    h3_dev_apply(&config);
 }
 
 // f16 helpers: the same RNE rounding the hardware half conversion
@@ -131,7 +143,7 @@ static int flash_bf16_auto(h3_gpu *gpu, h3_gpu_tensor *output,
     h3_gpu_caps caps;
     h3_gpu_get_caps(gpu, &caps);
     const int native = caps.apple9 &&
-                       getenv("H3_FLASH_BF16_EMULATE") == NULL;
+                       !h3_dev_get()->dev_flash_bf16_emulate;
     return native
         ? h3_gpu_sdpa_flash_bf16(gpu, output, query, key, value, sequence,
                                  heads, head_dim, scale, output_head_major)
@@ -236,10 +248,10 @@ static void run_flash_case(h3_gpu *gpu, uint32_t sequence, uint32_t heads,
     // not the dtype. The staged structures fold the V^T pre-pass into
     // the kernel (raw V staged in threadgroup, one dispatch); the
     // device-direct ones read V from the cached V^T scratch, so the
-    // pre-pass is a second dispatch. The caller sets the mode env.
-    const char *mode = getenv(flavor->dtype == H3_GPU_F16
-                                  ? "H3_FLASH_F16_MODE"
-                                  : "H3_FLASH_BF16_MODE");
+    // pre-pass is a second dispatch. The caller pins the mode flag.
+    const char *mode = flavor->dtype == H3_GPU_F16
+                           ? h3_dev_get()->dev_flash_f16_mode
+                           : h3_dev_get()->dev_flash_bf16_mode;
     const int staged_structure = mode && (strcmp(mode, "staged") == 0 ||
                                           strcmp(mode, "staged8") == 0);
     const int expected_dispatches = staged_structure ? 1 : 2;
@@ -688,12 +700,10 @@ int main(void) {
         // on sequence, and every shape here sits under the crossover,
         // so pin each mode in turn — otherwise the staged kernels would
         // go unexercised.
-        const char *mode_env = flavor->dtype == H3_GPU_F16
-                                   ? "H3_FLASH_F16_MODE"
-                                   : "H3_FLASH_BF16_MODE";
+        const int f16 = flavor->dtype == H3_GPU_F16;
         static const char *const modes[] = {"direct", "staged"};
         for (size_t m = 0; m < 2; m++) {
-            setenv(mode_env, modes[m], 1);
+            dev_flash_mode(f16, modes[m]);
             for (size_t s = 0; s < sizeof(shapes) / sizeof(shapes[0]); s++) {
                 char name[128];
                 snprintf(name, sizeof(name), "sdpa flash %s %s [%s]",
@@ -775,8 +785,8 @@ int main(void) {
                                      d256_shapes[s].heads, name);
         }
     }
-    unsetenv("H3_FLASH_F16_MODE");
-    unsetenv("H3_FLASH_BF16_MODE");
+    dev_flash_mode(0, NULL);
+    dev_flash_mode(1, NULL);
     h3_gpu_free(gpu);
     puts("ok: register-MMA bf16 and f16 flash attention match the fp64 "
          "reference at tail, multi-tile, and head-major-output shapes");

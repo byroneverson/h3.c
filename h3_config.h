@@ -217,7 +217,6 @@ typedef struct {
     bool dev_flash_bf16_emulate;
     bool dev_disable_graph_data_cache;
     bool dev_debug_gpu_memory;
-    bool dev_zero_copy_weights;
     bool dev_disable_mma_linear;
     bool dev_disable_nax_linear;
     bool dev_disable_nax_linear_morton4;
@@ -244,7 +243,6 @@ typedef struct {
     bool dev_disable_qkv_local_scales;
     bool dev_disable_qkv_full_k;
     bool dev_disable_vector_qkv_rope;
-    bool dev_nax_split_rows;
     bool dev_audio_encoder_trace;
     bool dev_debug_vision;
     bool dev_debug_vision_steps;
@@ -254,6 +252,7 @@ typedef struct {
     int32_t dev_qwen_prefetch_depth;     // -1: unset
     int32_t dev_vae_tile_pixels;         // -1: unset
     int32_t dev_conv3d_mma_tile;         // -1: unset (read site maps to 0)
+    int32_t dev_nax_split_rows;          // -1: unset (>=0 forces the split)
     float dev_token_reduction_scale;     // -1: unset
     float dev_int8_activation_clip;      // -1: unset
     const char *dev_token_reduction_blocks;      // NULL: unset
@@ -265,6 +264,7 @@ typedef struct {
     const char *dev_int8_group_quant_128_cache;  // NULL: unset
     const char *dev_reuse_mps_command;           // NULL: unset
     const char *dev_veda_mpp;                    // NULL: unset
+    const char *dev_zero_copy_weights;           // NULL: unset ("1"/"transformer"/"0")
     const char *dev_ffmpeg;                      // NULL: unset
     const char *dev_ffprobe;                     // NULL: unset
 
@@ -356,7 +356,6 @@ typedef struct {
     .dev_flash_bf16_emulate = false, \
     .dev_disable_graph_data_cache = false, \
     .dev_debug_gpu_memory = false, \
-    .dev_zero_copy_weights = false, \
     .dev_disable_mma_linear = false, \
     .dev_disable_nax_linear = false, \
     .dev_disable_nax_linear_morton4 = false, \
@@ -383,7 +382,6 @@ typedef struct {
     .dev_disable_qkv_local_scales = false, \
     .dev_disable_qkv_full_k = false, \
     .dev_disable_vector_qkv_rope = false, \
-    .dev_nax_split_rows = false, \
     .dev_audio_encoder_trace = false, \
     .dev_debug_vision = false, \
     .dev_debug_vision_steps = false, \
@@ -393,6 +391,7 @@ typedef struct {
     .dev_qwen_prefetch_depth = -1, \
     .dev_vae_tile_pixels = -1, \
     .dev_conv3d_mma_tile = -1, \
+    .dev_nax_split_rows = -1, \
     .dev_token_reduction_scale = -1.0f, \
     .dev_int8_activation_clip = -1.0f, \
     .dev_token_reduction_blocks = NULL, \
@@ -404,6 +403,7 @@ typedef struct {
     .dev_int8_group_quant_128_cache = NULL, \
     .dev_reuse_mps_command = NULL, \
     .dev_veda_mpp = NULL, \
+    .dev_zero_copy_weights = NULL, \
     .dev_ffmpeg = NULL, \
     .dev_ffprobe = NULL, \
     .profile = false, \

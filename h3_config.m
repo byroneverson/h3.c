@@ -528,7 +528,7 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-flash-bf16-emulate", config->dev_flash_bf16_emulate);
         PARSE_BOOL(@"dev-disable-graph-data-cache", config->dev_disable_graph_data_cache);
         PARSE_BOOL(@"dev-debug-gpu-memory", config->dev_debug_gpu_memory);
-        PARSE_BOOL(@"dev-zero-copy-weights", config->dev_zero_copy_weights);
+        config->dev_zero_copy_weights = h3_dup_string(dict, @"dev-zero-copy-weights", &hasError);
         PARSE_BOOL(@"dev-disable-mma-linear", config->dev_disable_mma_linear);
         PARSE_BOOL(@"dev-disable-nax-linear", config->dev_disable_nax_linear);
         PARSE_BOOL(@"dev-disable-nax-linear-morton4", config->dev_disable_nax_linear_morton4);
@@ -555,7 +555,7 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-disable-qkv-local-scales", config->dev_disable_qkv_local_scales);
         PARSE_BOOL(@"dev-disable-qkv-full-k", config->dev_disable_qkv_full_k);
         PARSE_BOOL(@"dev-disable-vector-qkv-rope", config->dev_disable_vector_qkv_rope);
-        PARSE_BOOL(@"dev-nax-split-rows", config->dev_nax_split_rows);
+        PARSE_INT(@"dev-nax-split-rows", config->dev_nax_split_rows);
         PARSE_BOOL(@"dev-audio-encoder-trace", config->dev_audio_encoder_trace);
         PARSE_BOOL(@"dev-debug-vision", config->dev_debug_vision);
         PARSE_BOOL(@"dev-debug-vision-steps", config->dev_debug_vision_steps);
@@ -628,6 +628,7 @@ void h3_config_free(h3_config *config) {
     free((char *)config->dev_reuse_mps_command);
     free((char *)config->dev_veda_mpp);
     free((char *)config->dev_ffmpeg);
+    free((char *)config->dev_zero_copy_weights);
     free((char *)config->dev_ffprobe);
 
     if (config->references) {

@@ -59,7 +59,6 @@ typedef struct {
     /* --- GPU-layer gates (bool) --- */
     bool dev_disable_graph_data_cache;      /* was H3_DISABLE_GRAPH_DATA_CACHE */
     bool dev_debug_gpu_memory;              /* was H3_DEBUG_GPU_MEMORY */
-    bool dev_zero_copy_weights;             /* was H3_ZERO_COPY_WEIGHTS */
     bool dev_disable_mma_linear;            /* was H3_DISABLE_MMA_LINEAR */
     bool dev_disable_nax_linear;            /* was H3_DISABLE_NAX_LINEAR */
     bool dev_disable_nax_linear_morton4;    /* was H3_DISABLE_NAX_LINEAR_MORTON4 */
@@ -89,7 +88,6 @@ typedef struct {
     bool dev_disable_qkv_local_scales;      /* was H3_DISABLE_QKV_LOCAL_SCALES */
     bool dev_disable_qkv_full_k;            /* was H3_DISABLE_QKV_FULL_K */
     bool dev_disable_vector_qkv_rope;       /* was H3_DISABLE_VECTOR_QKV_ROPE */
-    bool dev_nax_split_rows;                /* was H3_NAX_SPLIT_ROWS (any value forced the split) */
 
     /* --- Component gates (bool) --- */
     bool dev_audio_encoder_trace;           /* was H3_AUDIO_ENCODER_TRACE */
@@ -103,6 +101,9 @@ typedef struct {
     int32_t dev_qwen_prefetch_depth;        /* was H3_QWEN_PREFETCH_DEPTH (1..6) */
     int32_t dev_vae_tile_pixels;            /* was H3_VAE_TILE_PIXELS */
     int32_t dev_conv3d_mma_tile;         /* was H3_CONV3D_MMA_TILE (-1 unset; read site maps to the old 0 default) */
+    /* Any value >= 0 forces the NAX row split (as any H3_NAX_SPLIT_ROWS
+     * value did); 128..2048 also pins the split point. */
+    int32_t dev_nax_split_rows;          /* was H3_NAX_SPLIT_ROWS (-1 unset) */
 
     /* --- Float tuners (-1.0 = unset; valid ranges exclude -1) --- */
     float dev_token_reduction_scale;        /* was H3_TOKEN_REDUCTION_SCALE ([0, 2]) */
@@ -118,6 +119,10 @@ typedef struct {
     const char *dev_int8_group_quant_128_cache; /* was H3_INT8_GROUP_QUANT_128_CACHE ("0" off, else on) */
     const char *dev_reuse_mps_command;       /* was H3_REUSE_MPS_COMMAND ("0" off, else on) */
     const char *dev_veda_mpp;                /* was H3_VEDA_MPP ("0" off, "1" on) */
+    /* Tri-state, as the env was: "1" maps every weight, "transformer"
+     * maps transformer weights only, "0" or unset is the default
+     * (tensor-ops-class hardware maps transformer weights). */
+    const char *dev_zero_copy_weights;       /* was H3_ZERO_COPY_WEIGHTS */
     const char *dev_ffmpeg;                  /* was H3_FFMPEG (binary path) */
     const char *dev_ffprobe;                 /* was H3_FFPROBE (binary path) */
 } h3_dev_flags;

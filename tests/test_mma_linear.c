@@ -4,7 +4,7 @@
 // Synthetic shapes at the dispatch gate that hit both tiles:
 // rows=4096, K=32, N=256 -> m64n128 (checked against a CPU fp32
 // reference); rows=4096, K=4096, N=256 -> m32n256 (checked against
-// the naive 16x16 kernel via the H3_DISABLE_MMA_LINEAR toggle; K7
+// the naive 16x16 kernel via the dev-disable-mma-linear toggle; K7
 // increment 10 removed MPSGraph from every linear function and added
 // the measured small-shape floor rows >= 32, N >= 256). All input
 // values are
@@ -15,6 +15,7 @@
 // through to the naive shader, the output checks still hold,
 // and the counter assertions are skipped. No fixture needed — runs
 // unconditionally under make test.
+#include "h3_dev.h"
 #include "h3_gpu.h"
 
 #include <math.h>
@@ -37,6 +38,15 @@ static void require_gpu(h3_gpu *gpu, int condition, const char *operation) {
     fprintf(stderr, "FAIL tests/test_mma_linear.c: %s: %s\n", operation,
             h3_gpu_error(gpu));
     exit(1);
+}
+
+/* The naive-linear force used to be the H3_DISABLE_MMA_LINEAR env
+ * toggle; dev flags are process-wide and set per render via
+ * h3_dev_apply, so the test applies a minimal config each way. */
+static void dev_disable_mma_linear(int on) {
+    h3_config config = H3_CONFIG_DEFAULT;
+    config.dev_disable_mma_linear = on != 0;
+    h3_dev_apply(&config);
 }
 
 static uint16_t f32_to_f16(float value) {
@@ -179,7 +189,7 @@ static void test_mma_linear(h3_gpu *gpu) {
 
     // m32n256 tile: K=4096, N=256, bias off, vs the naive 16x16
     // kernel (one call is forced down the naive path with
-    // H3_DISABLE_MMA_LINEAR).
+    // dev-disable-mma-linear).
     {
         const size_t k = 4096, n = 256;
         uint16_t *input = malloc(rows * k * sizeof(*input));
@@ -207,12 +217,12 @@ static void test_mma_linear(h3_gpu *gpu) {
         require(t_input && t_weight && t_naive && t_mma,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require_gpu(gpu, h3_gpu_linear(gpu, t_naive, t_input, t_weight, NULL,
                                        (uint32_t)rows, (uint32_t)k,
                                        (uint32_t)n),
                     "naive linear m32n256 reference");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_submit(gpu), "submit failed");
         require(h3_gpu_tensor_read(t_naive, naive_out, rows * n), "read failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
@@ -328,7 +338,7 @@ static void test_linear_bf16(h3_gpu *gpu) {
 
     // m32n256 tile: K=4096, N=256, bias off, vs the naive 16x16
     // kernel (one call is forced down the naive path with
-    // H3_DISABLE_MMA_LINEAR; on machines outside the BF16 gate both
+    // dev-disable-mma-linear; on machines outside the BF16 gate both
     // calls take the naive kernel and must still agree).
     {
         const size_t k = 4096, n = 256;
@@ -357,12 +367,12 @@ static void test_linear_bf16(h3_gpu *gpu) {
         require(t_input && t_weight && t_naive && t_mma,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require_gpu(gpu, h3_gpu_linear(gpu, t_naive, t_input, t_weight, NULL,
                                        (uint32_t)rows, (uint32_t)k,
                                        (uint32_t)n),
                     "naive linear bf16 m32n256 reference");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_submit(gpu), "submit failed");
         require(h3_gpu_tensor_read(t_naive, naive_out, rows * n), "read failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
@@ -409,7 +419,7 @@ static void test_linear_bf16(h3_gpu *gpu) {
 //   prod   4096x5376x14336x5376 — m32n256 region; split-vs-naive
 //          agreement only (a CPU reference at this size is too slow).
 // On f16-gated machines (family 7-9) the default call advances the MMA
-// counter by 2 per MLP; everywhere else (and with H3_DISABLE_MMA_LINEAR)
+// counter by 2 per MLP; everywhere else (and with dev-disable-mma-linear)
 // both calls take the naive path and the MMA counter must not advance.
 // Exact
 // small-integer data keeps the matmul parts exact in fp32; only the
@@ -513,16 +523,16 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
                "(scale %.4g)\n", rows, k, hidden, n, worst, scale);
         require(worst <= 0.02 * (scale > 16.0 ? scale : 16.0),
                 "un-fused f16 MLP diverges from the CPU reference");
-        // Graph-forced run (H3_DISABLE_MMA_LINEAR) — the established
+        // Graph-forced run (dev-disable-mma-linear) — the established
         // path; the split must agree with it.
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_mlp_scale_256_f16(gpu, t_naive, t_input,
                                                   t_fc1, t_fc2, rows, k,
                                                   hidden, n),
                     "naive f16 MLP small");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         if (gated) {
@@ -603,14 +613,14 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
                     "un-fused f16 MLP production shape did not take the MMA "
                     "dispatch path");
         }
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_mlp_scale_256_f16(gpu, t_naive, t_input,
                                                   t_fc1, t_fc2, rows, k,
                                                   hidden, n),
                     "naive f16 MLP production shape");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         double scale = 0.0, worst = 0.0;
@@ -645,7 +655,7 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
 //          expected).
 //   prod   4096x5376x14336x5376 — m32n256 region; split-vs-naive only.
 // On bf16-gated machines (family 7-9) the default call advances the MMA
-// counter by 2 per MLP; everywhere else (and with H3_DISABLE_MMA_LINEAR)
+// counter by 2 per MLP; everywhere else (and with dev-disable-mma-linear)
 // both calls take the naive path and the MMA counter must not advance.
 static void test_mlp_split_bf16(h3_gpu *gpu) {
     h3_gpu_caps caps;
@@ -743,15 +753,15 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
                "(scale %.4g)\n", rows, k, hidden, n, worst, scale);
         require(worst <= 0.02 * (scale > 16.0 ? scale : 16.0),
                 "un-fused bf16 MLP diverges from the CPU reference");
-        // Graph-forced run (H3_DISABLE_MMA_LINEAR) — the established
+        // Graph-forced run (dev-disable-mma-linear) — the established
         // path; the split must agree with it.
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_mlp(gpu, t_naive, t_input, t_fc1, t_fc2,
                                     rows, k, hidden, n),
                     "naive bf16 MLP small");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         if (gated) {
@@ -831,13 +841,13 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
                     "un-fused bf16 MLP production shape did not take the "
                     "MMA dispatch path");
         }
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_mlp(gpu, t_naive, t_input, t_fc1, t_fc2,
                                     rows, k, hidden, n),
                     "naive bf16 MLP production shape");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         double scale = 0.0, worst = 0.0;
@@ -873,7 +883,7 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
 //   prod   4096x7168x5376 no bias — the production attn-out shape
 //          (m32n256 region); split-vs-naive only.
 // On f16-gated machines (family 7-9) the default call advances the MMA
-// counter by 1; everywhere else (and with H3_DISABLE_MMA_LINEAR) the
+// counter by 1; everywhere else (and with dev-disable-mma-linear) the
 // naive kernel runs and the MMA counter must not advance.
 static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
     h3_gpu_caps caps;
@@ -958,16 +968,16 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
                "reference (scale %.4g)\n", rows, k, n, worst, scale);
         require(worst <= 0.02 * (scale > 16.0 ? scale : 16.0),
                 "un-fused scale-64 linear diverges from the CPU reference");
-        // Graph-forced run (H3_DISABLE_MMA_LINEAR) — the established
+        // Graph-forced run (dev-disable-mma-linear) — the established
         // path; the split must agree with it.
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_linear_scale_64_f16(gpu, t_naive, t_input,
                                                     t_weight, t_bias, rows,
                                                     k, n),
                     "naive scale-64 linear small");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         if (gated) {
@@ -1040,14 +1050,14 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
                     "un-fused scale-64 linear production shape did not take "
                     "the MMA dispatch path");
         }
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_linear_scale_64_f16(gpu, t_naive, t_input,
                                                     t_weight, NULL, rows,
                                                     k, n),
                     "naive scale-64 linear production shape");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         double scale = 0.0, worst = 0.0;
@@ -1257,12 +1267,12 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
         require(t_input && t_weight && t_naive && t_mma,
                 "tensor allocation failed");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require_gpu(gpu, h3_gpu_linear(gpu, t_naive, t_input, t_weight, NULL,
                                        rows, k, n),
                     "MPS linear f16 unaligned reference");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_linear(gpu, t_mma, t_input, t_weight, NULL,
                                        rows, k, n),
@@ -1344,13 +1354,13 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
         before = after;
         require(h3_gpu_tensor_read(t_split, split_out, (size_t)rows * n),
                 "read failed");
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require(h3_gpu_begin(gpu), "begin command stream failed");
         require_gpu(gpu, h3_gpu_mlp(gpu, t_naive, t_input, t_fc1, t_fc2,
                                     rows, k, hidden, n),
                     "naive bf16 MLP unaligned reference");
         require(h3_gpu_submit(gpu), "submit failed");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");
         double scale = 0.0, worst = 0.0;
@@ -1382,7 +1392,7 @@ static void test_mma_linear_unaligned_rows(h3_gpu *gpu) {
 // MPSGraph from every linear function. Dispatch-level cases:
 //   U1  bf16 m32n256  513x4096x256 bias — off-tile rows plus the
 //       row-tail pad blit (align64(513) = 576), vs the naive 16x16
-//       kernel through the H3_DISABLE_MMA_LINEAR toggle; MMA +1.
+//       kernel through the dev-disable-mma-linear toggle; MMA +1.
 //   U2  bf16 m64n128  129x64x260 bias — N tail (260 = 2x128 + 4:
 //       clamped weight rows feed only outputs the store guard drops)
 //       plus a row-tail blit, vs the CPU fp32 reference; exact on
@@ -1441,11 +1451,11 @@ static void test_mma_linear_universal(h3_gpu *gpu) {
         require(h3_gpu_get_stats(gpu, &before),
                 "cannot read Metal statistics");
         require(h3_gpu_begin(gpu), "begin command stream failed");
-        putenv("H3_DISABLE_MMA_LINEAR=1");
+        dev_disable_mma_linear(1);
         require_gpu(gpu, h3_gpu_linear(gpu, t_naive, t_input, t_weight,
                                        t_bias, rows, k, n),
                     "MPS linear universal U1 reference");
-        unsetenv("H3_DISABLE_MMA_LINEAR");
+        dev_disable_mma_linear(0);
         require(h3_gpu_submit(gpu), "submit failed");
         require(h3_gpu_tensor_read(t_naive, naive_out, (size_t)rows * n),
                 "read failed");

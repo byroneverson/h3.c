@@ -3,6 +3,7 @@
  * the first block and not in the second, with FP8 projections of no
  * infinities or NaNs. Mirrors mmh3's veda_matches_the_reference. */
 
+#include "h3_dev.h"
 #include "h3_gpu.h"
 #include "h3_host.h"
 #include "h3_veda.h"
@@ -151,7 +152,11 @@ int main(void) {
 
         h3_veda_gpu_pass *pass = NULL;
         for (int mpp = 0; mpp < 2; mpp++) {
-            setenv("H3_VEDA_MPP", mpp ? "1" : "0", 1);
+            /* The MPP pin used to be the H3_VEDA_MPP env var; dev
+             * flags are process-wide and set via h3_dev_apply. */
+            h3_config dev_config = H3_CONFIG_DEFAULT;
+            dev_config.dev_veda_mpp = mpp ? "1" : "0";
+            h3_dev_apply(&dev_config);
             pass = h3_veda_gpu_pass_create(gpu, &predictor, &layout, 0.5, 0.5,
                                            error, sizeof(error));
             if (!pass) {
@@ -300,6 +305,7 @@ int main(void) {
 
             h3_veda_gpu_pass_free(pass);
         }
+        h3_dev_apply(&(h3_config)H3_CONFIG_DEFAULT);
         for (int index = 0; index < 2; index++)
             h3_veda_tiling_free(&tilings[index]);
         h3_layout_free(&layout);

@@ -1,3 +1,4 @@
+#include "h3_dev.h"
 #include "h3_gpu.h"
 #include "h3_safetensors.h"
 
@@ -37,6 +38,17 @@ static void require_gpu(test_context *test, int condition,
     fprintf(stderr, "FAIL tests/test_bf16.c: %s: %s\n", operation,
             h3_gpu_error(test->gpu));
     exit(1);
+}
+
+/* Kernel-selection gates the tests toggle used to drive with the
+ * H3_SCALAR_PATCH / H3_DISABLE_COOP_QKV env vars; dev flags are
+ * process-wide and set per render via h3_dev_apply, so the test
+ * applies a minimal config each way. */
+static void dev_patch_gates(int scalar_patch, int disable_coop_qkv) {
+    h3_config config = H3_CONFIG_DEFAULT;
+    config.dev_scalar_patch = scalar_patch != 0;
+    config.dev_disable_coop_qkv = disable_coop_qkv != 0;
+    h3_dev_apply(&config);
 }
 
 static h3_gpu_tensor *own(test_context *test, h3_gpu_tensor *tensor) {
@@ -1376,7 +1388,7 @@ int main(int argc, char **argv) {
         h3_gpu_tensor *gpu_packed_rows = own(
             &test, h3_gpu_tensor_load(test.gpu, packed_rows,
                                       PATCH_ROWS, H3_GPU_U32));
-        setenv("H3_SCALAR_PATCH", "1", 1);
+        dev_patch_gates(1, 0);
         require_gpu(&test, h3_gpu_begin(test.gpu),
                     "begin scalar patch stream");
         require_gpu(&test, h3_gpu_linear(
@@ -1384,7 +1396,7 @@ int main(int argc, char **argv) {
             PATCH_ROWS, PATCH_IN, PATCH_OUT), "scalar patch linear");
         require_gpu(&test, h3_gpu_submit(test.gpu),
                     "submit scalar patch stream");
-        unsetenv("H3_SCALAR_PATCH");
+        dev_patch_gates(0, 0);
         require_gpu(&test, h3_gpu_begin(test.gpu),
                     "begin tiled patch stream");
         require_gpu(&test, h3_gpu_linear(
@@ -1624,13 +1636,13 @@ int main(int argc, char **argv) {
 
     /* The cooperative production mapping must retain the scalar kernel's
      * BF16 boundary exactly, not merely stay within the MLX error tolerance. */
-    setenv("H3_DISABLE_COOP_QKV", "1", 1);
+    dev_patch_gates(0, 1);
     require_gpu(&test, h3_gpu_begin(test.gpu), "begin scalar QKV oracle");
     require_gpu(&test, h3_gpu_qkv_rope(
         test.gpu, oracle_q, oracle_k, oracle_v, plain_qkv, q_norm, k_norm,
         rope_cos, rope_sin, SEQUENCE, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f),
         "scalar QKV oracle");
-    unsetenv("H3_DISABLE_COOP_QKV");
+    dev_patch_gates(0, 0);
     require_gpu(&test, h3_gpu_submit(test.gpu), "submit scalar QKV oracle");
     require_same_bf16(plain_q, oracle_q, SEQUENCE * INNER,
                       "cooperative query differs from scalar oracle");

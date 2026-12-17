@@ -3,6 +3,7 @@
 #import <MetalPerformanceShaders/MetalPerformanceShaders.h>
 #import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
+#include "h3_dev.h"
 #include "h3_gpu.h"
 #include "h3_host.h"
 #include "h3_metal.h"
@@ -153,7 +154,7 @@ static MPSGraphTensorData *h3_gpu_graph_data(const h3_gpu_tensor *tensor,
                                              MPSDataType data_type,
                                              int stable) {
     H3Tensor *object = TENSOR(tensor);
-    if (!stable || getenv("H3_DISABLE_GRAPH_DATA_CACHE"))
+    if (!stable || h3_dev_get()->dev_disable_graph_data_cache)
         return [[MPSGraphTensorData alloc] initWithMTLBuffer:object.buffer
             shape:shape dataType:data_type];
     if (object.graphData && object.graphDataShape == shape &&
@@ -169,7 +170,7 @@ static MPSGraphTensorData *h3_gpu_graph_data(const h3_gpu_tensor *tensor,
 }
 
 static MPSCommandBuffer *h3_gpu_mps_command(H3GPU *gpu) {
-    const char *override = getenv("H3_REUSE_MPS_COMMAND");
+    const char *override = h3_dev_get()->dev_reuse_mps_command;
     BOOL reuse = override ? (*override && strcmp(override, "0")) :
                             gpu.reuseMPSCommandDefault;
     if (!reuse)
@@ -580,7 +581,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
             return NULL;
         }
-        if (getenv("H3_DEBUG_GPU_MEMORY")) {
+        if (h3_dev_get()->dev_debug_gpu_memory) {
             fprintf(stderr, "h3: Metal live allocation at GPU startup: "
                     "%.3f GiB\n", (double)gpu.device.currentAllocatedSize /
                     (1024.0 * 1024.0 * 1024.0));
@@ -752,7 +753,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // register-matrix paged attention; dispatched from
             // h3_gpu_sdpa_flash_bf16 / h3_gpu_sdpa_flash_bf16_emu /
             // h3_gpu_sdpa_flash_f16 (gate: head_dim 128, family 7+,
-            // H3_DISABLE_SDPA_FLASH opts out). The bf16 kernels here are
+            // dev-disable-sdpa-flash opts out). The bf16 kernels here are
             // the emulated (fp32-widened) forms; E12/E13 add the
             // native-bf16 pair for family 9+, the first generation with
             // a working bfloat simdgroup MMA.
@@ -764,8 +765,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_sdpa_flash_direct_f16"];
             [names addObject:@"h3_sdpa_flash_emu_staged_bf16"];
             // K7 increment 15b: the eight-simdgroup staged structure
-            // (A/B hatches: H3_FLASH_BF16_MODE=staged8,
-            // H3_FLASH_F16_MODE=staged8).
+            // (A/B hatches: dev-flash-bf16-mode=staged8,
+            // dev-flash-f16-mode=staged8).
             [names addObject:@"h3_sdpa_flash_staged8_emu_bf16"];
             [names addObject:@"h3_sdpa_flash_staged8_f16"];
             // K7 increment 16: the D=72 (vision encoder) emulated
@@ -875,7 +876,7 @@ void h3_gpu_free(h3_gpu *gpu) {
         object.library = nil;
         object.queue = nil;
         object.device = nil;
-        if (getenv("H3_DEBUG_GPU_MEMORY")) {
+        if (h3_dev_get()->dev_debug_gpu_memory) {
             fprintf(stderr, "h3: Metal live allocation at GPU teardown: "
                     "%.3f GiB\n", (double)before /
                     (1024.0 * 1024.0 * 1024.0));
@@ -1018,7 +1019,7 @@ h3_gpu_tensor *h3_gpu_tensor_load_file(h3_gpu *opaque, const char *path, uint64_
         elements > SIZE_MAX / item_size) return NULL;
     size_t bytes = elements * item_size;
     if ((uint64_t)bytes > (uint64_t)INT64_MAX - file_offset) return NULL;
-    const char *zero_copy = getenv("H3_ZERO_COPY_WEIGHTS");
+    const char *zero_copy = h3_dev_get()->dev_zero_copy_weights;
     int transformer_weight = strstr(path, "/transformer/") != NULL;
     /* Tensor-ops-class generation (apple10, M5 and later): trust
      * zero-copy mmap for transformer weights by default. */
@@ -1797,7 +1798,7 @@ int h3_gpu_unpack_audio(h3_gpu *opaque, h3_gpu_tensor *output,
 // to the naive 16x16 kernel (measured 2026-12-13; see the gate
 // comment). K is NOT part of the floor: the patchify shapes
 // (K = 32/96, N = 2048) measured tile wins of 1.6-3x.
-// H3_DISABLE_MMA_LINEAR opts out. Shared with the un-fused MLP paths
+// dev-disable-mma-linear opts out. Shared with the un-fused MLP paths
 // so both routes agree on what "MMA territory" means.
 //
 // Row tails: any rows passes — the kernels read input rows up to
@@ -1817,7 +1818,7 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
                                   uint32_t rows, uint32_t k, uint32_t n,
                                   const char **tile, uint32_t *tile_m,
                                   uint32_t *tile_n) {
-    if (getenv("H3_DISABLE_MMA_LINEAR") != NULL) return 0;
+    if (h3_dev_get()->dev_disable_mma_linear) return 0;
     const int f16 = dtype == H3_GPU_F16;
     const int bf16 = dtype == H3_GPU_BF16;
     // K7 increment 10: f32 rides the tiles unconditionally. The user
@@ -1882,12 +1883,11 @@ int h3_gpu_linear(h3_gpu *opaque,
         (bias && !h3_gpu_require_elements(gpu, bias, output_dim, @"linear bias"))) return 0;
     // User tensor ops only if enabled and input/output is bf16
     if (!gpu.tensorOpsEnabled || input_dtype != H3_GPU_BF16) goto skip_tensor_ops;
-    const char *splitRowsValue = getenv("H3_NAX_SPLIT_ROWS");
+    int32_t split_rows = h3_dev_get()->dev_nax_split_rows;
     BOOL autoSplitRows = gpu.tensorOpsEnabled && rows > 2048 && rows <= 3072 &&
         (gpu.tensorOpsMode == 2 || gpu.tensorOpsMode == 3 ||
             gpu.tensorOpsMode == 4);
-    BOOL splitRows = rows > 2048 &&
-        (autoSplitRows || (splitRowsValue && *splitRowsValue));
+    BOOL splitRows = rows > 2048 && (autoSplitRows || split_rows >= 0);
     BOOL specializedRows = rows <= 2048 || splitRows;
     BOOL naxShape = gpu.tensorOpsMode == 1 ||
         (specializedRows && gpu.tensorOpsMode == 2 &&
@@ -1898,13 +1898,13 @@ int h3_gpu_linear(h3_gpu *opaque,
         (specializedRows && gpu.tensorOpsMode == 4 &&
             input_dim == 5376 && output_dim == 21504);
     if (naxShape && !bias && rows >= 128 &&
-        !getenv("H3_DISABLE_NAX_LINEAR") &&
+        !h3_dev_get()->dev_disable_nax_linear &&
         (input_dim % 32) == 0 && (output_dim % 64) == 0) {
         if (!h3_gpu_require_command(gpu)) return 0;
         uint32_t column_tiles = (output_dim + 63) / 64;
         BOOL morton4 = (rows <= 2048 || splitRows) &&
                         !(column_tiles % 4) &&
-                        getenv("H3_DISABLE_NAX_LINEAR_MORTON4") == NULL;
+                        !h3_dev_get()->dev_disable_nax_linear_morton4;
         id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
             gpu, morton4 ? @"h3_linear_nax_r128_morton4_bf16" :
                             @"h3_linear_nax_r128_bf16");
@@ -1913,12 +1913,8 @@ int h3_gpu_linear(h3_gpu *opaque,
             return 0;
         }
         uint32_t splitAt = splitRows ? 2048 : rows;
-        if (splitRows) {
-            unsigned long requested = splitRowsValue ?
-                strtoul(splitRowsValue, NULL, 10) : 0;
-            if (requested >= 128 && requested <= 2048)
-                splitAt = (uint32_t)requested;
-        }
+        if (splitRows && split_rows >= 128 && split_rows <= 2048)
+            splitAt = (uint32_t)split_rows;
         uint32_t dispatches = 0;
         for (uint32_t rowOffset = 0; rowOffset < rows;
                 rowOffset += splitAt) @autoreleasepool {
@@ -1956,7 +1952,7 @@ int h3_gpu_linear(h3_gpu *opaque,
 skip_tensor_ops:
     // Use tiled metal shader for a specific use-case
     if (input_dtype != H3_GPU_F32) goto skip_tiled;
-    if (!getenv("H3_SCALAR_PATCH") && rows >= 16 && output_dim == 5376 &&
+    if (!h3_dev_get()->dev_scalar_patch && rows >= 16 && output_dim == 5376 &&
         (input_dim == 32 || input_dim == 96)) {
         linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
         const h3_gpu_tensor *bias_buffer = bias ? bias : input;
@@ -1993,7 +1989,7 @@ skip_tiled:
     // territory" means; K7 increment 10 removed MPSGraph from every
     // linear function, so gate declines (rows < 32 or N < 256 — the
     // measured small-shape floor, K % 32 != 0, families outside 7-9,
-    // H3_DISABLE_MMA_LINEAR for A/B runs) fall straight through to
+    // dev-disable-mma-linear for A/B runs) fall straight through to
     // the naive 16x16 kernels below.
     {
         const char *tile_name = NULL;
@@ -2071,7 +2067,7 @@ skip_tiled:
         }
     }
     // K7 increment 10: MPSGraph is gone from every linear function;
-    // gate declines (K % 32 != 0, family, H3_DISABLE_MMA_LINEAR) fall
+    // gate declines (K % 32 != 0, family, dev-disable-mma-linear) fall
     // straight to the naive 16x16 kernel below — the universal floor
     // for small and odd shapes.
     // Use metal shader for the remaining shapes
@@ -2138,11 +2134,11 @@ static int h3_gpu_qkv_rope_impl(h3_gpu *opaque,
         rope_half * 2 > head_dim) return 0;
     qkv_args args = {sequence, heads, head_dim, rope_half, grouped, epsilon};
     if (head_dim == 128 && !(heads % 4) &&
-        !getenv("H3_DISABLE_COOP_QKV")) {
+        !h3_dev_get()->dev_disable_coop_qkv) {
         if (!h3_gpu_require_command(gpu)) return 0;
         NSString *name_coop_uncached = [NSString stringWithFormat:@"h3_qkv_rope_coop_uncached_%@", gpu_dtypes[dtype].str];
         NSString *name_coop = [NSString stringWithFormat:@"h3_qkv_rope_coop_%@", gpu_dtypes[dtype].str];
-        NSString *name = getenv("H3_DISABLE_CACHED_QKV") ? name_coop_uncached : name_coop;
+        NSString *name = h3_dev_get()->dev_disable_cached_qkv ? name_coop_uncached : name_coop;
         id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < head_dim) {
             h3_gpu_set_error(gpu,
@@ -2241,8 +2237,8 @@ int h3_gpu_grouped_qkv_linear_rope(h3_gpu *opaque,
         rope_half == 48 &&
         (gpu.tensorOpsMode == 1 || gpu.tensorOpsMode == 3 ||
          gpu.tensorOpsMode == 4) &&
-        !getenv("H3_DISABLE_NAX_LINEAR") &&
-        !getenv("H3_DISABLE_SPLIT_NAX_QKV");
+        !h3_dev_get()->dev_disable_nax_linear &&
+        !h3_dev_get()->dev_disable_split_nax_qkv;
     if (candidate) {
         size_t projected = (size_t)rows * inner;
         size_t rope_count = (size_t)rows * rope_half;
@@ -2263,7 +2259,7 @@ int h3_gpu_grouped_qkv_linear_rope(h3_gpu *opaque,
             !h3_gpu_require_dtype(gpu, key, projected, H3_GPU_BF16, @"split key") ||
             !h3_gpu_require_dtype(gpu, value, projected, H3_GPU_BF16, @"split value") ||
             !h3_gpu_require_command(gpu)) return 0;
-        uint32_t headMajor = getenv("H3_DISABLE_HEAD_MAJOR_SDPA") == NULL;
+        uint32_t headMajor = !h3_dev_get()->dev_disable_head_major_sdpa;
         typedef struct {
             uint32_t rows, input_dim, heads, head_dim, rope_half, head_major;
             float epsilon;
@@ -2517,7 +2513,7 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
      * video VAE decoder) rides the f32 flash kernel; everything else
      * (causal, other dims, batch, head-major output) stays on the
      * graph until the arc's later increments cover them. A decline
-     * (H3_DISABLE_SDPA_FLASH, family < 7) or a failed attempt falls
+     * (dev-disable-sdpa-flash, family < 7) or a failed attempt falls
      * through to the graph — the A/B hatch must not fail the call. */
     if (input_dtype == H3_GPU_F32 && output_dtype == H3_GPU_F32 &&
         batch == 1 && !causal && !outputHeadMajor && head_dim == 64) {
@@ -2619,13 +2615,13 @@ int h3_gpu_sdpa_head_major_output(
 // emulated bf16 path widens to exact fp32 and runs fp32 MMAs (the
 // only correct option below family 9, where the native bfloat simdgroup
 // path silently corrupts — 2026-12-11 probe); family 9+ routes the
-// direct structure to the native-bf16 kernel. H3_DISABLE_SDPA_FLASH
+// direct structure to the native-bf16 kernel. dev-disable-sdpa-flash
 // opts out (the MPSGraph fallback is gone, so this is now a hard
 // error, kept for proving the flash kernel is load-bearing).
 static int h3_gpu_sdpa_flash_ok(H3GPU *gpu, uint32_t sequence,
                                 uint32_t heads, uint32_t head_dim,
                                 uint32_t expect_head_dim) {
-    if (getenv("H3_DISABLE_SDPA_FLASH") != NULL) return 0;
+    if (h3_dev_get()->dev_disable_sdpa_flash) return 0;
     if (!gpu.caps.apple7) return 0;
     if (head_dim != expect_head_dim || !sequence || !heads) return 0;
     return 1;
@@ -2769,7 +2765,7 @@ static int h3_sdpa_flash_dispatch(h3_gpu *opaque, h3_gpu_tensor *output,
 // hardware MMA the staged structure should reach f16-class rates and
 // the native crossover should land near f16's ~16,384 — unmeasured
 // until an M3/M4+ machine, so the shared constant keeps E11.1's value
-// until the A/B says otherwise. H3_FLASH_BF16_MODE=direct|staged pins
+// until the A/B says otherwise. dev-flash-bf16-mode=direct|staged pins
 // one for benchmarking.
 //
 // Family 9+ only: the native bfloat simdgroup path silently corrupts
@@ -2785,7 +2781,7 @@ int h3_gpu_sdpa_flash_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                            int output_head_major) {
     const H3GPU *gpu = GPU(opaque);
     if (!gpu.caps.apple9) return 0;
-    const char *mode = getenv("H3_FLASH_BF16_MODE");
+    const char *mode = h3_dev_get()->dev_flash_bf16_mode;
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
     else if (mode && strcmp(mode, "staged") == 0) staged = 1;
@@ -2812,7 +2808,7 @@ int h3_gpu_sdpa_flash_bf16_emu(h3_gpu *opaque, h3_gpu_tensor *output,
                                const h3_gpu_tensor *value, uint32_t sequence,
                                uint32_t heads, uint32_t head_dim, float scale,
                                int output_head_major) {
-    const char *mode = getenv("H3_FLASH_BF16_MODE");
+    const char *mode = h3_dev_get()->dev_flash_bf16_mode;
     int staged = sequence > H3_FLASH_BF16_DIRECT_MAX;
     int staged8 = 0;
     if (mode && strcmp(mode, "direct") == 0) staged = 0;
@@ -2848,8 +2844,8 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
      * 28,800 — the K/V restreaming decline, E11.1) and the 4-sg
      * staged kernel's ~6.6 ceiling. It also folds away the V^T
      * pre-pass, so the f16 route is one kernel at every sequence.
-     * H3_FLASH_F16_MODE=direct|staged|staged8 pins one for A/B. */
-    const char *mode = getenv("H3_FLASH_F16_MODE");
+     * dev-flash-f16-mode=direct|staged|staged8 pins one for A/B. */
+    const char *mode = h3_dev_get()->dev_flash_f16_mode;
     int staged8 = 1;
     int direct = 0;
     if (mode && strcmp(mode, "direct") == 0) { staged8 = 0; direct = 1; }
@@ -2871,7 +2867,7 @@ int h3_gpu_sdpa_flash_f16(h3_gpu *opaque, h3_gpu_tensor *output,
 // D=128 gate never covered. Staged structure (E5 family) at the
 // direct family's eight simdgroups: raw V staged inside the kernel,
 // no V^T pre-pass, 256 threads. Routed from
-// h3_gpu_sdpa_impl; the gate (family 7+, H3_DISABLE_SDPA_FLASH opts
+// h3_gpu_sdpa_impl; the gate (family 7+, dev-disable-sdpa-flash opts
 // out) matches the bf16/f16 family. The graph fallback still serves
 // declines for A/B.
 static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
@@ -2889,7 +2885,7 @@ static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
 // K7 increment 16: the bf16 head_dim-72 flash entry (the Qwen vision
 // encoder). The emulated staged structure zero-pads 72 to the family's
 // 64-dim QK block; no mode hatch — the A/B against the MPSGraph
-// incumbent is H3_DISABLE_SDPA_FLASH (the graph is the fallback, per
+// incumbent is dev-disable-sdpa-flash (the graph is the fallback, per
 // the arc's standing rule). One dispatch: the staged kernel folds the
 // V transpose into its cooperative load (no V^T pre-pass).
 static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
@@ -2911,7 +2907,7 @@ static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
 // plus h3_sdpa_flash_d256_causal_direct_f32; staged K is infeasible
 // at D=256 f32 (a 32-token K tile is the whole 32 KiB threadgroup
 // budget). No mode hatch — the A/B against the MPSGraph incumbent is
-// H3_DISABLE_SDPA_FLASH (the graph is the fallback, per the arc's
+// dev-disable-sdpa-flash (the graph is the fallback, per the arc's
 // standing rule).
 static int h3_sdpa_flash_f32_d256_causal(h3_gpu *opaque,
                                          h3_gpu_tensor *output,
@@ -3591,14 +3587,14 @@ int h3_gpu_conv3d_dense_f32(h3_gpu *opaque, h3_gpu_tensor *output,
     // Tile pick: measured 2026-12-15 (M1 Max), m64n128 ties or beats
     // m32n256 on every dense encoder shape (m32n256's N=256 tile wastes
     // half its width when c_out=128), so the default is m64n128;
-    // H3_CONV3D_MMA_TILE=32|64|256 still forces for future A/B runs.
+    // dev-conv3d-mma-tile=32|64|256 still forces for future A/B runs.
     // Narrow-N exception: c_out <= 32 takes m256n32 — the n128 tile
     // wastes >=75% of the MMA work at c_out=24 (LUP conv_out measured
     // 1.19 TF ~= 6.11 x 24/128, pure waste bound); n32 cuts it to
     // 1.33x. Only when c_out <= 32 (grid_y stays 1; wider c_out would
     // multiply input re-reads by the extra y-tiles).
-    const char *env_tile = getenv("H3_CONV3D_MMA_TILE");
-    int force_tile = env_tile ? atoi(env_tile) : 0;
+    int32_t dev_tile = h3_dev_get()->dev_conv3d_mma_tile;
+    int force_tile = dev_tile >= 0 ? (int)dev_tile : 0;
     const char *tile_name;
     uint32_t tile_m, tile_n;
     if (force_tile == 32) {
@@ -4446,13 +4442,13 @@ static int h3_gpu_fc1_swiglu_nax_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, (size_t)rows * hidden_dim, H3_GPU_BF16, @"NAX FC1 output") ||
         !rows || (input_dim % 32) || (hidden_dim % 64) ||
         !h3_gpu_require_command(gpu)) return 0;
-    BOOL morton = getenv("H3_DISABLE_NAX_MORTON") == NULL &&
-                  getenv("H3_DISABLE_NAX_MORTON_FC1") == NULL;
+    BOOL morton = !h3_dev_get()->dev_disable_nax_morton &&
+                  !h3_dev_get()->dev_disable_nax_morton_fc1;
     uint32_t row_tiles = (rows + 127) / 128;
     uint32_t column_tiles = (hidden_dim + 63) / 64;
     BOOL morton4 = morton && !(column_tiles % 4) &&
-                   getenv("H3_DISABLE_NAX_MORTON4") == NULL &&
-                   getenv("H3_DISABLE_NAX_MORTON4_FC1") == NULL;
+                   !h3_dev_get()->dev_disable_nax_morton4 &&
+                   !h3_dev_get()->dev_disable_nax_morton4_fc1;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, morton4 ? @"h3_fc1_swiglu_nax_r128_morton4_bf16" :
         morton ? @"h3_fc1_swiglu_nax_r128_morton_bf16" :
@@ -4510,13 +4506,13 @@ int h3_gpu_mlp_nax_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, (size_t)rows * output_dim, H3_GPU_BF16, @"NAX FC2 output") ||
         !h3_gpu_fc1_swiglu_nax_bf16(opaque, activated, input, fc1_weight,
                                      rows, input_dim, hidden_dim)) return 0;
-    BOOL morton = getenv("H3_DISABLE_NAX_MORTON") == NULL &&
-                  getenv("H3_DISABLE_NAX_MORTON_FC2") == NULL;
+    BOOL morton = !h3_dev_get()->dev_disable_nax_morton &&
+                  !h3_dev_get()->dev_disable_nax_morton_fc2;
     uint32_t row_tiles = (rows + 127) / 128;
     uint32_t column_tiles = (output_dim + 63) / 64;
     BOOL morton4 = morton && !(column_tiles % 4) &&
-                   getenv("H3_DISABLE_NAX_MORTON4") == NULL &&
-                   getenv("H3_DISABLE_NAX_MORTON4_FC2") == NULL;
+                   !h3_dev_get()->dev_disable_nax_morton4 &&
+                   !h3_dev_get()->dev_disable_nax_morton4_fc2;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, morton4 ? @"h3_linear_nax_r128_morton4_bf16" :
         morton ? @"h3_linear_nax_r128_morton_bf16" :
@@ -4572,7 +4568,7 @@ static int h3_gpu_quantize_bf16_int8_rows(
         !h3_gpu_require_command(gpu)) return 0;
     BOOL vector_quantizer =
         [label isEqualToString:@"int8 MLP FC2 input"] ||
-        getenv("H3_INT8_VECTOR_QUANT");
+        h3_dev_get()->dev_int8_vector_quant;
     NSString *kernel = vector_quantizer ?
         @"h3_quantize_rows_bf16_to_int8" :
         @"h3_quantize_rows_scalar_bf16_to_int8";
@@ -4660,11 +4656,11 @@ static int h3_gpu_quantize_bf16_int8_groups(
         !h3_gpu_require_command(gpu)) return 0;
     BOOL scalar128 = use_int8_128t_quantizer && rows <= 2048;
     BOOL cached128 = scalar128 && group_size == 1024;
-    const char *cache_override = getenv("H3_INT8_GROUP_QUANT_128_CACHE");
+    const char *cache_override = h3_dev_get()->dev_int8_group_quant_128_cache;
     if (cache_override)
         cached128 = cached128 && *cache_override &&
             strcmp(cache_override, "0");
-    NSString *kernel = getenv("H3_INT8_VECTOR_QUANT") ?
+    NSString *kernel = h3_dev_get()->dev_int8_vector_quant ?
         @"h3_quantize_groups_bf16_to_int8" : cached128 ?
         @"h3_quantize_groups_scalar128_cached_bf16_to_int8" : scalar128 ?
         @"h3_quantize_groups_scalar128_bf16_to_int8" :
@@ -4736,10 +4732,10 @@ static int h3_gpu_linear_int8_bf16_layout(
                    padded_rows, input_dim, 1.0f,
                    @"int8 linear input")) return 0;
     BOOL local_scales = use_int8_cached_scales &&
-        getenv("H3_DISABLE_INT8_LOCAL_SCALES") == NULL;
+        !h3_dev_get()->dev_disable_int8_local_scales;
     BOOL known_linear = local_scales && rows <= 2048 && input_dim == 7168 &&
         output_dim == 5376 &&
-        getenv("H3_DISABLE_INT8_LINEAR_KNOWN") == NULL;
+        !h3_dev_get()->dev_disable_int8_linear_known;
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, known_linear ? @"h3_linear_local_scales_nax_r128_k7168_int8" :
              local_scales ? @"h3_linear_local_scales_nax_r128_int8" :
@@ -4823,7 +4819,7 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     uint32_t fc2_scale_groups = hidden_dim / 1024u;
     size_t activation_capacity = (size_t)padded_rows *
         MAX(input_dim, hidden_dim);
-    const char *stage = getenv("H3_INT8_MLP_STAGE");
+    const char *stage = h3_dev_get()->dev_int8_mlp_stage;
     BOOL int8_fc1 = !stage || (strcmp(stage, "fc2") &&
                                strcmp(stage, "bf16"));
     BOOL int8_fc2 = !stage || (strcmp(stage, "fc1") &&
@@ -4895,23 +4891,21 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         return 0;
     }
     float activation_clip = 1.0f;
-    const char *clip_value = getenv("H3_INT8_ACTIVATION_CLIP");
-    if (clip_value) {
-        float parsed = strtof(clip_value, NULL);
-        if (parsed >= 0.1f && parsed <= 1.0f) activation_clip = parsed;
-    }
+    float clip_value = h3_dev_get()->dev_int8_activation_clip;
+    if (clip_value != -1.0f && clip_value >= 0.1f && clip_value <= 1.0f)
+        activation_clip = clip_value;
     BOOL grouped_fc2 = int8_fc2 && !use_int8_row_fc2;
     BOOL row_fc2_n256 = use_int8_row_fc2 && rows <= 2048;
     BOOL grouped_fc2_local = grouped_fc2 &&
-        getenv("H3_INT8_GROUP_FC2_THREADGROUP") == NULL;
+        !h3_dev_get()->dev_disable_int8_group_fc2_threadgroup;
     BOOL grouped_fc2_local128 = grouped_fc2 &&
-        getenv("H3_INT8_GROUP_FC2_LOCAL128") != NULL;
+        h3_dev_get()->dev_int8_group_fc2_local128;
     BOOL int8_fc1_local = int8_fc1 &&
-        getenv("H3_INT8_FC1_LOCAL") != NULL;
+        h3_dev_get()->dev_int8_fc1_local;
     BOOL int8_fc1_known = int8_fc1 && input_dim == 5376 &&
         use_int8_fc1_known_k;
     BOOL int8_fc1_full = int8_fc1_known &&
-        getenv("H3_DISABLE_FC1_FULL_K") == NULL;
+        !h3_dev_get()->dev_disable_fc1_full_k;
     uint32_t row_tiles = padded_rows / 128;
     if (input_is_quantized && !int8_fc1) {
         h3_gpu_set_error(gpu,
@@ -5193,7 +5187,7 @@ int h3_gpu_gate_adaln_bf16(
     gate_adaln_args args = {
         rows, width, slots, gate_slot, shift_slot, scale_slot, epsilon
     };
-    NSString *pipeline_name = getenv("H3_DISABLE_EXACT_SIMD_GATE_ADALN") ?
+    NSString *pipeline_name = h3_dev_get()->dev_disable_exact_simd_gate_adaln ?
         @"h3_gate_adaln_bf16" : @"h3_gate_adaln_exact_simd_bf16";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, pipeline_name);
@@ -5273,7 +5267,7 @@ int h3_gpu_gate_adaln_quantize_int8(
         rows, width, slots, gate_slot, shift_slot, scale_slot, epsilon
     };
     NSString *pipeline_name = width == 5376 &&
-        getenv("H3_DISABLE_VECTOR_GATE_ADALN") == NULL ?
+        !h3_dev_get()->dev_disable_vector_gate_adaln ?
         @"h3_gate_adaln_quantize_int8" :
         @"h3_gate_adaln_quantize_scalar_int8";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
@@ -5367,9 +5361,9 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     BOOL fused_rope = use_int8_fused_qkv_rope;
     BOOL local_scales = fused_rope && rows > 2048 &&
         use_int8_cached_scales &&
-        getenv("H3_DISABLE_QKV_LOCAL_SCALES") == NULL;
+        !h3_dev_get()->dev_disable_qkv_local_scales;
     BOOL full_k = fused_rope && input_dim == 5376u &&
-        getenv("H3_DISABLE_QKV_FULL_K") == NULL;
+        !h3_dev_get()->dev_disable_qkv_full_k;
     id<MTLComputePipelineState> projection = h3_gpu_pipeline(
         gpu, local_scales && full_k ?
             @"h3_qkv_project_split_rope_local_scales_nax_r128_k5376_morton4_int8" :
@@ -5397,7 +5391,7 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     uint32_t rms_mode = 1u;
     if (fused_rope && rows <= 2048 && use_int8_vector_qkv_rms)
         rms_mode |= 2u;
-    if (fused_rope && getenv("H3_DISABLE_VECTOR_QKV_ROPE") == NULL)
+    if (fused_rope && !h3_dev_get()->dev_disable_vector_qkv_rope)
         rms_mode |= 4u;
     qkv_project_rope_args args = {
         rows, input_dim, heads, head_dim, rope_half, rms_mode, epsilon
@@ -6873,11 +6867,11 @@ h3_veda_gpu_pass *h3_veda_gpu_pass_create(
      * attention takes FP16 queries, keys and values, so its gathers write
      * FP16 copies; the scalar kernel's write FP32. TensorOps runs only on
      * the M5's Neural Accelerators and only in the modes that include
-     * attention; H3_VEDA_MPP=0 turns the path off for A/B runs. */
+     * attention; dev-veda-mpp=0 turns the path off for A/B runs. */
     int mpp = gpu.tensorOpsEnabled &&
               (gpu.tensorOpsMode == 1 || gpu.tensorOpsMode == 2 ||
                gpu.tensorOpsMode == 3);
-    const char *mpp_force = getenv("H3_VEDA_MPP");
+    const char *mpp_force = h3_dev_get()->dev_veda_mpp;
     if (mpp_force && !strcmp(mpp_force, "0"))
         mpp = 0;
     else if (mpp_force && !strcmp(mpp_force, "1") && gpu.tensorOpsEnabled)
