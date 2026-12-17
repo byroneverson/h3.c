@@ -4631,7 +4631,7 @@ static int h3_gpu_quantize_bf16_int8_groups(
                         const h3_gpu_tensor *input, uint32_t rows,
                         uint32_t dispatch_rows, uint32_t columns,
                         uint32_t group_size,
-                        int use_slower_grouped_quantizer) {
+                        int use_int8_128t_quantizer) {
     H3GPU *gpu = GPU(opaque);
     if (!group_size || (group_size % 4)) return 0;
     uint32_t groups = (columns + group_size - 1) / group_size;
@@ -4641,7 +4641,7 @@ static int h3_gpu_quantize_bf16_int8_groups(
         !h3_gpu_require_dtype(gpu, output, (size_t)dispatch_rows * columns, H3_GPU_I8, @"grouped int8 output") ||
         !h3_gpu_require_dtype(gpu, scales, (size_t)dispatch_rows * groups, H3_GPU_F32, @"grouped int8 scales") ||
         !h3_gpu_require_command(gpu)) return 0;
-    BOOL scalar128 = !use_slower_grouped_quantizer && rows <= 2048;
+    BOOL scalar128 = use_int8_128t_quantizer && rows <= 2048;
     const char *quantizer_override = getenv("H3_INT8_GROUP_QUANT_128");
     if (quantizer_override)
         scalar128 = *quantizer_override && strcmp(quantizer_override, "0");
@@ -4701,7 +4701,7 @@ static int h3_gpu_linear_int8_bf16_layout(
                             const h3_gpu_tensor *weight_scales,
                             uint32_t rows, uint32_t input_dim,
                             uint32_t output_dim,
-                            int use_slower_uncached_int8_scales,
+                            int use_int8_cached_scales,
                             BOOL headMajorInput, uint32_t heads,
                             uint32_t headDim) {
     H3GPU *gpu = GPU(opaque);
@@ -4713,7 +4713,7 @@ static int h3_gpu_linear_int8_bf16_layout(
         !h3_gpu_require_dtype(gpu, output, (size_t)rows * output_dim, H3_GPU_BF16, @"int8 linear output") ||
         !h3_gpu_require_command(gpu)) return 0;
     if (headMajorInput) {
-        if (use_slower_uncached_int8_scales || heads * headDim != input_dim ||
+        if (!use_int8_cached_scales || heads * headDim != input_dim ||
             !h3_gpu_quantize_bf16_int8_head_major_rows(
                 opaque, quantized_input, input_scales, input, rows,
                 padded_rows, heads, headDim)) return 0;
@@ -4721,7 +4721,7 @@ static int h3_gpu_linear_int8_bf16_layout(
                    opaque, quantized_input, input_scales, input, rows,
                    padded_rows, input_dim, 1.0f,
                    @"int8 linear input")) return 0;
-    BOOL local_scales = !use_slower_uncached_int8_scales &&
+    BOOL local_scales = use_int8_cached_scales &&
         getenv("H3_DISABLE_INT8_LOCAL_SCALES") == NULL;
     BOOL known_linear = local_scales && rows <= 2048 && input_dim == 7168 &&
         output_dim == 5376 &&
@@ -4765,11 +4765,11 @@ int h3_gpu_linear_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                             const h3_gpu_tensor *weight_scales,
                             uint32_t rows, uint32_t input_dim,
                             uint32_t output_dim,
-                            int use_slower_uncached_int8_scales) {
+                            int use_int8_cached_scales) {
     return h3_gpu_linear_int8_bf16_layout(
         opaque, output, quantized_input, input_scales, input, weight,
         weight_scales, rows, input_dim, output_dim,
-        use_slower_uncached_int8_scales, NO, 0, 0);
+        use_int8_cached_scales, NO, 0, 0);
 }
 
 int h3_gpu_linear_int8_head_major_bf16(
@@ -4800,8 +4800,8 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
                          const h3_gpu_tensor *fc2_bf16, uint32_t rows,
                          uint32_t input_dim, uint32_t hidden_dim,
                          uint32_t output_dim,
-                         int use_slower_grouped_quantizer,
-                         int use_slower_dynamic_fc1_k,
+                         int use_int8_128t_quantizer,
+                         int use_int8_fc1_known_k,
                          int use_int8_row_fc2,
                          int input_is_quantized) {
     H3GPU *gpu = GPU(opaque);
@@ -4895,7 +4895,7 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
     BOOL int8_fc1_local = int8_fc1 &&
         getenv("H3_INT8_FC1_LOCAL") != NULL;
     BOOL int8_fc1_known = int8_fc1 && input_dim == 5376 &&
-        !use_slower_dynamic_fc1_k;
+        use_int8_fc1_known_k;
     const char *known_override = getenv("H3_INT8_FC1_KNOWN");
     if (known_override)
         int8_fc1_known = int8_fc1 && input_dim == 5376 &&
@@ -4947,7 +4947,7 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_quantize_bf16_int8_groups(
             opaque, quantized_activation, activation_scales, activated, rows,
             padded_rows, hidden_dim, 1024,
-            use_slower_grouped_quantizer)) return 0;
+            use_int8_128t_quantizer)) return 0;
     if (int8_fc2 && !grouped_fc2 &&
         !h3_gpu_quantize_bf16_int8_rows(
             opaque, quantized_activation, activation_scales, activated, rows,
@@ -5317,9 +5317,9 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
                                  uint32_t heads, uint32_t head_dim,
                                  uint32_t rope_half, float epsilon,
                                  int input_is_quantized,
-                                 int use_slower_unfused_qkv_rope,
-                                 int use_slower_scalar_qkv_rms,
-                                 int use_slower_uncached_int8_scales) {
+                                 int use_int8_fused_qkv_rope,
+                                 int use_int8_vector_qkv_rms,
+                                 int use_int8_cached_scales) {
     H3GPU *gpu = GPU(opaque);
     gpu.headMajorSDPAInputs = NO;
     uint32_t inner = heads * head_dim;
@@ -5354,10 +5354,10 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     if (!input_is_quantized && !h3_gpu_quantize_bf16_int8_rows(
             opaque, quantized_input, input_scales, input, rows, padded_rows,
             input_dim, 1.0f, @"int8 QKV input")) return 0;
-    BOOL fused_rope = !use_slower_unfused_qkv_rope &&
+    BOOL fused_rope = use_int8_fused_qkv_rope &&
         getenv("H3_DISABLE_FUSED_INT8_QKV_ROPE") == NULL;
     BOOL local_scales = fused_rope && rows > 2048 &&
-        !use_slower_uncached_int8_scales &&
+        use_int8_cached_scales &&
         getenv("H3_DISABLE_QKV_LOCAL_SCALES") == NULL;
     BOOL full_k = fused_rope && input_dim == 5376u &&
         getenv("H3_DISABLE_QKV_FULL_K") == NULL;
@@ -5386,7 +5386,7 @@ int h3_gpu_grouped_qkv_linear_rope_int8(
     /* The historical layout field now carries fused-epilogue mode bits:
      * bit 1 selects ordered BF16x4 RMS loads, bit 2 packs norm/RoPE by four. */
     uint32_t rms_mode = 1u;
-    if (fused_rope && rows <= 2048 && !use_slower_scalar_qkv_rms &&
+    if (fused_rope && rows <= 2048 && use_int8_vector_qkv_rms &&
         getenv("H3_DISABLE_VECTOR_QKV_RMS") == NULL)
         rms_mode |= 2u;
     if (fused_rope && getenv("H3_DISABLE_VECTOR_QKV_ROPE") == NULL)

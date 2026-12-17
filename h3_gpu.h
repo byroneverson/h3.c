@@ -546,7 +546,7 @@ int h3_gpu_linear_int8_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                             const h3_gpu_tensor *weight_scales,
                             uint32_t rows, uint32_t input_dim,
                             uint32_t output_dim,
-                            int use_slower_uncached_int8_scales);
+                            int use_int8_cached_scales);
 /* Consume SDPA's native [head,row,dimension] BF16 layout without a full
  * BF16 transpose, gathering directly into the projection's row-major int8. */
 int h3_gpu_linear_int8_head_major_bf16(
@@ -571,8 +571,8 @@ int h3_gpu_mlp_int8_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                          const h3_gpu_tensor *fc2_bf16, uint32_t rows,
                          uint32_t input_dim, uint32_t hidden_dim,
                          uint32_t output_dim,
-                         int use_slower_grouped_quantizer,
-                         int use_slower_dynamic_fc1_k,
+                         int use_int8_128t_quantizer,
+                         int use_int8_fc1_known_k,
                          int use_int8_row_fc2,
                          int input_is_quantized);
 int h3_gpu_gelu(h3_gpu *gpu, h3_gpu_tensor *output,
@@ -640,9 +640,9 @@ int h3_gpu_grouped_qkv_linear_rope_int8(h3_gpu *gpu,
                                         uint32_t heads, uint32_t head_dim,
                                         uint32_t rope_half, float epsilon,
                                         int input_is_quantized,
-                                        int use_slower_unfused_qkv_rope,
-                                        int use_slower_scalar_qkv_rms,
-                                        int use_slower_uncached_int8_scales);
+                                        int use_int8_fused_qkv_rope,
+                                        int use_int8_vector_qkv_rms,
+                                        int use_int8_cached_scales);
 int h3_gpu_embedding(h3_gpu *gpu, h3_gpu_tensor *output,
                      const h3_gpu_tensor *weight,
                      const h3_gpu_tensor *token_ids, uint32_t tokens,

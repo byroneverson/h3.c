@@ -60,11 +60,21 @@ h3_config *h3_config_load(const char *filepath) {
             @"token-reduction", @"ssd-streaming", @"use-int8-row-fc2", @"use-reference-rope",
             @"sparse", @"sol-tau", @"sol-min-tokens", @"sol-start-fraction",
             @"veda-predictor", @"veda-sparsity", @"veda-reference-sparsity",
-            @"use-slower-bf16-mlp", @"use-slower-bf16-qkv", @"use-slower-bf16-attention-output",
-            @"use-slower-row-major-attention-output", @"use-slower-unfused-int8-inputs",
-            @"use-slower-unfused-qkv-rope", @"use-slower-scalar-qkv-rms",
+            @"use-int8-mlp", @"use-int8-qkv", @"use-int8-attention-out",
+            @"use-int8-fused-inputs", @"use-int8-cached-scales",
+            @"use-int8-fc1-known-k", @"use-int8-128t-quantizer",
+            @"use-int8-fused-qkv-rope", @"use-int8-vector-qkv-rms",
+            @"use-int8-head-major-attention-out",
+            // Deprecated inverted aliases of the use-int8-* keys above;
+            // honored when the new key is absent (see the parse block).
+            @"use-slower-bf16-mlp", @"use-slower-bf16-qkv",
+            @"use-slower-bf16-attention-output",
+            @"use-slower-unfused-int8-inputs",
             @"use-slower-uncached-int8-scales", @"use-slower-dynamic-fc1-k",
-            @"use-slower-grouped-quantizer", @"profile", @"info", nil];
+            @"use-slower-grouped-quantizer",
+            @"use-slower-row-major-attention-output",
+            @"use-slower-unfused-qkv-rope", @"use-slower-scalar-qkv-rms",
+            @"profile", @"info", nil];
 
         for (NSString *key in dict.allKeys) {
             if (![validKeys containsObject:key]) {
@@ -99,6 +109,25 @@ h3_config *h3_config_load(const char *filepath) {
             if (dict[keyStr]) { \
                 if (!h3_validate_type(dict[keyStr], [NSNumber class], keyStr)) hasError = YES; \
                 else targetField = [dict[keyStr] boolValue]; \
+            }
+
+        /* Deprecated inverted aliases: the old use-slower-* int8 keys were
+         * replaced by use-int8-* keys with the logic reversed (the new keys
+         * default true: use the int8 route wherever the hardware allows,
+         * apple10). An old key is honored only when its new counterpart is
+         * absent; a warning is printed when the old value was true, since
+         * that now inverts the route to its slower variant. */
+        #define PARSE_DEPRECATED_BOOL_ALIAS(oldKey, newKey, targetField) \
+            if (dict[oldKey]) { \
+                if (!h3_validate_type(dict[oldKey], [NSNumber class], oldKey)) hasError = YES; \
+                else { \
+                    BOOL oldValue = [dict[oldKey] boolValue]; \
+                    if (!dict[newKey]) targetField = !oldValue; \
+                    if (oldValue) \
+                        fprintf(stderr, "Config Warning: '%s' is deprecated; " \
+                                "use '%s' instead (int8 routes now default on).\n", \
+                                [oldKey UTF8String], [newKey UTF8String]); \
+                } \
             }
 
         PARSE_INT(@"width", config->width);
@@ -379,16 +408,29 @@ h3_config *h3_config_load(const char *filepath) {
             h3_dup_string(dict, @"veda-predictor", &hasError);
         PARSE_FLOAT(@"veda-sparsity", config->veda_sparsity);
         PARSE_FLOAT(@"veda-reference-sparsity", config->veda_reference_sparsity);
-        PARSE_BOOL(@"use-slower-bf16-mlp", config->use_slower_bf16_mlp);
-        PARSE_BOOL(@"use-slower-bf16-qkv", config->use_slower_bf16_qkv);
-        PARSE_BOOL(@"use-slower-bf16-attention-output", config->use_slower_bf16_attention_output);
-        PARSE_BOOL(@"use-slower-row-major-attention-output", config->use_slower_row_major_attention_output);
-        PARSE_BOOL(@"use-slower-unfused-int8-inputs", config->use_slower_unfused_int8_inputs);
-        PARSE_BOOL(@"use-slower-unfused-qkv-rope", config->use_slower_unfused_qkv_rope);
-        PARSE_BOOL(@"use-slower-scalar-qkv-rms", config->use_slower_scalar_qkv_rms);
-        PARSE_BOOL(@"use-slower-uncached-int8-scales", config->use_slower_uncached_int8_scales);
-        PARSE_BOOL(@"use-slower-dynamic-fc1-k", config->use_slower_dynamic_fc1_k);
-        PARSE_BOOL(@"use-slower-grouped-quantizer", config->use_slower_grouped_quantizer);
+        // int8 route tuning: new use-int8-* keys are canonical (default
+        // true); the old use-slower-* keys survive as deprecated inverted
+        // aliases so existing config files and studio keep working.
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-bf16-mlp", @"use-int8-mlp", config->use_int8_mlp);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-bf16-qkv", @"use-int8-qkv", config->use_int8_qkv);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-bf16-attention-output", @"use-int8-attention-out", config->use_int8_attention_out);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-unfused-int8-inputs", @"use-int8-fused-inputs", config->use_int8_fused_inputs);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-uncached-int8-scales", @"use-int8-cached-scales", config->use_int8_cached_scales);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-dynamic-fc1-k", @"use-int8-fc1-known-k", config->use_int8_fc1_known_k);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-grouped-quantizer", @"use-int8-128t-quantizer", config->use_int8_128t_quantizer);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-row-major-attention-output", @"use-int8-head-major-attention-out", config->use_int8_head_major_attention_out);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-unfused-qkv-rope", @"use-int8-fused-qkv-rope", config->use_int8_fused_qkv_rope);
+        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-scalar-qkv-rms", @"use-int8-vector-qkv-rms", config->use_int8_vector_qkv_rms);
+        PARSE_BOOL(@"use-int8-mlp", config->use_int8_mlp);
+        PARSE_BOOL(@"use-int8-qkv", config->use_int8_qkv);
+        PARSE_BOOL(@"use-int8-attention-out", config->use_int8_attention_out);
+        PARSE_BOOL(@"use-int8-fused-inputs", config->use_int8_fused_inputs);
+        PARSE_BOOL(@"use-int8-cached-scales", config->use_int8_cached_scales);
+        PARSE_BOOL(@"use-int8-fc1-known-k", config->use_int8_fc1_known_k);
+        PARSE_BOOL(@"use-int8-128t-quantizer", config->use_int8_128t_quantizer);
+        PARSE_BOOL(@"use-int8-fused-qkv-rope", config->use_int8_fused_qkv_rope);
+        PARSE_BOOL(@"use-int8-vector-qkv-rms", config->use_int8_vector_qkv_rms);
+        PARSE_BOOL(@"use-int8-head-major-attention-out", config->use_int8_head_major_attention_out);
 
         PARSE_BOOL(@"profile", config->profile);
         PARSE_BOOL(@"info", config->info);
@@ -396,6 +438,7 @@ h3_config *h3_config_load(const char *filepath) {
         #undef PARSE_INT
         #undef PARSE_FLOAT
         #undef PARSE_BOOL
+        #undef PARSE_DEPRECATED_BOOL_ALIAS
 
         if (hasError) {
             fprintf(stderr, "Error: Configuration validation failed.\n");

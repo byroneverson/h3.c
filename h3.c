@@ -375,8 +375,9 @@ static int h3_valid_config(h3_ctx *ctx,
                          "be combined with int8 row FC2");
         return 0;
     }
-    if (config->use_int8_row_fc2 && config->use_slower_bf16_mlp) {
-        h3_set_error(ctx, "int8 row FC2 cannot be combined with the BF16 MLP");
+    if (config->use_int8_row_fc2 && !config->use_int8_mlp) {
+        h3_set_error(ctx, "int8 row FC2 cannot be combined with the "
+                         "BF16 MLP fallback (use-int8-mlp)");
         return 0;
     }
     if (config->use_int8_row_fc2 && !h3_device(ctx)->metal4) {

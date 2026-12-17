@@ -148,16 +148,21 @@ typedef struct {
     char *veda_predictor;          // NULL: <model-dir>/veda/<released bundle>
     float veda_sparsity;           // fraction of video tiles dropped
     float veda_reference_sparsity; // 0: references stay dense-global
-    bool use_slower_bf16_mlp;
-    bool use_slower_bf16_qkv;
-    bool use_slower_bf16_attention_output;
-    bool use_slower_row_major_attention_output;
-    bool use_slower_unfused_int8_inputs;
-    bool use_slower_unfused_qkv_rope;
-    bool use_slower_scalar_qkv_rms;
-    bool use_slower_uncached_int8_scales;
-    bool use_slower_dynamic_fc1_k;
-    bool use_slower_grouped_quantizer;
+    // int8 (NAX) route tuning. All default true: use the int8 path
+    // wherever the hardware allows it (apple10 / tensor ops). None of
+    // these can enable int8 on their own — the hardware gate is the
+    // tensor-ops capability; a false value opts a route back to bf16
+    // or to the slower variant.
+    bool use_int8_mlp;
+    bool use_int8_qkv;
+    bool use_int8_attention_out;
+    bool use_int8_fused_inputs;
+    bool use_int8_cached_scales;
+    bool use_int8_fc1_known_k;
+    bool use_int8_128t_quantizer;
+    bool use_int8_fused_qkv_rope;
+    bool use_int8_vector_qkv_rms;
+    bool use_int8_head_major_attention_out;
 
     // Utility
     bool profile;
@@ -209,16 +214,16 @@ typedef struct {
     .veda_predictor = NULL, \
     .veda_sparsity = 0.9f, \
     .veda_reference_sparsity = 0.0f, \
-    .use_slower_bf16_mlp = false, \
-    .use_slower_bf16_qkv = false, \
-    .use_slower_bf16_attention_output = false, \
-    .use_slower_row_major_attention_output = false, \
-    .use_slower_unfused_int8_inputs = false, \
-    .use_slower_unfused_qkv_rope = false, \
-    .use_slower_scalar_qkv_rms = false, \
-    .use_slower_uncached_int8_scales = false, \
-    .use_slower_dynamic_fc1_k = false, \
-    .use_slower_grouped_quantizer = false, \
+    .use_int8_mlp = true, \
+    .use_int8_qkv = true, \
+    .use_int8_attention_out = true, \
+    .use_int8_fused_inputs = true, \
+    .use_int8_cached_scales = true, \
+    .use_int8_fc1_known_k = true, \
+    .use_int8_128t_quantizer = true, \
+    .use_int8_fused_qkv_rope = true, \
+    .use_int8_vector_qkv_rms = true, \
+    .use_int8_head_major_attention_out = true, \
     .profile = false, \
     .info = false \
 }

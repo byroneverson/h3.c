@@ -112,13 +112,13 @@ struct h3_dit {
     int int8_attention_out;
     int keep_bf16_qkv;
     int keep_bf16_attention_out;
-    int use_slower_row_major_attention_output;
-    int use_slower_unfused_int8_inputs;
-    int use_slower_unfused_qkv_rope;
-    int use_slower_scalar_qkv_rms;
-    int use_slower_uncached_int8_scales;
-    int use_slower_dynamic_fc1_k;
-    int use_slower_grouped_quantizer;
+    int use_int8_fused_inputs;
+    int use_int8_cached_scales;
+    int use_int8_fc1_known_k;
+    int use_int8_128t_quantizer;
+    int use_int8_fused_qkv_rope;
+    int use_int8_vector_qkv_rms;
+    int use_int8_head_major_attention_out;
     int use_int8_row_fc2;
     int use_f16_dit;
     int ssd_streaming;
@@ -2540,21 +2540,21 @@ h3_dit *h3_dit_load(h3_config *config,
     if (!dit->gpu) goto failed;
     dit->nax_mlp = dit->fused_mlp && h3_gpu_has_nax_mlp(dit->gpu);
     dit->int8_mlp = !dit->ssd_streaming && dit->fused_mlp &&
-                    !config->use_slower_bf16_mlp &&
+                    config->use_int8_mlp &&
                     h3_gpu_has_int8_mlp(dit->gpu);
-    dit->int8_qkv = !dit->ssd_streaming && !config->use_slower_bf16_qkv &&
+    dit->int8_qkv = !dit->ssd_streaming && config->use_int8_qkv &&
                     dit->sequence >= 128 &&
                     h3_gpu_has_int8_mlp(dit->gpu);
     dit->int8_attention_out = !dit->ssd_streaming &&
-                              !config->use_slower_bf16_attention_output &&
+                              config->use_int8_attention_out &&
                               dit->sequence >= 128 &&
                               h3_gpu_has_int8_mlp(dit->gpu);
-    dit->use_slower_row_major_attention_output = config->use_slower_row_major_attention_output;
-    dit->use_slower_unfused_int8_inputs = config->use_slower_unfused_int8_inputs;
-    dit->use_slower_unfused_qkv_rope = config->use_slower_unfused_qkv_rope;
-    dit->use_slower_scalar_qkv_rms = config->use_slower_scalar_qkv_rms;
-    dit->use_slower_uncached_int8_scales = config->use_slower_uncached_int8_scales;
-    dit->use_slower_dynamic_fc1_k = config->use_slower_dynamic_fc1_k;
+    dit->use_int8_fused_inputs = config->use_int8_fused_inputs;
+    dit->use_int8_cached_scales = config->use_int8_cached_scales;
+    dit->use_int8_fc1_known_k = config->use_int8_fc1_known_k;
+    dit->use_int8_fused_qkv_rope = config->use_int8_fused_qkv_rope;
+    dit->use_int8_vector_qkv_rms = config->use_int8_vector_qkv_rms;
+    dit->use_int8_head_major_attention_out = config->use_int8_head_major_attention_out;
     dit->keep_bf16_attention_out = dit->int8_attention_out &&
         (getenv("H3_INT8_KEEP_BF16_ATTENTION_OUT") ||
          getenv("H3_BENCH_INT8_ATTENTION_OUT_AB"));
@@ -2565,7 +2565,7 @@ h3_dit *h3_dit_load(h3_config *config,
     dit->sparse_method = config->sparse;
     if (!prepare_veda(dit, config, error, error_size)) goto failed;
     if (!prepare_sol(dit, config, error, error_size)) goto failed;
-    dit->use_slower_grouped_quantizer = config->use_slower_grouped_quantizer;
+    dit->use_int8_128t_quantizer = config->use_int8_128t_quantizer;
     dit->use_int8_row_fc2 = dit->int8_mlp && config->use_int8_row_fc2;
     dit->use_f16_dit = config->use_f16_dit;
     if (config->lora_count > 0) {
@@ -2815,9 +2815,9 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             weight->q_norm, weight->k_norm, rope_cos, rope_sin,
             rows, HIDDEN, HEADS, HEAD_DIM, ROPE_HALF, 1e-5f,
             attention_input_quantized,
-            dit->use_slower_unfused_qkv_rope,
-            dit->use_slower_scalar_qkv_rms,
-            dit->use_slower_uncached_int8_scales),
+            dit->use_int8_fused_qkv_rope,
+            dit->use_int8_vector_qkv_rms,
+            dit->use_int8_cached_scales),
            "DiT int8 QKV projection/norm/RoPE");
     } else {
         if (dit->use_f16_dit) {
@@ -2843,8 +2843,8 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                                dit->sol_start_fraction);
     int head_major_attention_output = int8_attention_output &&
         !veda_attention && !sol_attention &&
-        !dit->use_slower_row_major_attention_output &&
-        !dit->use_slower_uncached_int8_scales &&
+        dit->use_int8_head_major_attention_out &&
+        dit->use_int8_cached_scales &&
         !getenv("H3_DISABLE_HEAD_MAJOR_ATTENTION_OUTPUT");
     if (veda_attention) {
         OP(h3_veda_gpu_pass_attend(dit->veda, dit->gpu, dit->attention_heads,
@@ -2880,7 +2880,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
                 dit->gpu, dit->attention_output, dit->int8_activation,
                 dit->int8_activation_scales, dit->attention_heads,
                 weight->out_int8, weight->out_scales, rows, INNER, HIDDEN,
-                dit->use_slower_uncached_int8_scales),
+                dit->use_int8_cached_scales),
                "DiT int8 attention output");
     } else {
         if (dit->use_f16_dit) {
@@ -2896,7 +2896,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         }
     }
     int fused_int8_mlp_input = dit->int8_mlp &&
-        !dit->use_slower_unfused_int8_inputs &&
+        dit->use_int8_fused_inputs &&
         !getenv("H3_DISABLE_FUSED_INT8_MLP_INPUT") &&
         !getenv("H3_INT8_MLP_STAGE");
     if (fused_int8_mlp_input) {
@@ -2935,8 +2935,8 @@ static int run_block(h3_dit *dit, unsigned index, int step,
             weight->fc2_int8, weight->fc2_scales,
             weight->fc1, weight->fc2,
             rows, HIDDEN, FFN, HIDDEN,
-            dit->use_slower_grouped_quantizer,
-            dit->use_slower_dynamic_fc1_k, dit->use_int8_row_fc2,
+            dit->use_int8_128t_quantizer,
+            dit->use_int8_fc1_known_k, dit->use_int8_row_fc2,
             fused_int8_mlp_input),
            "DiT int8 fused MLP");
     } else if (dit->nax_mlp && !getenv("H3_DISABLE_NAX_MLP")) {
@@ -2965,7 +2965,7 @@ static int run_block(h3_dit *dit, unsigned index, int step,
         const h3_gpu_tensor *next_modulation = h3_dit_schedule_block(
             dit->schedule, next_index);
         int fuse_int8_qkv_input = dit->int8_qkv &&
-            !dit->use_slower_unfused_int8_inputs &&
+            dit->use_int8_fused_inputs &&
             !getenv("H3_DISABLE_INT8_QKV") &&
             !getenv("H3_DISABLE_FUSED_INT8_QKV_INPUT");
         if (fuse_int8_qkv_input) {

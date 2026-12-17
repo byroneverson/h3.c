@@ -133,7 +133,7 @@ char *h3_cache_prepared_key(const char *conditioning,
             "|sparse=%d|sol-tau=%g|sol-min-tokens=%u|sol-start=%g"
             "|veda-sp=%g|veda-ref-sp=%g|f16=%d"
             "|lup=%d,%g,%g,%u,%u,%g"
-            "|slow=%d%d%d%d%d%d%d%d%d%d",
+            "|int8=%d%d%d%d%d%d%d%d%d%d",
             conditioning, render_width, render_height, config->frames,
             config->steps, config->layers, config->core_reuse,
             config->token_reduction, config->use_int8_row_fc2,
@@ -147,16 +147,16 @@ char *h3_cache_prepared_key(const char *conditioning,
             config->lup_config.enabled, (double)config->lup_config.scale,
             (double)config->lup_config.denoise, config->lup_config.steps,
             config->lup_config.shift, (double)config->lup_config.start_offset,
-            config->use_slower_bf16_mlp,
-            config->use_slower_bf16_qkv,
-            config->use_slower_bf16_attention_output,
-            config->use_slower_row_major_attention_output,
-            config->use_slower_unfused_int8_inputs,
-            config->use_slower_unfused_qkv_rope,
-            config->use_slower_scalar_qkv_rms,
-            config->use_slower_uncached_int8_scales,
-            config->use_slower_dynamic_fc1_k,
-            config->use_slower_grouped_quantizer)) {
+            config->use_int8_mlp,
+            config->use_int8_qkv,
+            config->use_int8_attention_out,
+            config->use_int8_fused_inputs,
+            config->use_int8_cached_scales,
+            config->use_int8_fc1_known_k,
+            config->use_int8_128t_quantizer,
+            config->use_int8_fused_qkv_rope,
+            config->use_int8_vector_qkv_rms,
+            config->use_int8_head_major_attention_out)) {
         free(key.text);
         return NULL;
     }
