@@ -1095,20 +1095,20 @@ inline void h3_mma_acc(thread float2 &c, vec<T, 2> a, vec<T, 2> b) {
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
 
 // Element e (0..1) of a 32-bit word holding two packed halves.
-inline half h3_f16_pick(uint32_t word, uint e) {
+inline half h3_pick_f16(uint32_t word, uint e) {
     return as_type<half>((uint16_t)((e & 1) ? (word >> 16) : (word & 0xffff)));
 }
 
 // Element e (0..7) of eight packed halves in a uint4.
-inline half h3_f16_pick4(uint4 v, uint e) {
+inline half h3_pick4_f16(uint4 v, uint e) {
     const uint32_t word = e < 2 ? v.x : (e < 4 ? v.y : (e < 6 ? v.z : v.w));
-    return h3_f16_pick(word, e);
+    return h3_pick_f16(word, e);
 }
 
 // Element e (0..3) of four packed halves in a uint2.
-inline half h3_f16_pick2(uint2 v, uint e) {
+inline half h3_pick2_f16(uint2 v, uint e) {
     const uint32_t word = e < 2 ? v.x : v.y;
-    return h3_f16_pick(word, e);
+    return h3_pick_f16(word, e);
 }
 
 template <ushort TileM, ushort TileN>
@@ -1166,12 +1166,12 @@ inline void h3_linear_tile(device const half *input,
             vec<half, 2> b[FM];
 #pragma unroll
             for (uint j = 0; j < FM; ++j)
-                b[j] = vec<half, 2>(h3_f16_pick2(xv[j][0], s),
-                                    h3_f16_pick2(xv[j][1], s));
+                b[j] = vec<half, 2>(h3_pick2_f16(xv[j][0], s),
+                                    h3_pick2_f16(xv[j][1], s));
 #pragma unroll
             for (uint i = 0; i < FN; ++i) {
-                const vec<half, 2> a(h3_f16_pick4(wv[i], s),
-                                     h3_f16_pick4(wv[i], s + 4));
+                const vec<half, 2> a(h3_pick4_f16(wv[i], s),
+                                     h3_pick4_f16(wv[i], s + 4));
 #pragma unroll
                 for (uint j = 0; j < FM; ++j)
                     h3_mma_acc<half>(acc[i][j], a, b[j]);
@@ -1227,18 +1227,18 @@ H3_LINEAR_TILE_KERNEL(h3_linear_m64n128_f16, 64, 128)
 // the f16 clone is the concept; apple9+ performance parity is the
 // expectation, not a measurement.
 
-inline bfloat h3_bf16_pick(uint32_t word, uint e) {
+inline bfloat h3_pick_bf16(uint32_t word, uint e) {
     return as_type<bfloat>(ushort((e & 1) ? (word >> 16) : (word & 0xffff)));
 }
 
-inline bfloat h3_bf16_pick4(uint4 v, uint e) {
+inline bfloat h3_pick4_bf16(uint4 v, uint e) {
     const uint32_t word = e < 2 ? v.x : (e < 4 ? v.y : (e < 6 ? v.z : v.w));
-    return h3_bf16_pick(word, e);
+    return h3_pick_bf16(word, e);
 }
 
-inline bfloat h3_bf16_pick2(uint2 v, uint e) {
+inline bfloat h3_pick2_bf16(uint2 v, uint e) {
     const uint32_t word = e < 2 ? v.x : v.y;
-    return h3_bf16_pick(word, e);
+    return h3_pick_bf16(word, e);
 }
 
 template <ushort TileM, ushort TileN>
@@ -1296,12 +1296,12 @@ inline void h3_linear_tile_bf16(device const bfloat *input,
             vec<bfloat, 2> b[FM];
 #pragma unroll
             for (uint j = 0; j < FM; ++j)
-                b[j] = vec<bfloat, 2>(h3_bf16_pick2(xv[j][0], s),
-                                      h3_bf16_pick2(xv[j][1], s));
+                b[j] = vec<bfloat, 2>(h3_pick2_bf16(xv[j][0], s),
+                                      h3_pick2_bf16(xv[j][1], s));
 #pragma unroll
             for (uint i = 0; i < FN; ++i) {
-                const vec<bfloat, 2> a(h3_bf16_pick4(wv[i], s),
-                                       h3_bf16_pick4(wv[i], s + 4));
+                const vec<bfloat, 2> a(h3_pick4_bf16(wv[i], s),
+                                       h3_pick4_bf16(wv[i], s + 4));
 #pragma unroll
                 for (uint j = 0; j < FM; ++j)
                     h3_mma_acc<bfloat>(acc[i][j], a, b[j]);
@@ -1350,20 +1350,20 @@ H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 // integer op per element and no conversion instruction: the low half
 // shifts into the top, the high half is already there — bit-identical
 // to zero-extending the ushort and shifting.
-inline float h3_bf16_pick_emu(uint32_t word, uint e) {
+inline float h3_pick_bf16_emu(uint32_t word, uint e) {
     return as_type<float>((e & 1) ? (word & 0xffff0000u) : (word << 16));
 }
 
 // Element e (0..7) of eight packed bf16 values in a uint4.
-inline float h3_bf16_pick4_emu(uint4 v, uint e) {
+inline float h3_pick4_bf16_emu(uint4 v, uint e) {
     const uint32_t word = e < 2 ? v.x : (e < 4 ? v.y : (e < 6 ? v.z : v.w));
-    return h3_bf16_pick_emu(word, e);
+    return h3_pick_bf16_emu(word, e);
 }
 
 // Element e (0..3) of four packed bf16 values in a uint2.
-inline float h3_bf16_pick2_emu(uint2 v, uint e) {
+inline float h3_pick2_bf16_emu(uint2 v, uint e) {
     const uint32_t word = e < 2 ? v.x : v.y;
-    return h3_bf16_pick_emu(word, e);
+    return h3_pick_bf16_emu(word, e);
 }
 
 // bf16 twin of h3_linear_tile above: identical loads (2-byte elements),
@@ -1428,12 +1428,12 @@ inline void h3_linear_tile_bf16_emu(device const ushort *input,
             vec<float, 2> b[FM];
 #pragma unroll
             for (uint j = 0; j < FM; ++j)
-                b[j] = vec<float, 2>(h3_bf16_pick2_emu(xv[j][0], s),
-                                     h3_bf16_pick2_emu(xv[j][1], s));
+                b[j] = vec<float, 2>(h3_pick2_bf16_emu(xv[j][0], s),
+                                     h3_pick2_bf16_emu(xv[j][1], s));
 #pragma unroll
             for (uint i = 0; i < FN; ++i) {
-                const vec<float, 2> a(h3_bf16_pick4_emu(wv[i], s),
-                                      h3_bf16_pick4_emu(wv[i], s + 4));
+                const vec<float, 2> a(h3_pick4_bf16_emu(wv[i], s),
+                                      h3_pick4_bf16_emu(wv[i], s + 4));
 #pragma unroll
                 for (uint j = 0; j < FM; ++j)
                     h3_mma_acc<float>(acc[i][j], a, b[j]);
