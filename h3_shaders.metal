@@ -1227,22 +1227,22 @@ H3_LINEAR_TILE_KERNEL(h3_linear_m64n128_f16, 64, 128)
 // the f16 clone is the concept; apple9+ performance parity is the
 // expectation, not a measurement.
 
-inline bfloat h3_bf16_native_pick(uint32_t word, uint e) {
+inline bfloat h3_bf16_pick(uint32_t word, uint e) {
     return as_type<bfloat>(ushort((e & 1) ? (word >> 16) : (word & 0xffff)));
 }
 
-inline bfloat h3_bf16_native_pick4(uint4 v, uint e) {
+inline bfloat h3_bf16_pick4(uint4 v, uint e) {
     const uint32_t word = e < 2 ? v.x : (e < 4 ? v.y : (e < 6 ? v.z : v.w));
-    return h3_bf16_native_pick(word, e);
+    return h3_bf16_pick(word, e);
 }
 
-inline bfloat h3_bf16_native_pick2(uint2 v, uint e) {
+inline bfloat h3_bf16_pick2(uint2 v, uint e) {
     const uint32_t word = e < 2 ? v.x : v.y;
-    return h3_bf16_native_pick(word, e);
+    return h3_bf16_pick(word, e);
 }
 
 template <ushort TileM, ushort TileN>
-inline void h3_linear_tile_bf16_native(device const bfloat *input,
+inline void h3_linear_tile_bf16(device const bfloat *input,
                                        device const bfloat *weight,
                                        device const bfloat *bias,
                                        device bfloat *output,
@@ -1296,12 +1296,12 @@ inline void h3_linear_tile_bf16_native(device const bfloat *input,
             vec<bfloat, 2> b[FM];
 #pragma unroll
             for (uint j = 0; j < FM; ++j)
-                b[j] = vec<bfloat, 2>(h3_bf16_native_pick2(xv[j][0], s),
-                                      h3_bf16_native_pick2(xv[j][1], s));
+                b[j] = vec<bfloat, 2>(h3_bf16_pick2(xv[j][0], s),
+                                      h3_bf16_pick2(xv[j][1], s));
 #pragma unroll
             for (uint i = 0; i < FN; ++i) {
-                const vec<bfloat, 2> a(h3_bf16_native_pick4(wv[i], s),
-                                       h3_bf16_native_pick4(wv[i], s + 4));
+                const vec<bfloat, 2> a(h3_bf16_pick4(wv[i], s),
+                                       h3_bf16_pick4(wv[i], s + 4));
 #pragma unroll
                 for (uint j = 0; j < FM; ++j)
                     h3_mma_acc<bfloat>(acc[i][j], a, b[j]);
@@ -1326,7 +1326,7 @@ inline void h3_linear_tile_bf16_native(device const bfloat *input,
     }
 }
 
-#define H3_LINEAR_TILE_KERNEL_BF16_NATIVE(name, tile_m, tile_n)                                 \
+#define H3_LINEAR_TILE_KERNEL_BF16(name, tile_m, tile_n)                                        \
     kernel void name(device const bfloat *input [[buffer(0)]],                                  \
                      device const bfloat *weight [[buffer(1)]],                                 \
                      device const bfloat *bias [[buffer(2)]],                                   \
@@ -1335,12 +1335,11 @@ inline void h3_linear_tile_bf16_native(device const bfloat *input,
                      uint2 tg [[threadgroup_position_in_grid]],                                 \
                      uint sg [[simdgroup_index_in_threadgroup]],                                \
                      uint lane [[thread_index_in_simdgroup]]) {                                 \
-        h3_linear_tile_bf16_native<tile_m, tile_n>(input, weight, bias, output, args,           \
-                                                   tg, sg, lane);                               \
+        h3_linear_tile_bf16<tile_m, tile_n>(input, weight, bias, output, args, tg, sg, lane);   \
     }
 
-H3_LINEAR_TILE_KERNEL_BF16_NATIVE(h3_linear_m32n256_bf16, 32, 256)
-H3_LINEAR_TILE_KERNEL_BF16_NATIVE(h3_linear_m64n128_bf16, 64, 128)
+H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m32n256_bf16, 32, 256)
+H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 
 #endif /* H3_GPU_FAMILY == 9 (native bf16 tiles; apple10 rides NAX) */
 
@@ -1351,20 +1350,20 @@ H3_LINEAR_TILE_KERNEL_BF16_NATIVE(h3_linear_m64n128_bf16, 64, 128)
 // integer op per element and no conversion instruction: the low half
 // shifts into the top, the high half is already there — bit-identical
 // to zero-extending the ushort and shifting.
-inline float h3_bf16_pick(uint32_t word, uint e) {
+inline float h3_bf16_pick_emu(uint32_t word, uint e) {
     return as_type<float>((e & 1) ? (word & 0xffff0000u) : (word << 16));
 }
 
 // Element e (0..7) of eight packed bf16 values in a uint4.
-inline float h3_bf16_pick4(uint4 v, uint e) {
+inline float h3_bf16_pick4_emu(uint4 v, uint e) {
     const uint32_t word = e < 2 ? v.x : (e < 4 ? v.y : (e < 6 ? v.z : v.w));
-    return h3_bf16_pick(word, e);
+    return h3_bf16_pick_emu(word, e);
 }
 
 // Element e (0..3) of four packed bf16 values in a uint2.
-inline float h3_bf16_pick2(uint2 v, uint e) {
+inline float h3_bf16_pick2_emu(uint2 v, uint e) {
     const uint32_t word = e < 2 ? v.x : v.y;
-    return h3_bf16_pick(word, e);
+    return h3_bf16_pick_emu(word, e);
 }
 
 // bf16 twin of h3_linear_tile above: identical loads (2-byte elements),
@@ -1375,7 +1374,7 @@ inline float h3_bf16_pick2(uint2 v, uint e) {
 // mantissas) and the accumulation are exact in fp32 — the cleanest
 // numerics of the two dtypes.
 template <ushort TileM, ushort TileN>
-inline void h3_linear_tile_bf16(device const ushort *input,
+inline void h3_linear_tile_bf16_emu(device const ushort *input,
                                  device const ushort *weight,
                                  device const ushort *bias,
                                  device ushort *output,
@@ -1429,12 +1428,12 @@ inline void h3_linear_tile_bf16(device const ushort *input,
             vec<float, 2> b[FM];
 #pragma unroll
             for (uint j = 0; j < FM; ++j)
-                b[j] = vec<float, 2>(h3_bf16_pick2(xv[j][0], s),
-                                     h3_bf16_pick2(xv[j][1], s));
+                b[j] = vec<float, 2>(h3_bf16_pick2_emu(xv[j][0], s),
+                                     h3_bf16_pick2_emu(xv[j][1], s));
 #pragma unroll
             for (uint i = 0; i < FN; ++i) {
-                const vec<float, 2> a(h3_bf16_pick4(wv[i], s),
-                                      h3_bf16_pick4(wv[i], s + 4));
+                const vec<float, 2> a(h3_bf16_pick4_emu(wv[i], s),
+                                      h3_bf16_pick4_emu(wv[i], s + 4));
 #pragma unroll
                 for (uint j = 0; j < FM; ++j)
                     h3_mma_acc<float>(acc[i][j], a, b[j]);
@@ -1459,26 +1458,27 @@ inline void h3_linear_tile_bf16(device const ushort *input,
     }
 }
 
-#define H3_LINEAR_TILE_KERNEL_BF16(name, tile_m, tile_n)                                        \
-    kernel void name(device const ushort *input [[buffer(0)]],                                   \
-                     device const ushort *weight [[buffer(1)]],                                  \
-                     device const ushort *bias [[buffer(2)]],                                    \
-                     device ushort *output [[buffer(3)]],                                        \
+#define H3_LINEAR_TILE_KERNEL_BF16_EMU(name, tile_m, tile_n)                                    \
+    kernel void name(device const ushort *input [[buffer(0)]],                                  \
+                     device const ushort *weight [[buffer(1)]],                                 \
+                     device const ushort *bias [[buffer(2)]],                                   \
+                     device ushort *output [[buffer(3)]],                                       \
                      constant linear_args &args [[buffer(4)]],                                  \
                      uint2 tg [[threadgroup_position_in_grid]],                                 \
                      uint sg [[simdgroup_index_in_threadgroup]],                                \
                      uint lane [[thread_index_in_simdgroup]]) {                                 \
-        h3_linear_tile_bf16<tile_m, tile_n>(input, weight, bias, output, args, tg, sg, lane);   \
+        h3_linear_tile_bf16_emu<tile_m, tile_n>(input, weight, bias, output, args,              \
+                                                tg, sg, lane);                                  \
     }
 
-H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m32n256_bf16_emu, 32, 256)
-H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16_emu, 64, 128)
+H3_LINEAR_TILE_KERNEL_BF16_EMU(h3_linear_m32n256_bf16_emu, 32, 256)
+H3_LINEAR_TILE_KERNEL_BF16_EMU(h3_linear_m64n128_bf16_emu, 64, 128)
 
 #endif /* H3_GPU_FAMILY 7..9 (bf16 tiles) */
 
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
 
-// f32 twin of h3_linear_tile_bf16: identical lane map, K blocks, and
+// f32 twin of h3_linear_tile_bf16_emu: identical lane map, K blocks, and
 // operand reuse. Elements are 4 bytes, so each packed load doubles:
 // the former uint2/uint4 become float4 pairs (same element counts per
 // lane — 8 input and 8 weight elements per K block). There is no widen
@@ -2221,7 +2221,7 @@ kernel void h3_conv3d_depthwise_bf16(
 // (non-causal) SDPA, bf16, family 7+ — adapted from splash-m1's
 // Apple7/8 register-matrix paged attention (paged_attention_sgf.h).
 //
-// The fragment algebra is the one h3_linear_tile_bf16 already runs on
+// The fragment algebra is the one h3_linear_tile_bf16_emu already runs on
 // these families: operands widen to exact fp32 by bit shift, the MMAs
 // are fp32, and the online softmax lives in registers. The S^T = K Q^T
 // scores land in exactly the fragment layout PV = V^T P^T takes as its
