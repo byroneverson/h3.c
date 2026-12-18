@@ -651,7 +651,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_silu_f32", @"h3_silu_f16",
             @"h3_rms_norm_f32",
             @"h3_linear_f32", @"h3_linear_bf16", @"h3_linear_f16",
-            @"h3_qkv_rope_bf16", @"h3_qkv_rope_coop_bf16", @"h3_qkv_rope_coop_uncached_bf16",
+            // (qkv_rope bf16/coop/coop_uncached moved to the gated
+            //  emu/native blocks below — docs/bf16-native.md, inc 4)
             @"h3_qkv_rope_f16",  @"h3_qkv_rope_coop_f16",  @"h3_qkv_rope_coop_uncached_f16",
             @"h3_scale_add_f32", @"h3_layer_norm_f32",
             @"h3_video_qkv_rope_f32",
@@ -661,8 +662,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_scale_f16", @"h3_scale_bias_cast_f16_to_bf16",
             // (adaln / token / embedding bf16 pairs moved to the gated
             //  emu/native blocks below — docs/bf16-native.md, inc 3)
-            @"h3_vision_qkv_rope_bf16",
-            @"h3_rope_text_bf16",
+            // (vision_qkv_rope / rope_text bf16 pairs moved to the gated
+            //  emu/native blocks below — docs/bf16-native.md, inc 4)
             @"h3_gqa_causal_bf16",
             @"h3_weight_norm_f32", @"h3_add_scaled_f32",
             @"h3_alias_free_snake_f32", @"h3_snake1d_f32",
@@ -775,6 +776,14 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_token_expand_delta_bf16_emu"];
             [names addObject:@"h3_token_expand_adaln_bf16_emu"];
             [names addObject:@"h3_embedding_bf16_emu"];
+            /* bf16-emu siblings of the rope kernels (docs/bf16-native.md,
+             * increment 4): ushort I/O, f32 norm/RoPE math through the
+             * bit helpers. */
+            [names addObject:@"h3_qkv_rope_bf16_emu"];
+            [names addObject:@"h3_qkv_rope_coop_bf16_emu"];
+            [names addObject:@"h3_qkv_rope_coop_uncached_bf16_emu"];
+            [names addObject:@"h3_vision_qkv_rope_bf16_emu"];
+            [names addObject:@"h3_rope_text_bf16_emu"];
         }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
@@ -799,6 +808,16 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_token_expand_delta_bf16"];
             [names addObject:@"h3_token_expand_adaln_bf16"];
             [names addObject:@"h3_embedding_bf16"];
+            /* Native bfloat rope twins — bfloat I/O with hardware
+             * conversions; the norm and RoPE math stay f32 in the same
+             * order (docs/bf16-native.md, increment 4). rope_text keeps
+             * its f32 cos/sin tables; Q/K remain bfloat at the
+             * boundary. */
+            [names addObject:@"h3_qkv_rope_bf16"];
+            [names addObject:@"h3_qkv_rope_coop_bf16"];
+            [names addObject:@"h3_qkv_rope_coop_uncached_bf16"];
+            [names addObject:@"h3_vision_qkv_rope_bf16"];
+            [names addObject:@"h3_rope_text_bf16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
@@ -2231,8 +2250,8 @@ static int h3_gpu_qkv_rope_impl(h3_gpu *opaque,
     if (head_dim == 128 && !(heads % 4) &&
         !h3_dev_get()->dev_disable_coop_qkv) {
         if (!h3_gpu_require_command(gpu)) return 0;
-        NSString *name_coop_uncached = [NSString stringWithFormat:@"h3_qkv_rope_coop_uncached_%@", gpu_dtypes[dtype].str];
-        NSString *name_coop = [NSString stringWithFormat:@"h3_qkv_rope_coop_%@", gpu_dtypes[dtype].str];
+        NSString *name_coop_uncached = [NSString stringWithFormat:@"h3_qkv_rope_coop_uncached_%@", h3_gpu_dtype_kernel_suffix(gpu, dtype)];
+        NSString *name_coop = [NSString stringWithFormat:@"h3_qkv_rope_coop_%@", h3_gpu_dtype_kernel_suffix(gpu, dtype)];
         NSString *name = h3_dev_get()->dev_disable_cached_qkv ? name_coop_uncached : name_coop;
         id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
         if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < head_dim) {
@@ -2263,7 +2282,7 @@ static int h3_gpu_qkv_rope_impl(h3_gpu *opaque,
         return 1;
     }
     // NOTE: Shader below is seemingly unused in practice
-    NSString *name = [NSString stringWithFormat:@"h3_qkv_rope_%@", gpu_dtypes[dtype].str];
+    NSString *name = [NSString stringWithFormat:@"h3_qkv_rope_%@", h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_3d(gpu, name,
         MTLSizeMake(head_dim, heads, sequence),
         ^(id<MTLComputeCommandEncoder> encoder) {
@@ -5139,7 +5158,7 @@ int h3_gpu_vision_qkv_rope(
         rope_half * 2 != head_dim) return 0;
     qkv_args args = {sequence, heads, head_dim, rope_half, 0, 0.0f};
     NSString *name = [NSString stringWithFormat:@"h3_vision_qkv_rope_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_3d(gpu, name,
         MTLSizeMake(head_dim, heads, sequence),
         ^(id<MTLComputeCommandEncoder> encoder) {
@@ -5612,7 +5631,7 @@ int h3_gpu_rope_text(h3_gpu *opaque, h3_gpu_tensor *query,
     text_rope_inplace_args args = {sequence, query_heads, kv_heads, head_dim};
     uint32_t maximum_heads = query_heads > kv_heads ? query_heads : kv_heads;
     NSString *name = [NSString stringWithFormat:@"h3_rope_text_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, sequence, maximum_heads,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:0];
