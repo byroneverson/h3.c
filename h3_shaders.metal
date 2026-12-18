@@ -2288,13 +2288,13 @@ inline uint h3_attn_block_dimension(uint fm, uint t) {
 }
 
 // One word holding two bf16 values, widened to exact fp32 (low, high).
-inline float2 h3_bf16_pair(uint word) {
+inline float2 h3_pair_bf16_emu(uint word) {
     return float2(as_type<float>(word << 16),
                   as_type<float>(word & 0xFFFF0000u));
 }
 
 // The low (high = false) or high bf16 of two words, widened to fp32.
-inline float2 h3_bf16_halves(uint a, uint b, bool high) {
+inline float2 h3_halves_bf16_emu(uint a, uint b, bool high) {
     return high ? float2(as_type<float>(a & 0xFFFF0000u),
                          as_type<float>(b & 0xFFFF0000u))
                 : float2(as_type<float>(a << 16),
@@ -2391,8 +2391,8 @@ kernel void h3_sdpa_flash_emu_direct_bf16(device const ushort *query [[buffer(0)
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
                     h3_mma_acc(scores[s],
-                               h3_bf16_halves(wa, wb, t & 1),
-                               h3_bf16_pair(queries[(b * 8 + t) * 32 +
+                               h3_halves_bf16_emu(wa, wb, t & 1),
+                               h3_pair_bf16_emu(queries[(b * 8 + t) * 32 +
                                                     lane]));
                 }
             }
@@ -2456,15 +2456,15 @@ kernel void h3_sdpa_flash_emu_direct_bf16(device const ushort *query [[buffer(0)
             const uint4 words = *reinterpret_cast<device const uint4 *>(
                 value_row + ulong(d * 8) * args.vt_dim_stride);
             h3_mma_acc(output_acc[d],
-                       h3_bf16_halves(words.x, words.y, false),
+                       h3_halves_bf16_emu(words.x, words.y, false),
                        weights[0]);
             h3_mma_acc(output_acc[d],
-                       h3_bf16_halves(words.x, words.y, true), weights[1]);
+                       h3_halves_bf16_emu(words.x, words.y, true), weights[1]);
             h3_mma_acc(output_acc[d],
-                       h3_bf16_halves(words.z, words.w, false),
+                       h3_halves_bf16_emu(words.z, words.w, false),
                        weights[2]);
             h3_mma_acc(output_acc[d],
-                       h3_bf16_halves(words.z, words.w, true), weights[3]);
+                       h3_halves_bf16_emu(words.z, words.w, true), weights[3]);
         }
     }
 
@@ -2512,13 +2512,13 @@ kernel void h3_sdpa_flash_emu_direct_bf16(device const ushort *query [[buffer(0)
 // E6: one word holding two f16 values, as the packed half pair a
 // lane's MMA operand consumes (same bit positions as the widening
 // form the E5 family used).
-inline vec<half, 2> h3_f16_pair_h(uint word) {
+inline vec<half, 2> h3_pair_f16(uint word) {
     return vec<half, 2>(as_type<half>(ushort(word)),
                         as_type<half>(ushort(word >> 16)));
 }
 
 // The low (high = false) or high f16 of two words, kept packed.
-inline vec<half, 2> h3_f16_halves_h(uint a, uint b, bool high) {
+inline vec<half, 2> h3_halves_f16(uint a, uint b, bool high) {
     return high ? vec<half, 2>(as_type<half>(ushort(a >> 16)),
                                as_type<half>(ushort(b >> 16)))
                 : vec<half, 2>(as_type<half>(ushort(a)),
@@ -2527,7 +2527,7 @@ inline vec<half, 2> h3_f16_halves_h(uint a, uint b, bool high) {
 
 // E6.3: one shuffle carries both rows of a packed half pair, halving
 // the reduction instruction count (the pair is 2*8 bits, one word).
-inline vec<half, 2> h3_half2_shfl_xor(vec<half, 2> v, ushort delta) {
+inline vec<half, 2> h3_shfl_xor_f16x2(vec<half, 2> v, ushort delta) {
     return as_type<vec<half, 2>>(
         simd_shuffle_xor(as_type<uint>(v), uint(delta)));
 }
@@ -2644,8 +2644,8 @@ kernel void h3_sdpa_flash_direct_f16(device const ushort *query [[buffer(0)]],
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
                     h3_mma_acc<half>(scores[s],
-                               h3_f16_halves_h(wa, wb, t & 1),
-                               h3_f16_pair_h(queries[(b * 8 + t) * 32 +
+                               h3_halves_f16(wa, wb, t & 1),
+                               h3_pair_f16(queries[(b * 8 + t) * 32 +
                                                     lane]));
                 }
             }
@@ -2713,15 +2713,15 @@ kernel void h3_sdpa_flash_direct_f16(device const ushort *query [[buffer(0)]],
             const uint4 words = *reinterpret_cast<device const uint4 *>(
                 value_row + ulong(d * 8) * args.vt_dim_stride);
             h3_mma_acc<half>(output_acc[d],
-                       h3_f16_halves_h(words.x, words.y, false),
+                       h3_halves_f16(words.x, words.y, false),
                        weights[0]);
             h3_mma_acc<half>(output_acc[d],
-                       h3_f16_halves_h(words.x, words.y, true), weights[1]);
+                       h3_halves_f16(words.x, words.y, true), weights[1]);
             h3_mma_acc<half>(output_acc[d],
-                       h3_f16_halves_h(words.z, words.w, false),
+                       h3_halves_f16(words.z, words.w, false),
                        weights[2]);
             h3_mma_acc<half>(output_acc[d],
-                       h3_f16_halves_h(words.z, words.w, true), weights[3]);
+                       h3_halves_f16(words.z, words.w, true), weights[3]);
         }
     }
 
@@ -2775,13 +2775,13 @@ kernel void h3_sdpa_flash_direct_f16(device const ushort *query [[buffer(0)]],
 // One word holding two bf16 values, as the packed bfloat pair a lane's
 // MMA operand consumes (same bit positions as the widening form the
 // emulated bf16 kernel uses).
-inline vec<bfloat, 2> h3_bf16_pair_b(uint word) {
+inline vec<bfloat, 2> h3_pair_bf16(uint word) {
     return vec<bfloat, 2>(as_type<bfloat>(ushort(word)),
                           as_type<bfloat>(ushort(word >> 16)));
 }
 
 // The low (high = false) or high bf16 of two words, kept packed.
-inline vec<bfloat, 2> h3_bf16_halves_b(uint a, uint b, bool high) {
+inline vec<bfloat, 2> h3_halves_bf16(uint a, uint b, bool high) {
     return high ? vec<bfloat, 2>(as_type<bfloat>(ushort(a >> 16)),
                                  as_type<bfloat>(ushort(b >> 16)))
                 : vec<bfloat, 2>(as_type<bfloat>(ushort(a)),
@@ -2878,8 +2878,8 @@ kernel void h3_sdpa_flash_direct_bf16(device const ushort *query [[buffer(0)]],
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
                     h3_mma_acc<bfloat>(scores[s],
-                               h3_bf16_halves_b(wa, wb, t & 1),
-                               h3_bf16_pair_b(queries[(b * 8 + t) * 32 +
+                               h3_halves_bf16(wa, wb, t & 1),
+                               h3_pair_bf16(queries[(b * 8 + t) * 32 +
                                                     lane]));
                 }
             }
@@ -2946,15 +2946,15 @@ kernel void h3_sdpa_flash_direct_bf16(device const ushort *query [[buffer(0)]],
             const uint4 words = *reinterpret_cast<device const uint4 *>(
                 value_row + ulong(d * 8) * args.vt_dim_stride);
             h3_mma_acc<bfloat>(output_acc[d],
-                       h3_bf16_halves_b(words.x, words.y, false),
+                       h3_halves_bf16(words.x, words.y, false),
                        weights[0]);
             h3_mma_acc<bfloat>(output_acc[d],
-                       h3_bf16_halves_b(words.x, words.y, true), weights[1]);
+                       h3_halves_bf16(words.x, words.y, true), weights[1]);
             h3_mma_acc<bfloat>(output_acc[d],
-                       h3_bf16_halves_b(words.z, words.w, false),
+                       h3_halves_bf16(words.z, words.w, false),
                        weights[2]);
             h3_mma_acc<bfloat>(output_acc[d],
-                       h3_bf16_halves_b(words.z, words.w, true), weights[3]);
+                       h3_halves_bf16(words.z, words.w, true), weights[3]);
         }
     }
 
@@ -2976,9 +2976,9 @@ kernel void h3_sdpa_flash_direct_bf16(device const ushort *query [[buffer(0)]],
 }
 
 // E13: one shuffle carries both rows of a packed bfloat pair, the same
-// trick h3_half2_shfl_xor runs for half (the pair is 2*16 bits, one
+// trick h3_shfl_xor_f16x2 runs for half (the pair is 2*16 bits, one
 // word) — the staged kernel's E6.3-style packed reductions.
-inline vec<bfloat, 2> h3_bf16x2_shfl_xor(vec<bfloat, 2> v, ushort delta) {
+inline vec<bfloat, 2> h3_shfl_xor_bf16x2(vec<bfloat, 2> v, ushort delta) {
     return as_type<vec<bfloat, 2>>(
         simd_shuffle_xor(as_type<uint>(v), uint(delta)));
 }
@@ -2987,7 +2987,7 @@ inline vec<bfloat, 2> h3_bf16x2_shfl_xor(vec<bfloat, 2> v, ushort delta) {
 // (half2 has one, which is why the f16 twin's packed reductions get
 // it for free), and no bfloat-scalar overload either, so the
 // components widen to float first (bfloat -> float is exact).
-inline vec<bfloat, 2> h3_bf16x2_max(vec<bfloat, 2> a, vec<bfloat, 2> b) {
+inline vec<bfloat, 2> h3_max_bf16x2(vec<bfloat, 2> a, vec<bfloat, 2> b) {
     return vec<bfloat, 2>(bfloat(max(float(a.x), float(b.x))),
                           bfloat(max(float(a.y), float(b.y))));
 }
@@ -3164,11 +3164,11 @@ kernel void h3_sdpa_flash_staged_bf16(device const ushort *query [[buffer(0)]],
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const vec<bfloat, 2> ka = h3_bf16_halves_b(wa, wb, t & 1);
+                    const vec<bfloat, 2> ka = h3_halves_bf16(wa, wb, t & 1);
                     h3_mma_acc<bfloat>(scores[0][s], ka,
-                                     h3_bf16_pair_b(qreg[0][b][t]));
+                                     h3_pair_bf16(qreg[0][b][t]));
                     h3_mma_acc<bfloat>(scores[1][s], ka,
-                                     h3_bf16_pair_b(qreg[1][b][t]));
+                                     h3_pair_bf16(qreg[1][b][t]));
                 }
             }
 
@@ -3203,7 +3203,7 @@ kernel void h3_sdpa_flash_staged_bf16(device const ushort *query [[buffer(0)]],
                 scores[blk][s] = float2(seen[s] ? score.x : -INFINITY,
                                         seen[s] ? score.y : -INFINITY);
                 local_max[blk] =
-                    h3_bf16x2_max(local_max[blk],
+                    h3_max_bf16x2(local_max[blk],
                                   vec<bfloat, 2>(bfloat(scores[blk][s].x),
                                                  bfloat(scores[blk][s].y)));
             }
@@ -3213,15 +3213,15 @@ kernel void h3_sdpa_flash_staged_bf16(device const ushort *query [[buffer(0)]],
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
             local_max[blk] =
-                h3_bf16x2_max(local_max[blk],
-                              h3_bf16x2_shfl_xor(local_max[blk], 2));
+                h3_max_bf16x2(local_max[blk],
+                              h3_shfl_xor_bf16x2(local_max[blk], 2));
             local_max[blk] =
-                h3_bf16x2_max(local_max[blk],
-                              h3_bf16x2_shfl_xor(local_max[blk], 4));
+                h3_max_bf16x2(local_max[blk],
+                              h3_shfl_xor_bf16x2(local_max[blk], 4));
             local_max[blk] =
-                h3_bf16x2_max(local_max[blk],
-                              h3_bf16x2_shfl_xor(local_max[blk], 16));
-            next_max[blk] = h3_bf16x2_max(row_max[blk], local_max[blk]);
+                h3_max_bf16x2(local_max[blk],
+                              h3_shfl_xor_bf16x2(local_max[blk], 16));
+            next_max[blk] = h3_max_bf16x2(row_max[blk], local_max[blk]);
         }
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
@@ -3240,9 +3240,9 @@ kernel void h3_sdpa_flash_staged_bf16(device const ushort *query [[buffer(0)]],
                 wh[blk][s] = p;
                 local_sum[blk] += p;
             }
-            local_sum[blk] += h3_bf16x2_shfl_xor(local_sum[blk], 2);
-            local_sum[blk] += h3_bf16x2_shfl_xor(local_sum[blk], 4);
-            local_sum[blk] += h3_bf16x2_shfl_xor(local_sum[blk], 16);
+            local_sum[blk] += h3_shfl_xor_bf16x2(local_sum[blk], 2);
+            local_sum[blk] += h3_shfl_xor_bf16x2(local_sum[blk], 4);
+            local_sum[blk] += h3_shfl_xor_bf16x2(local_sum[blk], 16);
             rescale[blk] = float2(
                 next_max[blk].x == -INFINITY ||
                     next_max[blk].x == row_max[blk].x
@@ -3469,11 +3469,11 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const vec<half, 2> ka = h3_f16_halves_h(wa, wb, t & 1);
+                    const vec<half, 2> ka = h3_halves_f16(wa, wb, t & 1);
                     h3_mma_acc<half>(scores[0][s], ka,
-                                     h3_f16_pair_h(qreg[0][b][t]));
+                                     h3_pair_f16(qreg[0][b][t]));
                     h3_mma_acc<half>(scores[1][s], ka,
-                                     h3_f16_pair_h(qreg[1][b][t]));
+                                     h3_pair_f16(qreg[1][b][t]));
                 }
             }
 
@@ -3514,11 +3514,11 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 #pragma unroll
         for (uint blk = 0; blk < 2; ++blk) {
             local_max[blk] = max(local_max[blk],
-                                 h3_half2_shfl_xor(local_max[blk], 2));
+                                 h3_shfl_xor_f16x2(local_max[blk], 2));
             local_max[blk] = max(local_max[blk],
-                                 h3_half2_shfl_xor(local_max[blk], 4));
+                                 h3_shfl_xor_f16x2(local_max[blk], 4));
             local_max[blk] = max(local_max[blk],
-                                 h3_half2_shfl_xor(local_max[blk], 16));
+                                 h3_shfl_xor_f16x2(local_max[blk], 16));
             next_max[blk] = max(row_max[blk], local_max[blk]);
         }
 #pragma unroll
@@ -3539,9 +3539,9 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
                 wh[blk][s] = p;
                 local_sum[blk] += p;
             }
-            local_sum[blk] += h3_half2_shfl_xor(local_sum[blk], 2);
-            local_sum[blk] += h3_half2_shfl_xor(local_sum[blk], 4);
-            local_sum[blk] += h3_half2_shfl_xor(local_sum[blk], 16);
+            local_sum[blk] += h3_shfl_xor_f16x2(local_sum[blk], 2);
+            local_sum[blk] += h3_shfl_xor_f16x2(local_sum[blk], 4);
+            local_sum[blk] += h3_shfl_xor_f16x2(local_sum[blk], 16);
             rescale[blk] = float2(
                 next_max[blk].x == -INFINITY ||
                     next_max[blk].x == row_max[blk].x
@@ -3624,8 +3624,8 @@ kernel void h3_sdpa_flash_f16(device const ushort *query [[buffer(0)]],
 // barriers per tile) carrying the fp32-MMA math (the bf16-emu route)
 // of the device-direct bf16 kernel. bf16 has no matrix unit on Apple7,
 // so there is nothing
-// to gain from packed operands: h3_bf16_pair/h3_bf16_halves widen by
-// shifting the exponent into place, and the softmax runs fp32 with
+// to gain from packed operands: h3_pair_bf16_emu/h3_halves_bf16_emu widen
+// by shifting the exponent into place, and the softmax runs fp32 with
 // exp2 (the host pre-multiplies the scale by log2(e) on the staged-V
 // path). This exists because the direct structure re-reads K/V once
 // per simdgroup: at 57,600 it reads 4.83 TF against this structure's
@@ -3781,11 +3781,11 @@ kernel void h3_sdpa_flash_emu_staged_bf16(device const ushort *query [[buffer(0)
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const float2 ka = h3_bf16_halves(wa, wb, t & 1);
+                    const float2 ka = h3_halves_bf16_emu(wa, wb, t & 1);
                     h3_mma_acc(scores[0][s], ka,
-                                     h3_bf16_pair(qreg[0][b][t]));
+                                     h3_pair_bf16_emu(qreg[0][b][t]));
                     h3_mma_acc(scores[1][s], ka,
-                                     h3_bf16_pair(qreg[1][b][t]));
+                                     h3_pair_bf16_emu(qreg[1][b][t]));
                 }
             }
 
@@ -3888,10 +3888,10 @@ kernel void h3_sdpa_flash_emu_staged_bf16(device const ushort *query [[buffer(0)
             const uint dim = 8 * d + fm;
             const uint t0 = 4 * fn;
             const uint4 v = tg_VT[(dim * N + t0) / 8];
-            const float2 va = h3_bf16_halves(v.x, v.y, false);
-            const float2 vb = h3_bf16_halves(v.x, v.y, true);
-            const float2 vc = h3_bf16_halves(v.z, v.w, false);
-            const float2 vd = h3_bf16_halves(v.z, v.w, true);
+            const float2 va = h3_halves_bf16_emu(v.x, v.y, false);
+            const float2 vb = h3_halves_bf16_emu(v.x, v.y, true);
+            const float2 vc = h3_halves_bf16_emu(v.z, v.w, false);
+            const float2 vd = h3_halves_bf16_emu(v.z, v.w, true);
             h3_mma_acc(output_acc[0][d], va, wh[0][0]);
             h3_mma_acc(output_acc[0][d], vb, wh[0][1]);
             h3_mma_acc(output_acc[0][d], vc, wh[0][2]);
@@ -4086,9 +4086,9 @@ kernel void h3_sdpa_flash_staged8_emu_bf16(device const ushort *query [[buffer(0
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const float2 ka = h3_bf16_halves(wa, wb, t & 1);
+                    const float2 ka = h3_halves_bf16_emu(wa, wb, t & 1);
                     h3_mma_acc(scores[s], ka,
-                                     h3_bf16_pair(qreg[b][t]));
+                                     h3_pair_bf16_emu(qreg[b][t]));
                 }
             }
 
@@ -4152,10 +4152,10 @@ kernel void h3_sdpa_flash_staged8_emu_bf16(device const ushort *query [[buffer(0
             const uint dim = 8 * d + fm;
             const uint t0 = 4 * fn;
             const uint4 v = tg_VT[(dim * N + t0) / 8];
-            const float2 va = h3_bf16_halves(v.x, v.y, false);
-            const float2 vb = h3_bf16_halves(v.x, v.y, true);
-            const float2 vc = h3_bf16_halves(v.z, v.w, false);
-            const float2 vd = h3_bf16_halves(v.z, v.w, true);
+            const float2 va = h3_halves_bf16_emu(v.x, v.y, false);
+            const float2 vb = h3_halves_bf16_emu(v.x, v.y, true);
+            const float2 vc = h3_halves_bf16_emu(v.z, v.w, false);
+            const float2 vd = h3_halves_bf16_emu(v.z, v.w, true);
             h3_mma_acc(output_acc[d], va, wh[0]);
             h3_mma_acc(output_acc[d], vb, wh[1]);
             h3_mma_acc(output_acc[d], vc, wh[2]);
@@ -4366,9 +4366,9 @@ kernel void h3_sdpa_flash_d72_staged8_emu_bf16(device const ushort *query [[buff
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const float2 ka = h3_bf16_halves(wa, wb, t & 1);
+                    const float2 ka = h3_halves_bf16_emu(wa, wb, t & 1);
                     h3_mma_acc(scores[s], ka,
-                                     h3_bf16_pair(qreg[b][t]));
+                                     h3_pair_bf16_emu(qreg[b][t]));
                 }
             }
 
@@ -4432,10 +4432,10 @@ kernel void h3_sdpa_flash_d72_staged8_emu_bf16(device const ushort *query [[buff
             const uint dim = 8 * d + fm;
             const uint t0 = 4 * fn;
             const uint4 v = tg_VT[(dim * N + t0) / 8];
-            const float2 va = h3_bf16_halves(v.x, v.y, false);
-            const float2 vb = h3_bf16_halves(v.x, v.y, true);
-            const float2 vc = h3_bf16_halves(v.z, v.w, false);
-            const float2 vd = h3_bf16_halves(v.z, v.w, true);
+            const float2 va = h3_halves_bf16_emu(v.x, v.y, false);
+            const float2 vb = h3_halves_bf16_emu(v.x, v.y, true);
+            const float2 vc = h3_halves_bf16_emu(v.z, v.w, false);
+            const float2 vd = h3_halves_bf16_emu(v.z, v.w, true);
             h3_mma_acc(output_acc[d], va, wh[0]);
             h3_mma_acc(output_acc[d], vb, wh[1]);
             h3_mma_acc(output_acc[d], vc, wh[2]);
@@ -4606,9 +4606,9 @@ kernel void h3_sdpa_flash_staged8_f16(device const ushort *query [[buffer(0)]],
                     const uint j = 2 * ((t >> 1) & 1);
                     const uint wa = j == 0 ? words.x : words.z;
                     const uint wb = j == 0 ? words.y : words.w;
-                    const vec<half, 2> ka = h3_f16_halves_h(wa, wb, t & 1);
+                    const vec<half, 2> ka = h3_halves_f16(wa, wb, t & 1);
                     h3_mma_acc<half>(scores[s], ka,
-                                     h3_f16_pair_h(qreg[b][t]));
+                                     h3_pair_f16(qreg[b][t]));
                 }
             }
 
@@ -4638,9 +4638,9 @@ kernel void h3_sdpa_flash_staged8_f16(device const ushort *query [[buffer(0)]],
         // Lane bits 1, 2 and 4 select fm: the other 28 tokens of
         // these rows live on those lanes. E6.3: one packed shuffle
         // per step.
-        local_max = max(local_max, h3_half2_shfl_xor(local_max, 2));
-        local_max = max(local_max, h3_half2_shfl_xor(local_max, 4));
-        local_max = max(local_max, h3_half2_shfl_xor(local_max, 16));
+        local_max = max(local_max, h3_shfl_xor_f16x2(local_max, 2));
+        local_max = max(local_max, h3_shfl_xor_f16x2(local_max, 4));
+        local_max = max(local_max, h3_shfl_xor_f16x2(local_max, 16));
         next_max = max(row_max, local_max);
 #pragma unroll
         for (uint s = 0; s < 4; ++s) {
@@ -4659,9 +4659,9 @@ kernel void h3_sdpa_flash_staged8_f16(device const ushort *query [[buffer(0)]],
             wh[s] = p;
             local_sum += p;
         }
-        local_sum += h3_half2_shfl_xor(local_sum, 2);
-        local_sum += h3_half2_shfl_xor(local_sum, 4);
-        local_sum += h3_half2_shfl_xor(local_sum, 16);
+        local_sum += h3_shfl_xor_f16x2(local_sum, 2);
+        local_sum += h3_shfl_xor_f16x2(local_sum, 4);
+        local_sum += h3_shfl_xor_f16x2(local_sum, 16);
         rescale = float2(
             next_max.x == -INFINITY || next_max.x == row_max.x
                 ? 1.0f
@@ -6221,7 +6221,7 @@ kernel void h3_clip_f32(device const float *input [[buffer(0)]],
 
 /* Draw Things/ccv-style dynamic symmetric row reduction. This helper is also
  * used by portable fused epilogues, so keep it outside the Metal 4 guard. */
-inline float h3_int8_reduce_max(float value, threadgroup float *scratch,
+inline float h3_reduce_max_f32(float value, threadgroup float *scratch,
                                 ushort simdgroup, ushort lane) {
     value = max(value, simd_shuffle_xor(value, 16));
     value = max(value, simd_shuffle_xor(value, 8));
@@ -6758,7 +6758,7 @@ kernel void h3_quantize_rows_bf16_to_int8(
         for (uint column = tid; column < args.columns; column += 256)
             local_max = max(local_max, fabs((float)input[base + column]));
     }
-    float max_abs = h3_int8_reduce_max(
+    float max_abs = h3_reduce_max_f32(
         local_max, scratch, simdgroup, lane);
     float clipped_max = max_abs * args.clip;
     float scale = clipped_max > 0.0f ? clipped_max / 127.0f : 1.0f / 127.0f;
@@ -6808,7 +6808,7 @@ kernel void h3_quantize_rows_scalar_bf16_to_int8(
     float local_max = 0.0f;
     for (uint column = tid; column < args.columns; column += 256)
         local_max = max(local_max, fabs((float)input[base + column]));
-    float max_abs = h3_int8_reduce_max(
+    float max_abs = h3_reduce_max_f32(
         local_max, scratch, simdgroup, lane);
     float clipped_max = max_abs * args.clip;
     float scale = clipped_max > 0.0f ? clipped_max / 127.0f : 1.0f / 127.0f;
@@ -6861,7 +6861,7 @@ kernel void h3_quantize_head_major_to_rows_cached_bf16_to_int8(
         local_max = max(local_max,
             max(max(fabs(f.x), fabs(f.y)), max(fabs(f.z), fabs(f.w))));
     }
-    float max_abs = h3_int8_reduce_max(
+    float max_abs = h3_reduce_max_f32(
         local_max, scratch, simdgroup, lane);
     float clipped_max = max_abs * args.clip;
     float scale = clipped_max > 0.0f ? clipped_max / 127.0f : 1.0f / 127.0f;
@@ -6909,7 +6909,7 @@ kernel void h3_quantize_groups_bf16_to_int8(
                 max(max(fabs(value.x), fabs(value.y)),
                     max(fabs(value.z), fabs(value.w))));
         }
-        float max_abs = h3_int8_reduce_max(
+        float max_abs = h3_reduce_max_f32(
             local_max, scratch, simdgroup, lane);
         float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
         float inverse = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
@@ -6950,7 +6950,7 @@ kernel void h3_quantize_groups_scalar_bf16_to_int8(
         for (uint local = tid; local < args.group_size; local += 256)
             local_max = max(local_max,
                 fabs((float)input[row_base + start + local]));
-        float max_abs = h3_int8_reduce_max(
+        float max_abs = h3_reduce_max_f32(
             local_max, scratch, simdgroup, lane);
         float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
         float inverse = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
@@ -6965,7 +6965,7 @@ kernel void h3_quantize_groups_scalar_bf16_to_int8(
     }
 }
 
-inline float h3_int8_reduce_max4(float value, threadgroup float *scratch,
+inline float h3_reduce_max4_f32(float value, threadgroup float *scratch,
                                  ushort simdgroup, ushort lane) {
     value = max(value, simd_shuffle_xor(value, 16));
     value = max(value, simd_shuffle_xor(value, 8));
@@ -7014,7 +7014,7 @@ kernel void h3_quantize_groups_scalar128_bf16_to_int8(
         for (uint local = tid; local < args.group_size; local += THREADS)
             local_max = max(local_max,
                 fabs((float)input[row_base + start + local]));
-        float max_abs = h3_int8_reduce_max4(
+        float max_abs = h3_reduce_max4_f32(
             local_max, scratch, simdgroup, lane);
         float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
         float inverse = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
@@ -7064,7 +7064,7 @@ kernel void h3_quantize_groups_scalar128_cached_bf16_to_int8(
             values[slot] = value;
             local_max = max(local_max, fabs((float)value));
         }
-        float max_abs = h3_int8_reduce_max4(
+        float max_abs = h3_reduce_max4_f32(
             local_max, scratch, simdgroup, lane);
         float scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
         float inverse = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
@@ -8944,7 +8944,7 @@ kernel void h3_gate_adaln_quantize_scalar_int8(
         gated_values[column] = value;
         local_max = max(local_max, fabs(h3_bf16_to_f32(value)));
     }
-    float max_abs = h3_int8_reduce_max(
+    float max_abs = h3_reduce_max_f32(
         local_max, max_scratch, simdgroup, lane);
     float output_scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
     float quantize_scale = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
@@ -9058,7 +9058,7 @@ kernel void h3_gate_adaln_quantize_int8(
             max(max(fabs(rounded.x), fabs(rounded.y)),
                 max(fabs(rounded.z), fabs(rounded.w))));
     }
-    float max_abs = h3_int8_reduce_max(
+    float max_abs = h3_reduce_max_f32(
         local_max, max_scratch, simdgroup, lane);
     float output_scale = max_abs > 0.0f ? max_abs / 127.0f : 1.0f / 127.0f;
     float quantize_scale = max_abs > 0.0f ? 127.0f / max_abs : 127.0f;
