@@ -649,7 +649,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_transpose_f32",
             @"h3_add_f32", @"h3_add_f16",
             @"h3_silu_f32", @"h3_silu_f16",
-            @"h3_rms_norm_f32", @"h3_rms_norm_bf16",
+            @"h3_rms_norm_f32",
             @"h3_linear_f32", @"h3_linear_bf16", @"h3_linear_f16",
             @"h3_qkv_rope_bf16", @"h3_qkv_rope_coop_bf16", @"h3_qkv_rope_coop_uncached_bf16",
             @"h3_qkv_rope_f16",  @"h3_qkv_rope_coop_f16",  @"h3_qkv_rope_coop_uncached_f16",
@@ -660,12 +660,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_swiglu_scaled_f16", @"h3_scale_cast_f16_to_bf16",
             @"h3_scale_f16", @"h3_scale_bias_cast_f16_to_bf16",
             @"h3_adaln_bf16",
-            @"h3_rms_inverse_bf16", @"h3_adaln_linear_bf16",
+            @"h3_adaln_linear_bf16",
             @"h3_gate_adaln_bf16", @"h3_gate_adaln_exact_simd_bf16",
-            @"h3_layer_norm_bf16",
             @"h3_vision_qkv_rope_bf16",
             @"h3_embedding_bf16",
-            @"h3_head_rms_norm_bf16", @"h3_rope_text_bf16",
+            @"h3_rope_text_bf16",
             @"h3_gqa_causal_bf16",
             @"h3_token_pool_bf16", @"h3_token_pool_adaln_bf16",
             @"h3_token_expand_delta_bf16",
@@ -757,6 +756,25 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_swiglu_bf16"];
             [names addObject:@"h3_euler_bf16"];
             [names addObject:@"h3_gate_bf16"];
+        }
+        if (gpu.caps.apple7 && !gpu.caps.apple9) {
+            /* bf16-emu siblings of the norm ops (docs/bf16-native.md,
+             * increment 2): ushort I/O, f32 row reductions through the
+             * bit helpers. rms_inverse is dispatched by name from the
+             * fused final head, which is BF16-only. */
+            [names addObject:@"h3_rms_norm_bf16_emu"];
+            [names addObject:@"h3_layer_norm_bf16_emu"];
+            [names addObject:@"h3_rms_inverse_bf16_emu"];
+            [names addObject:@"h3_head_rms_norm_bf16_emu"];
+        }
+        if (gpu.caps.apple9) {
+            /* Native bfloat norm twins — bfloat I/O with hardware
+             * conversions, f32 reductions (the accumulation genuinely
+             * must stay f32). Family 9+ never runs an emu norm. */
+            [names addObject:@"h3_rms_norm_bf16"];
+            [names addObject:@"h3_layer_norm_bf16"];
+            [names addObject:@"h3_rms_inverse_bf16"];
+            [names addObject:@"h3_head_rms_norm_bf16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
@@ -1703,7 +1721,7 @@ int h3_gpu_rms_norm(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_elements(gpu, output, count, @"RMSNorm output")) return 0;
     norm_args args = {rows, width, epsilon};
     NSString *name = [NSString stringWithFormat:@"h3_rms_norm_%@",
-                                gpu_dtypes[input_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu, input_dtype)];
     return h3_gpu_dispatch_rows(gpu, name, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
@@ -3292,7 +3310,7 @@ int h3_gpu_layer_norm(h3_gpu *opaque, h3_gpu_tensor *output,
                               @"LayerNorm output")) return 0;
     norm_args args = {rows, width, epsilon};
     NSString *name = [NSString stringWithFormat:@"h3_layer_norm_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_rows(gpu, name, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
@@ -5150,8 +5168,14 @@ int h3_gpu_adaln_linear_bf16(
                                 @"fused final head bias")) ||
         shift_slot >= slots || scale_slot >= slots) return 0;
     norm_args rms_args = {rows, width, epsilon};
+    /* Caps-aware like the generic wrappers: the fused final head is a
+     * BF16-only path, but family 9+ must still avoid the emu kernel
+     * (docs/bf16-native.md, increment 2). The adjacent adaln_linear
+     * kernel keeps its raw name until increment 3. */
+    NSString *rms_name = [NSString stringWithFormat:@"h3_rms_inverse_%@",
+                          h3_gpu_dtype_kernel_suffix(gpu, H3_GPU_BF16)];
     if (!h3_gpu_dispatch_rows(
-            gpu, @"h3_rms_inverse_bf16", rows,
+            gpu, rms_name, rows,
             ^(id<MTLComputeCommandEncoder> encoder) {
                 [encoder setBuffer:TENSOR(input).buffer
                              offset:input_offset * sizeof(uint16_t) atIndex:0];
@@ -5529,7 +5553,7 @@ int h3_gpu_head_rms_norm(h3_gpu *opaque, h3_gpu_tensor *tensor,
         !h3_gpu_require_dtype(gpu, weight, head_dim, dtype, @"head norm weight")) return 0;
     head_norm_args args = {sequence, heads, head_dim, epsilon};
     NSString *name = [NSString stringWithFormat:@"h3_head_rms_norm_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, sequence, heads,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(tensor).buffer offset:0 atIndex:0];
