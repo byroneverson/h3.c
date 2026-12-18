@@ -397,6 +397,15 @@ static int prepare_input(audio_context *audio, h3_gpu_tensor *input,
                      projection.bias, STEREO, audio->length,
                      LATENT_CHANNELS, LATENT_DIM, 1, 0, 1),
         "audio_vae input proj");
+    /* K7 increment 24 A/B (2026-12-18, tests/conv1d_k1_bench.c): the
+     * k1 no-pad convs were measured against h3_gpu_linear on the
+     * production shapes and STAY on the graph. Tiny-K makes them
+     * memory-bound: at N < 256 the naive 16x16 linear floor loses 3-5x
+     * to the graph's k1 conv kernel (the encoder residual pointwise,
+     * 64/128 channels x 320-640k rows, 0.21-0.34x); the MMA tiles tie
+     * or lose at N >= 256 (0.84-1.03x). Only the 32x32 mean projection
+     * wins (1.13x) and it converts in encoder_output. The video
+     * encoder's 3.58x k1 shortcut was a large-K regime; these are not. */
     OP(h3_gpu_conv1d(audio->gpu, hidden, projected, pre.weight, pre.bias, STEREO,
                      audio->length, LATENT_DIM, DECODER_DIM, 7, 3, 1),
         "audio_vae input pre conv");
@@ -1237,9 +1246,14 @@ static int encoder_output(audio_context *audio, h3_gpu_tensor *base,
              h3_gpu_error(audio->gpu));
     if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
                         "audio_vae output begin") &&
-        gpu_op(audio, h3_gpu_conv1d(
-            audio->gpu, latent, base, conv.weight, conv.bias, STEREO,
-            audio->length, LATENT_CHANNELS, LATENT_CHANNELS, 1, 0, 1),
+        /* K7 increment 24: the mean projection (32x32, k1) is a GEMM —
+         * measured 1.13x over the graph conv (2026-12-18 A/B,
+         * tests/conv1d_k1_bench.c); the k=1 weight [c_out][c_in] is
+         * already the linear layout. The other k1 sites stay on the
+         * graph (see the inc-24 note at dec_in_proj). */
+        gpu_op(audio, h3_gpu_linear(
+            audio->gpu, latent, base, conv.weight, conv.bias,
+            STEREO * audio->length, LATENT_CHANNELS, LATENT_CHANNELS),
             error, error_size, "audio_vae output mean proj") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
             "audio_vae output submit");
