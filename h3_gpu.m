@@ -766,16 +766,28 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m32n256_f16"];
             [names addObject:@"h3_linear_m64n128_f16"];
         }
-        if (gpu.caps.apple7 && !gpu.caps.apple10) {
-            // bf16 twin of the above (gate in h3_gpu_mma_linear_tile:
-            // family 7 added 2026-12-09 with user approval — the kernel
-            // code is family-agnostic and was measured on M1 Max via a
-            // forced family-8 compile). The bf16 route is f32-emu
-            // (operands widen, hardware f32 MMAs): Apple7 has no bf16
-            // matrix unit; native bfloat MMA is family >= 9. Hence the
-            // _bf16_emu names (shader header naming rule).
+        if (gpu.caps.apple7 && !gpu.caps.apple9) {
+            // bf16-emu twin of the f16 tiles (gate in
+            // h3_gpu_mma_linear_tile: family 7 added 2026-12-09 with
+            // user approval — the kernel code is family-agnostic and
+            // was measured on M1 Max via a forced family-8 compile).
+            // The emu route is f32-widened (operands widen, hardware
+            // f32 MMAs): Apple7/8 have no bf16 matrix unit. Family 9+
+            // dispatches the native _bf16 tiles instead
+            // (docs/bf16-native.md, gap G1).
             [names addObject:@"h3_linear_m32n256_bf16_emu"];
             [names addObject:@"h3_linear_m64n128_bf16_emu"];
+        }
+        if (gpu.caps.apple9 && !gpu.caps.apple10) {
+            // Native bfloat tiles — clones of the f16 register-stream
+            // structure with real bfloat operands (hardware bfloat MMA,
+            // fp32 accumulation). Family 9 only: apple10 rides the
+            // int8 NAX surface and the tile gate declines there.
+            // Untestable on the M1 Max (native bfloat MMA corrupts
+            // below family 9); the family-9 metal compile is the
+            // verification.
+            [names addObject:@"h3_linear_m32n256_bf16"];
+            [names addObject:@"h3_linear_m64n128_bf16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // K7 increment 9: f32 twin of the tiles above (same lane
@@ -1889,14 +1901,16 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     if (rows < 32 || n < 256) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16"
-              : bf16 ? "h3_linear_m32n256_bf16_emu"
+              : bf16 ? (gpu.caps.apple9 ? "h3_linear_m32n256_bf16"
+                                        : "h3_linear_m32n256_bf16_emu")
               : "h3_linear_m32n256_f32";
         *tile_m = 32;
         *tile_n = 256;
         return 1;
     }
     *tile = f16 ? "h3_linear_m64n128_f16"
-          : bf16 ? "h3_linear_m64n128_bf16_emu"
+          : bf16 ? (gpu.caps.apple9 ? "h3_linear_m64n128_bf16"
+                                    : "h3_linear_m64n128_bf16_emu")
           : "h3_linear_m64n128_f32";
     *tile_m = 64;
     *tile_n = 128;
