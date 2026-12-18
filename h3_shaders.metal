@@ -43,7 +43,7 @@ using namespace mpp::tensor_ops;
 #include "shaders/convert.metal"
 #include "shaders/args.metal"
 #include "shaders/mma.metal"
-#include "shaders/tiles.metal"
+#include "shaders/linear_tile.metal"
 #include "shaders/conv3d.metal"
 #include "shaders/sdpa.metal"
 #include "shaders/quantize.metal"
