@@ -676,23 +676,22 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 increment 5: LUP temporal ops (slice/pad) as custom
             // kernels — pure data movement, dtype-suffixed like the
             // elementwise family.
-            @"h3_temporal_slice_f32", @"h3_temporal_slice_bf16",
-            @"h3_temporal_slice_f16",
-            @"h3_temporal_pad_f32", @"h3_temporal_pad_bf16",
-            @"h3_temporal_pad_f16",
+            // (the LUP bf16 instantiations moved to the gated
+            //  emu/native blocks below — docs/bf16-native.md,
+            //  straggler sweep)
+            @"h3_temporal_slice_f32", @"h3_temporal_slice_f16",
+            @"h3_temporal_pad_f32", @"h3_temporal_pad_f16",
             // K7 increment 5b: LUP scale_embed + temporal_blend.
-            @"h3_scale_embed_f32", @"h3_scale_embed_bf16",
-            @"h3_scale_embed_f16",
-            @"h3_temporal_blend_f32", @"h3_temporal_blend_bf16",
-            @"h3_temporal_blend_f16",
+            @"h3_scale_embed_f32", @"h3_scale_embed_f16",
+            @"h3_temporal_blend_f32", @"h3_temporal_blend_f16",
             // K7 increment 6: LUP group_norm + interpolate.
-            @"h3_group_norm_f32", @"h3_group_norm_bf16",
-            @"h3_group_norm_f16",
-            @"h3_interpolate_f32", @"h3_interpolate_bf16",
-            @"h3_interpolate_f16",
+            @"h3_group_norm_f32", @"h3_group_norm_f16",
+            @"h3_interpolate_f32", @"h3_interpolate_f16",
             // K7 increment 7: LoRA weight merge (inout += scale*B@A).
-            @"h3_lora_merge_f32", @"h3_lora_merge_bf16",
-            @"h3_lora_merge_f16",
+            // (the same-dtype bf16 instantiation moved to the gated
+            //  emu/native blocks below; the cross-dtype names stay —
+            //  dtype-pair cast/conversion category.)
+            @"h3_lora_merge_f32", @"h3_lora_merge_f16",
             // K7 increment 11: cross-dtype LoRA merge (lora operands
             // in their own dtype, base/result in the inout dtype) —
             // the custom-kernel replacement for the retired graph.
@@ -794,6 +793,16 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_bf16_emu"];
             [names addObject:@"h3_conv3d_depthwise_bf16_emu"];
             [names addObject:@"h3_gqa_causal_bf16_emu"];
+            /* bf16-emu siblings of the LUP macro kernels (docs/
+             * bf16-native.md, straggler sweep): ushort storage with
+             * the bit-helper conversions. */
+            [names addObject:@"h3_temporal_slice_bf16_emu"];
+            [names addObject:@"h3_temporal_pad_bf16_emu"];
+            [names addObject:@"h3_scale_embed_bf16_emu"];
+            [names addObject:@"h3_temporal_blend_bf16_emu"];
+            [names addObject:@"h3_group_norm_bf16_emu"];
+            [names addObject:@"h3_interpolate_bf16_emu"];
+            [names addObject:@"h3_lora_merge_bf16_emu"];
         }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
@@ -836,6 +845,18 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_bf16"];
             [names addObject:@"h3_conv3d_depthwise_bf16"];
             [names addObject:@"h3_gqa_causal_bf16"];
+            /* Native bfloat instantiations of the LUP macro kernels —
+             * bfloat storage with hardware conversions (the f16/f32
+             * instantiations already ride the type-name functional
+             * cast pattern). Family 9+ never runs an emu kernel
+             * here. */
+            [names addObject:@"h3_temporal_slice_bf16"];
+            [names addObject:@"h3_temporal_pad_bf16"];
+            [names addObject:@"h3_scale_embed_bf16"];
+            [names addObject:@"h3_temporal_blend_bf16"];
+            [names addObject:@"h3_group_norm_bf16"];
+            [names addObject:@"h3_interpolate_bf16"];
+            [names addObject:@"h3_lora_merge_bf16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
@@ -6437,7 +6458,8 @@ int h3_gpu_lora(h3_gpu *opaque, h3_gpu_tensor *inout,
     NSString *name;
     if (inout_dtype == lora_dtype) {
         name = [NSString stringWithFormat:@"h3_lora_merge_%@",
-                                    gpu_dtypes[inout_dtype].str];
+                                    h3_gpu_dtype_kernel_suffix(gpu,
+                                                               inout_dtype)];
     } else {
         name = [NSString stringWithFormat:@"h3_lora_merge_%@_from_%@",
                 gpu_dtypes[inout_dtype].str, gpu_dtypes[lora_dtype].str];
@@ -6473,7 +6495,8 @@ int h3_gpu_interpolate(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tenso
     /* K7 increment 6: bilinear resize is a custom kernel (the graph's
      * centerResult:NO alignCorners:NO convention). */
     NSString *name = [NSString stringWithFormat:@"h3_interpolate_%@",
-                                gpu_dtypes[output_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu,
+                                                           output_dtype)];
     interpolate_args args = {h, w, h_out, w_out, (uint32_t)output_count};
     return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
         ^(id<MTLComputeCommandEncoder> encoder) {
@@ -6506,7 +6529,8 @@ int h3_gpu_group_norm(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inpu
      * per (batch, group), two-pass Kahan stats). c % groups == 0 is
      * assumed, exactly like the graph was. */
     NSString *name = [NSString stringWithFormat:@"h3_group_norm_%@",
-                                gpu_dtypes[input_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu,
+                                                           input_dtype)];
     const uint32_t plane = t * h * w;
     group_norm_args args = {(c / groups) * plane, c * plane, plane,
                             groups};
@@ -6651,7 +6675,8 @@ int h3_gpu_scale_embed(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inp
      * rounded three times in the storage dtype; the kernel widens to
      * f32 and rounds once). */
     NSString *name = [NSString stringWithFormat:@"h3_scale_embed_%@",
-                                gpu_dtypes[output_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu,
+                                                           output_dtype)];
     scale_embed_args args = {t * h * w, c, (uint32_t)inout_count};
     return h3_gpu_dispatch_1d(gpu, name, (uint32_t)inout_count,
         ^(id<MTLComputeCommandEncoder> encoder) {
@@ -6679,7 +6704,8 @@ int h3_gpu_temporal_pad(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tens
         !h3_gpu_require_command(gpu)) return 0;
     /* K7 increment 5: clamp-to-edge temporal copy, custom kernel. */
     NSString *name = [NSString stringWithFormat:@"h3_temporal_pad_%@",
-                                gpu_dtypes[output_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu,
+                                                           output_dtype)];
     temporal_pad_args args = {t, t + overlap * 2, h * w, overlap,
                               (uint32_t)output_count};
     return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
@@ -6707,7 +6733,8 @@ int h3_gpu_temporal_slice(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_te
         !h3_gpu_require_command(gpu)) return 0;
     /* K7 increment 5: temporal gather, custom kernel. */
     NSString *name = [NSString stringWithFormat:@"h3_temporal_slice_%@",
-                                gpu_dtypes[output_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu,
+                                                           output_dtype)];
     temporal_slice_args args = {t, end - start, h * w, start,
                                 (uint32_t)output_count};
     return h3_gpu_dispatch_1d(gpu, name, (uint32_t)output_count,
@@ -6739,7 +6766,8 @@ int h3_gpu_temporal_blend(h3_gpu *opaque, h3_gpu_tensor *inout, const h3_gpu_ten
      * there is no fallback case to serve. The graph also rebuilt per
      * call anyway: the blend cache was never initialized. */
     NSString *name = [NSString stringWithFormat:@"h3_temporal_blend_%@",
-                                gpu_dtypes[input_dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu,
+                                                           input_dtype)];
     temporal_blend_args args = {t, t_chunk, h * w, offset,
                                 overlap_start, overlap_end,
                                 (uint32_t)inout_count};

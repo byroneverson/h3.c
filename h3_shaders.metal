@@ -473,7 +473,12 @@ kernel void NAME(device const T *input [[buffer(0)]],                         \
 }
 
 H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_f32, float)
-H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_bf16, ushort)
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): pure data movement, bfloat storage is a word
+ * copy. */
+H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_bf16, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_bf16_emu, ushort)
 H3_TEMPORAL_SLICE_KERNEL(h3_temporal_slice_f16, half)
 
 struct temporal_pad_args {
@@ -504,7 +509,12 @@ kernel void NAME(device const T *input [[buffer(0)]],                          \
 }
 
 H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_f32, float)
-H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_bf16, ushort)
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): pure data movement, bfloat storage is a word
+ * copy. */
+H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_bf16, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_bf16_emu, ushort)
 H3_TEMPORAL_PAD_KERNEL(h3_temporal_pad_f16, half)
 
 // K7 increment 5b: scale_embed (the AdaLN-style modulation
@@ -539,7 +549,14 @@ kernel void NAME(device const T *input [[buffer(0)]],                          \
 }
 
 H3_SCALE_EMBED_KERNEL(h3_scale_embed_f32, float, float, float)
-H3_SCALE_EMBED_KERNEL(h3_scale_embed_bf16, ushort, h3_bf16_to_f32,
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): the type-name functional casts (the f16/f32
+ * instantiations already ride this pattern) become hardware bfloat
+ * conversions; the f32 math is unchanged, single rounding at the
+ * store. */
+H3_SCALE_EMBED_KERNEL(h3_scale_embed_bf16, bfloat, float, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_SCALE_EMBED_KERNEL(h3_scale_embed_bf16_emu, ushort, h3_bf16_to_f32,
                       h3_f32_to_bf16)
 H3_SCALE_EMBED_KERNEL(h3_scale_embed_f16, half, float, half)
 
@@ -590,7 +607,13 @@ kernel void NAME(device const T *input [[buffer(0)]],                          \
 }
 
 H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_f32, float, float, float)
-H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_bf16, ushort, h3_bf16_to_f32,
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): hardware bfloat conversions via the type-name
+ * functional casts; the ramp-weighted accumulation stays f32 with
+ * the same single rounding at the store. */
+H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_bf16, bfloat, float, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_bf16_emu, ushort, h3_bf16_to_f32,
                          h3_f32_to_bf16)
 H3_TEMPORAL_BLEND_KERNEL(h3_temporal_blend_f16, half, float, half)
 
@@ -690,7 +713,13 @@ kernel void NAME(device const T *input [[buffer(0)]],                          \
 }
 
 H3_GROUP_NORM_KERNEL(h3_group_norm_f32, float, float, float)
-H3_GROUP_NORM_KERNEL(h3_group_norm_bf16, ushort, h3_bf16_to_f32,
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): hardware bfloat conversions via the type-name
+ * functional casts; the two-pass Kahan reductions and the normalize
+ * math stay f32, single rounding at the store. */
+H3_GROUP_NORM_KERNEL(h3_group_norm_bf16, bfloat, float, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_GROUP_NORM_KERNEL(h3_group_norm_bf16_emu, ushort, h3_bf16_to_f32,
                      h3_f32_to_bf16)
 H3_GROUP_NORM_KERNEL(h3_group_norm_f16, half, float, half)
 
@@ -734,7 +763,13 @@ kernel void NAME(device const T *input [[buffer(0)]],                          \
 }
 
 H3_INTERPOLATE_KERNEL(h3_interpolate_f32, float, float, float)
-H3_INTERPOLATE_KERNEL(h3_interpolate_bf16, ushort, h3_bf16_to_f32,
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): hardware bfloat conversions via the type-name
+ * functional casts; the bilinear weights and the four-tap sum stay
+ * f32, single rounding at the store. */
+H3_INTERPOLATE_KERNEL(h3_interpolate_bf16, bfloat, float, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_INTERPOLATE_KERNEL(h3_interpolate_bf16_emu, ushort, h3_bf16_to_f32,
                       h3_f32_to_bf16)
 H3_INTERPOLATE_KERNEL(h3_interpolate_f16, half, float, half)
 
@@ -778,7 +813,15 @@ kernel void NAME(device const TB *lora_b [[buffer(0)]],                        \
 
 H3_LORA_MERGE_KERNEL(h3_lora_merge_f32, float, float, float, float, float,
                      float, float)
-H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16, ushort, h3_bf16_to_f32, ushort,
+/* Native bfloat instantiation — family 9+ (docs/bf16-native.md,
+ * straggler sweep): hardware bfloat conversions via the type-name
+ * functional casts; the rank-long dot product and the base update
+ * stay f32, single rounding at the store. The cross-dtype variants
+ * below keep their dtype-pair names (cast/conversion category). */
+H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16, bfloat, float, bfloat, float,
+                     bfloat, float, bfloat)
+/* bf16-emu sibling — families 7-8. */
+H3_LORA_MERGE_KERNEL(h3_lora_merge_bf16_emu, ushort, h3_bf16_to_f32, ushort,
                      h3_bf16_to_f32, ushort, h3_bf16_to_f32, h3_f32_to_bf16)
 H3_LORA_MERGE_KERNEL(h3_lora_merge_f16, half, float, half, float, half,
                      float, half)
