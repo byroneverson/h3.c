@@ -26,9 +26,9 @@ LIB_OBJ := $(patsubst %.c,$(OBJDIR)/%.o,$(LIB_C)) \
            $(patsubst %.m,$(OBJDIR)/%.o,$(LIB_M))
 CLI_OBJ := $(OBJDIR)/main.o $(OBJDIR)/h3_cli.o $(OBJDIR)/linenoise.o
 
-.PHONY: all test parity real-parity clean
+.PHONY: all test parity real-parity clean shader_links
 
-all: $(BUILD)/h3 $(BUILD)/libh3.a
+all: $(BUILD)/h3 $(BUILD)/libh3.a shader_links
 
 $(BUILD)/h3: $(CLI_OBJ) $(LIB_OBJ) | $(BUILD)
 	$(CC) -o $@ $^ $(LDLIBS)
@@ -130,7 +130,7 @@ $(TESTDIR)/h3_real_video_vae_test: $(TOBJDIR)/test_real_video_vae.o $(LIB_OBJ) |
 $(TESTDIR)/h3_semantic_vae_test: $(TOBJDIR)/test_semantic_vae.o $(LIB_OBJ) | $(TESTDIR)
 	$(CC) -o $@ $^ $(LDLIBS)
 
-test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_tests $(TESTDIR)/h3_sol_gpu_tests $(TESTDIR)/h3_tests $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_mma_linear_tests $(TESTDIR)/h3_sdpa_flash_tests $(TESTDIR)/h3_linear_tile_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_tokenizer_tests $(TESTDIR)/h3_text_tests \
+test: shader_links $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_tests $(TESTDIR)/h3_sol_gpu_tests $(TESTDIR)/h3_tests $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_mma_linear_tests $(TESTDIR)/h3_sdpa_flash_tests $(TESTDIR)/h3_linear_tile_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_tokenizer_tests $(TESTDIR)/h3_text_tests \
 	$(TESTDIR)/h3_audio_gpu_tests $(TESTDIR)/h3_gpu_layout_tests $(TESTDIR)/h3_conditioning_tests $(TESTDIR)/h3_references_tests $(TESTDIR)/h3_real_audio_vae_test \
 	$(TESTDIR)/h3_real_audio_encoder_test $(TESTDIR)/h3_av_mux_test \
 	$(TESTDIR)/h3_real_video_encoder_test $(TESTDIR)/h3_real_qwen_vision_test \
@@ -238,17 +238,34 @@ test: $(TESTDIR)/h3_veda_tests $(TESTDIR)/h3_veda_gpu_tests $(TESTDIR)/h3_sol_te
 		echo "skip: DiT weights are not installed"; \
 	fi
 
-parity: $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_text_tests
+parity: shader_links $(TESTDIR)/h3_metal_tests $(TESTDIR)/h3_bf16_tests $(TESTDIR)/h3_text_tests
 	./$(TESTDIR)/h3_metal_tests misc/fixtures/h3_dit.safetensors
 	./$(TESTDIR)/h3_bf16_tests misc/fixtures/h3_dit_bf16.safetensors
 	./$(TESTDIR)/h3_text_tests misc/fixtures/h3_text_bf16.safetensors
 
-real-parity: $(TESTDIR)/h3_real_prompt_test $(TESTDIR)/h3_real_dit_block_test
+real-parity: shader_links $(TESTDIR)/h3_real_prompt_test $(TESTDIR)/h3_real_dit_block_test
 	./$(TESTDIR)/h3_real_prompt_test MiniMax-H3 misc/fixtures/h3_real_prompt_bf16.safetensors
 	./$(TESTDIR)/h3_real_dit_block_test MiniMax-H3 misc/fixtures/h3_real_dit_block0_bf16.safetensors
 
 $(BUILD) $(OBJDIR) $(TOBJDIR) $(TESTDIR):
 	mkdir -p $@
+
+# The Metal runtime resolves #include "shaders/..." relative to the
+# executable's directory (not the CWD, not the manifest's own directory --
+# the source is a string), and it requires a REAL directory of REAL files:
+# it does not follow symlinks at any level (dir symlinks and file symlinks,
+# relative or absolute, all fail -- verified on this toolchain). The metal
+# CLI instead anchors includes on the including file, so family compiles
+# need no farm. h3_shaders.metal is a manifest of #include
+# "shaders/<part>.metal" lines, so shaders/ must exist as a real dir of
+# real files beside every executable that loads it: build/ (the h3 CLI)
+# and build/tests/ (the test executables). We copy (never symlink) on every
+# run -- cheap for 31 small files, and it dodges the stale-copy trap.
+shader_links:
+	@rm -rf $(BUILD)/shaders $(TESTDIR)/shaders
+	@mkdir -p $(BUILD)/shaders $(TESTDIR)/shaders
+	@cp shaders/*.metal $(BUILD)/shaders/
+	@cp shaders/*.metal $(TESTDIR)/shaders/
 
 # The tests/ object rule must come first: its target pattern would
 # otherwise also match the library rule with a tests/... stem.
