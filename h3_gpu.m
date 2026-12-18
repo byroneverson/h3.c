@@ -650,7 +650,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_add_f32", @"h3_add_f16",
             @"h3_silu_f32", @"h3_silu_f16",
             @"h3_rms_norm_f32",
-            @"h3_linear_f32", @"h3_linear_bf16", @"h3_linear_f16",
+            // (linear bf16 naive floor moved to the gated emu/native
+            //  blocks below — docs/bf16-native.md, inc 5)
+            @"h3_linear_f32", @"h3_linear_f16",
             // (qkv_rope bf16/coop/coop_uncached moved to the gated
             //  emu/native blocks below — docs/bf16-native.md, inc 4)
             @"h3_qkv_rope_f16",  @"h3_qkv_rope_coop_f16",  @"h3_qkv_rope_coop_uncached_f16",
@@ -664,7 +666,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             //  emu/native blocks below — docs/bf16-native.md, inc 3)
             // (vision_qkv_rope / rope_text bf16 pairs moved to the gated
             //  emu/native blocks below — docs/bf16-native.md, inc 4)
-            @"h3_gqa_causal_bf16",
+            // (gqa_causal bf16 moved to the gated emu/native blocks
+            //  below — docs/bf16-native.md, inc 5)
             @"h3_weight_norm_f32", @"h3_add_scaled_f32",
             @"h3_alias_free_snake_f32", @"h3_snake1d_f32",
             @"h3_audio_qkv_split_f32", @"h3_audio_attention_pool_f32",
@@ -714,7 +717,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_sandwich_in_bf16_to_f32", @"h3_sandwich_out_f32_to_bf16",
             @"h3_sandwich_wperm_bf16_to_f32",
             // K7 inc 18: LUP depthwise temporal conv3d.
-            @"h3_conv3d_depthwise_bf16",
+            // (moved to the gated emu/native blocks below —
+            //  docs/bf16-native.md, inc 5)
             // K7 inc 19: native f32 conv_transpose1d (audio VAE decoder
             // upsamples; gather-form direct, scalar — family-agnostic).
             @"h3_conv_transpose1d_gather_f32",
@@ -784,6 +788,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_qkv_rope_coop_uncached_bf16_emu"];
             [names addObject:@"h3_vision_qkv_rope_bf16_emu"];
             [names addObject:@"h3_rope_text_bf16_emu"];
+            /* bf16-emu siblings of the increment-5 remainders
+             * (docs/bf16-native.md): the naive 16x16 linear floor,
+             * the LUP depthwise conv3d, and the causal GQA kernel. */
+            [names addObject:@"h3_linear_bf16_emu"];
+            [names addObject:@"h3_conv3d_depthwise_bf16_emu"];
+            [names addObject:@"h3_gqa_causal_bf16_emu"];
         }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
@@ -818,6 +828,14 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_qkv_rope_coop_uncached_bf16"];
             [names addObject:@"h3_vision_qkv_rope_bf16"];
             [names addObject:@"h3_rope_text_bf16"];
+            /* Native bfloat twins of the increment-5 remainders —
+             * bfloat I/O with hardware conversions; f32 tiles /
+             * accumulators / reduction trees unchanged, the gqa
+             * scaled-Q bfloat boundary kept (docs/bf16-native.md).
+             * Family 9+ never runs an emu kernel here. */
+            [names addObject:@"h3_linear_bf16"];
+            [names addObject:@"h3_conv3d_depthwise_bf16"];
+            [names addObject:@"h3_gqa_causal_bf16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
@@ -2188,7 +2206,7 @@ skip_tiled:
     if (!h3_gpu_require_command(gpu)) return 0;
     linear_args args = {rows, input_dim, output_dim, bias ? 1u : 0u};
     const h3_gpu_tensor *bias_buffer = bias ? bias : input;
-    NSString *name = [NSString stringWithFormat:@"h3_linear_%@", gpu_dtypes[input_dtype].str];
+    NSString *name = [NSString stringWithFormat:@"h3_linear_%@", h3_gpu_dtype_kernel_suffix(gpu, input_dtype)];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu, @"device cannot dispatch the 16x16 BF16 linear tile");
@@ -3994,7 +4012,10 @@ int h3_gpu_conv3d_depthwise_bf16(
         return 0;
     dwconv_args args = { b, c, t, h, w, kt, pt };
     const h3_gpu_tensor *ii = input, *ww = weight, *bb = bias, *oo = output;
-    return h3_gpu_dispatch_1d(gpu, @"h3_conv3d_depthwise_bf16",
+    NSString *name = [NSString stringWithFormat:@"h3_conv3d_depthwise_%@",
+                                          h3_gpu_dtype_kernel_suffix(gpu,
+                                                                     H3_GPU_BF16)];
+    return h3_gpu_dispatch_1d(gpu, name,
         (uint32_t)in_n,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(ii).buffer offset:0 atIndex:0];
@@ -5671,7 +5692,7 @@ int h3_gpu_gqa_causal(h3_gpu *opaque, h3_gpu_tensor *output,
     }
     size_t score_bytes = (size_t)sequence * sizeof(float);
     NSString *name = [NSString stringWithFormat:@"h3_gqa_causal_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
     if (!pipeline) return 0;
     if (score_bytes + pipeline.staticThreadgroupMemoryLength >

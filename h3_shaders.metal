@@ -954,7 +954,48 @@ kernel void h3_linear_f32(device const float *input [[buffer(0)]],
     }
 }
 
-kernel void h3_linear_bf16(device const ushort *input [[buffer(0)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 5):
+ * bfloat I/O with hardware conversions; the 16x16 tiles stay f32 and
+ * the fma order is unchanged (this is the naive universal floor —
+ * the MMA tiles are the fast path). */
+kernel void h3_linear_bf16(device const bfloat *input [[buffer(0)]],
+                           device const bfloat *weight [[buffer(1)]],
+                           device const bfloat *bias [[buffer(2)]],
+                           device bfloat *output [[buffer(3)]],
+                           constant linear_args &args [[buffer(4)]],
+                           uint2 tid [[thread_position_in_threadgroup]],
+                           uint2 group [[threadgroup_position_in_grid]]) {
+    /* Adapted from Iris's short-sequence Qwen path. Each 16x16 weight/input
+     * tile is loaded once per threadgroup instead of once per output scalar. */
+    threadgroup float input_tile[16][16];
+    threadgroup float weight_tile[16][16];
+    uint row = group.y * 16 + tid.y;
+    uint column = group.x * 16 + tid.x;
+    float sum = args.has_bias && column < args.output_dim ?
+        float(bias[column]) : 0.0f;
+    uint tile_count = (args.input_dim + 15) / 16;
+    for (uint tile = 0; tile < tile_count; tile++) {
+        uint input_k = tile * 16 + tid.x;
+        input_tile[tid.y][tid.x] =
+            row < args.rows && input_k < args.input_dim ?
+            float(input[row * args.input_dim + input_k]) : 0.0f;
+        uint weight_k = tile * 16 + tid.y;
+        weight_tile[tid.y][tid.x] =
+            column < args.output_dim && weight_k < args.input_dim ?
+            float(weight[column * args.input_dim + weight_k]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < 16; k++) {
+            sum = fma(input_tile[tid.y][k], weight_tile[k][tid.x], sum);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row < args.rows && column < args.output_dim) {
+        output[row * args.output_dim + column] = bfloat(sum);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_linear_bf16_emu(device const ushort *input [[buffer(0)]],
                            device const ushort *weight [[buffer(1)]],
                            device const ushort *bias [[buffer(2)]],
                            device ushort *output [[buffer(3)]],
@@ -2180,7 +2221,42 @@ struct dwconv_args {
     uint kt, pt;
 };
 
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 5):
+ * bfloat I/O with hardware conversions; the accumulator stays f32
+ * with the same add order, single rounding at the store. */
 kernel void h3_conv3d_depthwise_bf16(
+    device const bfloat *input [[buffer(0)]],
+    device const bfloat *weight [[buffer(1)]],
+    device const bfloat *bias [[buffer(2)]],
+    device bfloat *output [[buffer(3)]],
+    constant dwconv_args &args [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]) {
+    const uint W = args.w, H = args.h, T = args.t, C = args.c;
+    const uint total = args.batch * C * T * H * W;
+    if (gid >= total) return;
+    uint r = gid;
+    const uint w = r % W; r /= W;
+    const uint h = r % H; r /= H;
+    const uint t = r % T; r /= T;
+    const uint g = r % C;
+    const uint b = r / C;
+    const uint HW = H * W;
+    const size_t plane_base = ((size_t)b * C + g) * T * HW;
+    const size_t row = h * W + w;
+    // Weight OIDHW [C][1][kt][1][1] -> weight[g*kt + k].
+    device const bfloat *wt = weight + (size_t)g * args.kt;
+    float acc = float(bias[g]);
+    for (uint k = 0; k < args.kt; k++) {
+        const int ti = (int)t + (int)k - (int)args.pt;
+        if (ti < 0 || ti >= (int)T) continue;  // temporal pad ring
+        acc += float(input[plane_base + (size_t)ti * HW + row]) *
+               float(wt[k]);
+    }
+    output[plane_base + (size_t)t * HW + row] = bfloat(acc);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_conv3d_depthwise_bf16_emu(
     device const ushort *input [[buffer(0)]],
     device const ushort *weight [[buffer(1)]],
     device const ushort *bias [[buffer(2)]],
@@ -10162,7 +10238,86 @@ kernel void h3_rope_text_bf16_emu(
     }
 }
 
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 5):
+ * bfloat I/O with hardware conversions; the scaled-Q bfloat rounding
+ * boundary (MLX's fused-SDPA order) is kept exactly — the scaled Q
+ * still rounds to bfloat before widening — and every f32 computation
+ * (dot products, max/sum trees, exp, the weighted value sum) is
+ * unchanged. */
 kernel void h3_gqa_causal_bf16(
+        device const bfloat *query [[buffer(0)]],
+        device const bfloat *key [[buffer(1)]],
+        device const bfloat *value [[buffer(2)]],
+        device bfloat *output [[buffer(3)]],
+        constant gqa_args &args [[buffer(4)]],
+        threadgroup float *scores [[threadgroup(0)]],
+        uint3 group [[threadgroup_position_in_grid]],
+        uint3 thread_position [[thread_position_in_threadgroup]],
+        uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    uint query_row = group.x;
+    uint query_head = group.y;
+    if (query_row >= args.sequence || query_head >= args.query_heads) return;
+    uint kv_head = query_head / (args.query_heads / args.kv_heads);
+    uint q_base = (query_row * args.query_heads + query_head) * args.head_dim;
+    uint key_count = query_row + 1;
+    threadgroup float reductions[128];
+    threadgroup float shared_query[128];
+
+    for (uint d = tid; d < args.head_dim; d += threads) {
+        /* MLX's fused SDPA applies the scale to Q before the tiled QK
+         * contraction. Matching that order matters at sharp late-layer
+         * attention boundaries. */
+        shared_query[d] = float(bfloat(
+            float(query[q_base + d]) * args.scale));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float local_max = -INFINITY;
+    for (uint key_row = tid; key_row < key_count; key_row += threads) {
+        uint k_base = (key_row * args.kv_heads + kv_head) * args.head_dim;
+        float dot = 0.0f;
+        for (uint d = 0; d < args.head_dim; d++) {
+            dot = fma(shared_query[d], float(key[k_base + d]), dot);
+        }
+        float score = dot;
+        scores[key_row] = score;
+        local_max = max(local_max, score);
+    }
+    reductions[tid] = local_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] = max(reductions[tid], reductions[tid + stride]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float maximum = reductions[0];
+    float local_sum = 0.0f;
+    for (uint key_row = tid; key_row < key_count; key_row += threads) {
+        float probability = exp(scores[key_row] - maximum);
+        scores[key_row] = probability;
+        local_sum += probability;
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse_sum = 1.0f / reductions[0];
+    for (uint d = tid; d < args.head_dim; d += threads) {
+        float sum = 0.0f;
+        for (uint key_row = 0; key_row < key_count; key_row++) {
+            uint v_index = (key_row * args.kv_heads + kv_head) * args.head_dim + d;
+            sum = fma(scores[key_row] * inverse_sum,
+                      float(value[v_index]), sum);
+        }
+        output[q_base + d] = bfloat(sum);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_gqa_causal_bf16_emu(
         device const ushort *query [[buffer(0)]],
         device const ushort *key [[buffer(1)]],
         device const ushort *value [[buffer(2)]],
