@@ -97,3 +97,15 @@ kernel void h3_unpack_audio_f32(device const float* input [[buffer(0)]],
     output[output_offset] = input[input_offset];
 }
 
+
+kernel void h3_transpose_f32(device const float *input [[buffer(0)]],
+                             device float *output [[buffer(1)]],
+                             constant uint &rows [[buffer(2)]],
+                             constant uint &cols [[buffer(3)]],
+                             uint2 gid [[thread_position_in_grid]]) {
+    uint col = gid.x;
+    uint row = gid.y;
+    if (row >= rows || col >= cols) return;
+    output[col * rows + row] = input[row * cols + col];
+}
+

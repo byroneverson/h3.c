@@ -1,3 +1,11 @@
+struct gqa_args {
+    uint sequence;
+    uint query_heads;
+    uint kv_heads;
+    uint head_dim;
+    float scale;
+};
+
 /* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 5):
  * bfloat I/O with hardware conversions; the scaled-Q bfloat rounding
  * boundary (MLX's fused-SDPA order) is kept exactly — the scaled Q
@@ -147,26 +155,5 @@ kernel void h3_gqa_causal_bf16_emu(
         }
         output[q_base + d] = h3_f32_to_bf16(sum);
     }
-}
-
-/* Native bfloat twin — family 9+ (docs/bf16-native.md). */
-kernel void h3_sub_bf16(device const bfloat *left [[buffer(0)]],
-                        device const bfloat *right [[buffer(1)]],
-                        device bfloat *output [[buffer(2)]],
-                        constant uint &count [[buffer(3)]],
-                        uint gid [[thread_position_in_grid]]) {
-    if (gid >= count) return;
-    output[gid] = bfloat(float(left[gid]) - float(right[gid]));
-}
-
-/* bf16-emu sibling — families 7-8. */
-kernel void h3_sub_bf16_emu(device const ushort *left [[buffer(0)]],
-                            device const ushort *right [[buffer(1)]],
-                            device ushort *output [[buffer(2)]],
-                            constant uint &count [[buffer(3)]],
-                            uint gid [[thread_position_in_grid]]) {
-    if (gid >= count) return;
-    output[gid] = h3_f32_to_bf16(h3_bf16_to_f32(left[gid]) -
-                                  h3_bf16_to_f32(right[gid]));
 }
 

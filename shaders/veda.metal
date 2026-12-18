@@ -1,3 +1,22 @@
+/* ------------------------------------------------------------------ */
+/* Veda learned sparse attention (ported from mmh3's ops.metal; see
+ * h3_veda.h and docs/veda-sparse-attention.md). Each group of a layer's
+ * heads that shares a tile shape attends over a copy of their rows in the
+ * shape's tile order, every tile of 128 consecutive and cut into two tiles
+ * of at most 64 for the attention:
+ *
+ * 1. h3_veda_gather: a group's rows in tile order; h3_veda_scatter its
+ *    output back in the packed order after the attention.
+ * 2. h3_veda_pool: per head and video tile, the mean, maximum and minimum
+ *    of the queries and of the keys.
+ * 3. h3_veda_project: the predictor's view of a tile, pooled . P + mean,
+ *    with P the FP8 projection of the layer and head times its scale,
+ *    rounded to BF16 as the predictor runs it.
+ * 4. h3_veda_select: per head and query tile of 128, the scores against
+ *    every video tile and the tiles of 64 it attends as routes for
+ *    h3_attention_sparse_128, the same for the two halves of the tile.
+ */
+
 constant constexpr uint H3_SPARSE_HEAD = 128;
 constant constexpr uint H3_SPARSE_MAX_TILES = 4096;
 constant constexpr uint H3_VEDA_POOLED = 3 * H3_SPARSE_HEAD;

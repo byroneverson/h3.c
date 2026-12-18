@@ -41,3 +41,14 @@ struct conv3d_args {
     uint dd, dh, dw;   // dilation (1 = dense; entry normalizes 0 -> 1)
 };
 
+
+struct h3_gate_adaln_args {
+    uint rows;
+    uint width;
+    uint slots;
+    uint gate_slot;
+    uint shift_slot;
+    uint scale_slot;
+    float epsilon;
+};
+
