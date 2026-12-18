@@ -659,16 +659,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             @"h3_swiglu_f32",
             @"h3_swiglu_scaled_f16", @"h3_scale_cast_f16_to_bf16",
             @"h3_scale_f16", @"h3_scale_bias_cast_f16_to_bf16",
-            @"h3_adaln_bf16",
-            @"h3_adaln_linear_bf16",
-            @"h3_gate_adaln_bf16", @"h3_gate_adaln_exact_simd_bf16",
+            // (adaln / token / embedding bf16 pairs moved to the gated
+            //  emu/native blocks below — docs/bf16-native.md, inc 3)
             @"h3_vision_qkv_rope_bf16",
-            @"h3_embedding_bf16",
             @"h3_rope_text_bf16",
             @"h3_gqa_causal_bf16",
-            @"h3_token_pool_bf16", @"h3_token_pool_adaln_bf16",
-            @"h3_token_expand_delta_bf16",
-            @"h3_token_expand_adaln_bf16",
             @"h3_weight_norm_f32", @"h3_add_scaled_f32",
             @"h3_alias_free_snake_f32", @"h3_snake1d_f32",
             @"h3_audio_qkv_split_f32", @"h3_audio_attention_pool_f32",
@@ -767,6 +762,20 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_rms_inverse_bf16_emu"];
             [names addObject:@"h3_head_rms_norm_bf16_emu"];
         }
+        if (gpu.caps.apple7 && !gpu.caps.apple9) {
+            /* bf16-emu siblings of the adaln / token / embedding ops
+             * (docs/bf16-native.md, increment 3): ushort I/O, f32 math
+             * through the bit helpers, bf16 rounding boundaries kept. */
+            [names addObject:@"h3_adaln_bf16_emu"];
+            [names addObject:@"h3_adaln_linear_bf16_emu"];
+            [names addObject:@"h3_gate_adaln_bf16_emu"];
+            [names addObject:@"h3_gate_adaln_exact_simd_bf16_emu"];
+            [names addObject:@"h3_token_pool_bf16_emu"];
+            [names addObject:@"h3_token_pool_adaln_bf16_emu"];
+            [names addObject:@"h3_token_expand_delta_bf16_emu"];
+            [names addObject:@"h3_token_expand_adaln_bf16_emu"];
+            [names addObject:@"h3_embedding_bf16_emu"];
+        }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
              * conversions, f32 reductions (the accumulation genuinely
@@ -775,6 +784,21 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_layer_norm_bf16"];
             [names addObject:@"h3_rms_inverse_bf16"];
             [names addObject:@"h3_head_rms_norm_bf16"];
+        }
+        if (gpu.caps.apple9) {
+            /* Native bfloat adaln / token / embedding twins — bfloat I/O
+             * with hardware conversions; f32 reductions and the bf16
+             * rounding boundaries are unchanged. Family 9+ never runs
+             * an emu kernel here. */
+            [names addObject:@"h3_adaln_bf16"];
+            [names addObject:@"h3_adaln_linear_bf16"];
+            [names addObject:@"h3_gate_adaln_bf16"];
+            [names addObject:@"h3_gate_adaln_exact_simd_bf16"];
+            [names addObject:@"h3_token_pool_bf16"];
+            [names addObject:@"h3_token_pool_adaln_bf16"];
+            [names addObject:@"h3_token_expand_delta_bf16"];
+            [names addObject:@"h3_token_expand_adaln_bf16"];
+            [names addObject:@"h3_embedding_bf16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple10) {
             // Register-streaming simdgroup MMA dense linear for
@@ -3146,7 +3170,7 @@ int h3_gpu_adaln_offset(h3_gpu *opaque, h3_gpu_tensor *output,
         shift_slot >= slots || scale_slot >= slots) return 0;
     adaln_args args = {rows, width, slots, shift_slot, scale_slot, epsilon};
     NSString *name = [NSString stringWithFormat:@"h3_adaln_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     void (^bindings)(id<MTLComputeCommandEncoder>) =
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer
@@ -5170,8 +5194,8 @@ int h3_gpu_adaln_linear_bf16(
     norm_args rms_args = {rows, width, epsilon};
     /* Caps-aware like the generic wrappers: the fused final head is a
      * BF16-only path, but family 9+ must still avoid the emu kernel
-     * (docs/bf16-native.md, increment 2). The adjacent adaln_linear
-     * kernel keeps its raw name until increment 3. */
+     * (docs/bf16-native.md, increment 2; the adjacent adaln_linear
+     * kernel followed in increment 3). */
     NSString *rms_name = [NSString stringWithFormat:@"h3_rms_inverse_%@",
                           h3_gpu_dtype_kernel_suffix(gpu, H3_GPU_BF16)];
     if (!h3_gpu_dispatch_rows(
@@ -5190,8 +5214,10 @@ int h3_gpu_adaln_linear_bf16(
         rows, width, output_dim, slots, shift_slot, scale_slot,
         bias ? 1u : 0u
     };
+    NSString *adaln_linear_name = [NSString stringWithFormat:
+        @"h3_adaln_linear_%@", h3_gpu_dtype_kernel_suffix(gpu, H3_GPU_BF16)];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
-        gpu, @"h3_adaln_linear_bf16");
+        gpu, adaln_linear_name);
     if (!pipeline || pipeline.maxTotalThreadsPerThreadgroup < 256) {
         h3_gpu_set_error(gpu,
                          @"device cannot dispatch fused final BF16 head");
@@ -5264,8 +5290,11 @@ int h3_gpu_gate_adaln_bf16(
     gate_adaln_args args = {
         rows, width, slots, gate_slot, shift_slot, scale_slot, epsilon
     };
-    NSString *pipeline_name = h3_dev_get()->dev_disable_exact_simd_gate_adaln ?
-        @"h3_gate_adaln_bf16" : @"h3_gate_adaln_exact_simd_bf16";
+    NSString *gate_adaln_variant =
+        h3_dev_get()->dev_disable_exact_simd_gate_adaln ?
+        @"h3_gate_adaln_" : @"h3_gate_adaln_exact_simd_";
+    NSString *pipeline_name = [NSString stringWithFormat:@"%@%@",
+        gate_adaln_variant, h3_gpu_dtype_kernel_suffix(gpu, H3_GPU_BF16)];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(
         gpu, pipeline_name);
     if (!pipeline) return 0;
@@ -5531,7 +5560,7 @@ int h3_gpu_embedding(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, (size_t)tokens * width, dtype, @"embedding output")) return 0;
     embedding_args args = {tokens, vocab_size, width};
     NSString *name = [NSString stringWithFormat:@"h3_embedding_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, width, tokens,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:0];
@@ -5728,7 +5757,7 @@ int h3_gpu_token_pool(h3_gpu *opaque, h3_gpu_tensor *output,
         (uint32_t)baseline_offset, rows, width
     };
     NSString *name = [NSString stringWithFormat:@"h3_token_pool_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
@@ -5812,7 +5841,7 @@ int h3_gpu_token_pool_adaln(
         scale_slot, epsilon
     };
     NSString *name = [NSString stringWithFormat:@"h3_token_pool_adaln_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
     if (!pipeline) return 0;
     const NSUInteger threads = 256;
@@ -5899,7 +5928,7 @@ int h3_gpu_token_expand_delta(
         rows, width, exact_prefix_rows, update_scale
     };
     NSString *name = [NSString stringWithFormat:@"h3_token_expand_delta_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(original).buffer offset:0 atIndex:0];
@@ -5984,7 +6013,7 @@ int h3_gpu_token_expand_adaln(
         update_scale, epsilon
     };
     NSString *name = [NSString stringWithFormat:@"h3_token_expand_adaln_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, name);
     if (!pipeline) return 0;
     const NSUInteger threads = 256;

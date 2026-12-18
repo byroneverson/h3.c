@@ -8530,7 +8530,51 @@ kernel void h3_vision_qkv_rope_bf16(
     value[output_index] = qkv[v_base + dimension];
 }
 
-kernel void h3_adaln_bf16(device const ushort *input [[buffer(0)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; the row reduction and the
+ * modulation math stay f32 (the accumulation genuinely must). */
+kernel void h3_adaln_bf16(device const bfloat *input [[buffer(0)]],
+                          device const bfloat *weight [[buffer(1)]],
+                          device const bfloat *modulation [[buffer(2)]],
+                          device const uint *row_map [[buffer(3)]],
+                          device bfloat *output [[buffer(4)]],
+                          constant adaln_args &args [[buffer(5)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint3 thread_position [[thread_position_in_threadgroup]],
+                          uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    if (row >= args.rows) return;
+    threadgroup float reductions[256];
+    device const bfloat *x = input + row * args.width;
+    float local_sum = 0.0f;
+    for (uint k = tid; k < args.width; k += threads) {
+        float value = float(x[k]);
+        local_sum = fma(value, value, local_sum);
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(args.width) + args.epsilon);
+    uint base = row_map[row] * args.slots * args.width;
+    for (uint column = tid; column < args.width; column += threads) {
+        float normalized = float(x[column]) * inverse *
+            float(weight[column]);
+        float shift = float(
+            modulation[base + args.shift_slot * args.width + column]);
+        float scale = float(
+            modulation[base + args.scale_slot * args.width + column]);
+        output[row * args.width + column] =
+            bfloat(normalized * (1.0f + scale) + shift);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_adaln_bf16_emu(device const ushort *input [[buffer(0)]],
                           device const ushort *weight [[buffer(1)]],
                           device const ushort *modulation [[buffer(2)]],
                           device const uint *row_map [[buffer(3)]],
@@ -8651,7 +8695,61 @@ struct h3_adaln_linear_args {
 /* Apply final AdaLN while loading the existing 16x16 linear tiles. The
  * normalized value is rounded to BF16 before the dot product, retaining the
  * exact arithmetic boundary and accumulation order of AdaLN + linear. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; the normalized value still
+ * rounds to bfloat before the dot product — the same arithmetic
+ * boundary, the same f32 accumulation order. */
 kernel void h3_adaln_linear_bf16(
+                          device const bfloat *input [[buffer(0)]],
+                          device const float *inverse [[buffer(1)]],
+                          device const bfloat *norm_weight [[buffer(2)]],
+                          device const bfloat *modulation [[buffer(3)]],
+                          device const uint *row_map [[buffer(4)]],
+                          device const bfloat *weight [[buffer(5)]],
+                          device const bfloat *bias [[buffer(6)]],
+                          device bfloat *output [[buffer(7)]],
+                          constant h3_adaln_linear_args &args [[buffer(8)]],
+                          uint2 tid [[thread_position_in_threadgroup]],
+                          uint2 group [[threadgroup_position_in_grid]]) {
+    threadgroup bfloat input_tile[16][16];
+    threadgroup float weight_tile[16][16];
+    uint row = group.y * 16 + tid.y;
+    uint column = group.x * 16 + tid.x;
+    float sum = args.has_bias && column < args.output_dim ?
+        float(bias[column]) : 0.0f;
+    uint base = row < args.rows ?
+        row_map[row] * args.slots * args.width : 0;
+    uint tile_count = (args.width + 15) / 16;
+    for (uint tile = 0; tile < tile_count; tile++) {
+        uint input_k = tile * 16 + tid.x;
+        bfloat normalized = 0;
+        if (row < args.rows && input_k < args.width) {
+            float value = float(input[row * args.width + input_k]);
+            float shift = float(
+                modulation[base + args.shift_slot * args.width + input_k]);
+            float scale = float(
+                modulation[base + args.scale_slot * args.width + input_k]);
+            float normed = value * inverse[row] *
+                float(norm_weight[input_k]);
+            normalized = bfloat(normed * (1.0f + scale) + shift);
+        }
+        input_tile[tid.y][tid.x] = normalized;
+        uint weight_k = tile * 16 + tid.y;
+        weight_tile[tid.y][tid.x] =
+            column < args.output_dim && weight_k < args.width ?
+            float(weight[column * args.width + weight_k]) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint k = 0; k < 16; k++)
+            sum = fma(float(input_tile[tid.y][k]),
+                      weight_tile[k][tid.x], sum);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (row < args.rows && column < args.output_dim)
+        output[row * args.output_dim + column] = bfloat(sum);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_adaln_linear_bf16_emu(
                           device const ushort *input [[buffer(0)]],
                           device const float *inverse [[buffer(1)]],
                           device const ushort *norm_weight [[buffer(2)]],
@@ -8751,7 +8849,63 @@ struct h3_gate_adaln_args {
 
 /* Preserve the gate's BF16 rounding boundary while retaining that rounded row
  * in threadgroup memory for the immediately following AdaLN. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; the gated value still rounds
+ * to bfloat before its RMS — the same arithmetic boundary. */
 kernel void h3_gate_adaln_bf16(
+                          device const bfloat *residual [[buffer(0)]],
+                          device const bfloat *branch [[buffer(1)]],
+                          device const bfloat *gate_modulation [[buffer(2)]],
+                          device const uint *row_map [[buffer(3)]],
+                          device const bfloat *weight [[buffer(4)]],
+                          device const bfloat *norm_modulation [[buffer(5)]],
+                          device bfloat *gated_residual [[buffer(6)]],
+                          device bfloat *output [[buffer(7)]],
+                          constant h3_gate_adaln_args &args [[buffer(8)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint3 thread_position
+                              [[thread_position_in_threadgroup]],
+                          uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    if (row >= args.rows) return;
+    threadgroup float reductions[256];
+    threadgroup bfloat gated_values[5376];
+    uint base = row_map[row] * args.slots * args.width;
+    float local_sum = 0.0f;
+    for (uint column = tid; column < args.width; column += threads) {
+        uint index = row * args.width + column;
+        float gate = float(
+            gate_modulation[base + args.gate_slot * args.width + column]);
+        bfloat gated = bfloat(float(residual[index]) +
+            float(branch[index]) * gate);
+        gated_residual[index] = gated;
+        gated_values[column] = gated;
+        float value = float(gated);
+        local_sum = fma(value, value, local_sum);
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(args.width) + args.epsilon);
+    for (uint column = tid; column < args.width; column += threads) {
+        float normalized = float(gated_values[column]) * inverse *
+            float(weight[column]);
+        float shift = float(
+            norm_modulation[base + args.shift_slot * args.width + column]);
+        float scale = float(
+            norm_modulation[base + args.scale_slot * args.width + column]);
+        output[row * args.width + column] =
+            bfloat(normalized * (1.0f + scale) + shift);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_gate_adaln_bf16_emu(
                          device const ushort *residual [[buffer(0)]],
                          device const ushort *branch [[buffer(1)]],
                          device const ushort *gate_modulation [[buffer(2)]],
@@ -8806,7 +8960,74 @@ kernel void h3_gate_adaln_bf16(
 
 /* Preserve the exact 256-way reduction tree, but perform its final five
  * stages with SIMD shuffles after the cross-SIMD stages have completed. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; the gated value still rounds
+ * to bfloat before its RMS — the same arithmetic boundary. The
+ * shuffle-tree reduction stages are f32 and dtype-agnostic. */
 kernel void h3_gate_adaln_exact_simd_bf16(
+                          device const bfloat *residual [[buffer(0)]],
+                          device const bfloat *branch [[buffer(1)]],
+                          device const bfloat *gate_modulation [[buffer(2)]],
+                          device const uint *row_map [[buffer(3)]],
+                          device const bfloat *weight [[buffer(4)]],
+                          device const bfloat *norm_modulation [[buffer(5)]],
+                          device bfloat *gated_residual [[buffer(6)]],
+                          device bfloat *output [[buffer(7)]],
+                          constant h3_gate_adaln_args &args [[buffer(8)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint3 thread_position
+                              [[thread_position_in_threadgroup]],
+                          uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    if (row >= args.rows) return;
+    threadgroup float reductions[256];
+    threadgroup bfloat gated_values[5376];
+    uint base = row_map[row] * args.slots * args.width;
+    float local_sum = 0.0f;
+    for (uint column = tid; column < args.width; column += threads) {
+        uint index = row * args.width + column;
+        float gate = float(
+            gate_modulation[base + args.gate_slot * args.width + column]);
+        bfloat gated = bfloat(float(residual[index]) +
+            float(branch[index]) * gate);
+        gated_residual[index] = gated;
+        gated_values[column] = gated;
+        float value = float(gated);
+        local_sum = fma(value, value, local_sum);
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride >= 32; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid < 32) {
+        float sum = reductions[tid];
+        for (uint stride = 16; stride; stride >>= 1) {
+            float partner = simd_shuffle_down(sum, stride);
+            if (tid < stride) sum += partner;
+        }
+        if (tid == 0)
+            reductions[0] = rsqrt(sum / float(args.width) + args.epsilon);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inverse = reductions[0];
+    for (uint column = tid; column < args.width; column += threads) {
+        float normalized = float(gated_values[column]) * inverse *
+            float(weight[column]);
+        float shift = float(
+            norm_modulation[base + args.shift_slot * args.width + column]);
+        float scale = float(
+            norm_modulation[base + args.scale_slot * args.width + column]);
+        output[row * args.width + column] =
+            bfloat(normalized * (1.0f + scale) + shift);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_gate_adaln_exact_simd_bf16_emu(
                          device const ushort *residual [[buffer(0)]],
                          device const ushort *branch [[buffer(1)]],
                          device const ushort *gate_modulation [[buffer(2)]],
@@ -9449,7 +9670,24 @@ struct embedding_args {
     uint width;
 };
 
-kernel void h3_embedding_bf16(device const ushort *weight [[buffer(0)]],
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * pure gather — the copy paths are word-identical; only the buffer
+ * types change (bfloat storage, no conversion). */
+kernel void h3_embedding_bf16(device const bfloat *weight [[buffer(0)]],
+                              device const uint *token_ids [[buffer(1)]],
+                              device bfloat *output [[buffer(2)]],
+                              constant embedding_args &args [[buffer(3)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint token = gid.y;
+    if (token >= args.tokens || column >= args.width) return;
+    uint identifier = token_ids[token];
+    output[token * args.width + column] = identifier < args.vocab_size ?
+        weight[identifier * args.width + column] : bfloat(0);
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_embedding_bf16_emu(device const ushort *weight [[buffer(0)]],
                               device const uint *token_ids [[buffer(1)]],
                               device ushort *output [[buffer(2)]],
                               constant embedding_args &args [[buffer(3)]],
@@ -9675,7 +9913,42 @@ struct h3_token_pool_args {
 
 /* The pair table is [output row, {first, second}]. Singleton rows repeat their
  * source index so non-video prefixes remain bit exact. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O; the copy paths are word-identical, the pair average is
+ * f32 with the same single rounding at the store. */
 kernel void h3_token_pool_bf16(
+                          device const bfloat *input [[buffer(0)]],
+                          device const uint2 *pairs [[buffer(1)]],
+                          device bfloat *output [[buffer(2)]],
+                          device bfloat *baseline [[buffer(3)]],
+                          device const uint *baseline_indices [[buffer(4)]],
+                          device bfloat *original [[buffer(5)]],
+                          constant h3_token_pool_args &args [[buffer(6)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint2 pair = pairs[row];
+    bfloat first = input[args.input_offset + pair.x * args.width + column];
+    original[args.original_offset + pair.x * args.width + column] = first;
+    bfloat pooled = first;
+    if (pair.x != pair.y) {
+        bfloat second = input[
+            args.input_offset + pair.y * args.width + column];
+        original[args.original_offset + pair.y * args.width + column] = second;
+        float average = (float(first) +
+                         float(second)) * 0.5f;
+        pooled = bfloat(average);
+    }
+    output[row * args.width + column] = pooled;
+    uint baseline_index = baseline_indices[row];
+    if (baseline_index != 0xffffffffu)
+        baseline[args.baseline_offset + baseline_index * args.width + column] =
+            pooled;
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_token_pool_bf16_emu(
                          device const ushort *input [[buffer(0)]],
                          device const uint2 *pairs [[buffer(1)]],
                          device ushort *output [[buffer(2)]],
@@ -9721,7 +9994,80 @@ struct h3_token_pool_adaln_args {
 /* Pool and snapshot the full token grid while immediately producing the first
  * reduced block's attention AdaLN. Keeping the pooled BF16 row in threadgroup
  * memory avoids rereading the residual from global memory. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; pooling, the row reduction,
+ * and the AdaLN math keep their f32 forms and rounding boundaries. */
 kernel void h3_token_pool_adaln_bf16(
+                          device const bfloat *input [[buffer(0)]],
+                          device const uint2 *pairs [[buffer(1)]],
+                          device bfloat *residual [[buffer(2)]],
+                          device bfloat *baseline [[buffer(3)]],
+                          device const uint *baseline_indices [[buffer(4)]],
+                          device bfloat *original [[buffer(5)]],
+                          device const bfloat *weight [[buffer(6)]],
+                          device const bfloat *modulation [[buffer(7)]],
+                          device const uint *row_map [[buffer(8)]],
+                          device bfloat *output [[buffer(9)]],
+                          constant h3_token_pool_adaln_args &args
+                              [[buffer(10)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint3 thread_position
+                              [[thread_position_in_threadgroup]],
+                          uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    if (row >= args.rows) return;
+    threadgroup float reductions[256];
+    threadgroup bfloat pooled_values[5376];
+    uint2 pair = pairs[row];
+    uint baseline_index = baseline_indices[row];
+    float local_sum = 0.0f;
+    for (uint column = tid; column < args.width; column += threads) {
+        uint first_index = args.input_offset +
+            pair.x * args.width + column;
+        bfloat first = input[first_index];
+        original[args.original_offset + pair.x * args.width + column] = first;
+        bfloat pooled = first;
+        if (pair.x != pair.y) {
+            bfloat second = input[args.input_offset +
+                pair.y * args.width + column];
+            original[args.original_offset +
+                     pair.y * args.width + column] = second;
+            pooled = bfloat((float(first) +
+                             float(second)) * 0.5f);
+        }
+        uint destination = row * args.width + column;
+        residual[destination] = pooled;
+        pooled_values[column] = pooled;
+        if (baseline_index != 0xffffffffu)
+            baseline[args.baseline_offset +
+                     baseline_index * args.width + column] = pooled;
+        float value = float(pooled);
+        local_sum = fma(value, value, local_sum);
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(args.width) + args.epsilon);
+    uint base = row_map[row] * args.slots * args.width;
+    for (uint column = tid; column < args.width; column += threads) {
+        float normalized = float(pooled_values[column]) * inverse *
+            float(weight[column]);
+        float shift = float(
+            modulation[base + args.shift_slot * args.width + column]);
+        float scale = float(
+            modulation[base + args.scale_slot * args.width + column]);
+        output[row * args.width + column] =
+            bfloat(normalized * (1.0f + scale) + shift);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_token_pool_adaln_bf16_emu(
                          device const ushort *input [[buffer(0)]],
                          device const uint2 *pairs [[buffer(1)]],
                          device ushort *residual [[buffer(2)]],
@@ -9801,7 +10147,44 @@ struct h3_token_expand_args {
 
 /* Restore the full grid while retaining the original within-pair detail. The
  * reduced stack contributes only its update relative to the pooled baseline. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; the delta math stays f32 with
+ * the same single rounding at the store. */
 kernel void h3_token_expand_delta_bf16(
+                          device const bfloat *original [[buffer(0)]],
+                          device const bfloat *reduced [[buffer(1)]],
+                          device const bfloat *baseline [[buffer(2)]],
+                          device const uint *baseline_indices [[buffer(3)]],
+                          device const uint *parents [[buffer(4)]],
+                          device bfloat *output [[buffer(5)]],
+                          constant h3_token_expand_args &args [[buffer(6)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint parent = parents[row];
+    uint destination = row * args.width + column;
+    uint reduced_index = parent * args.width + column;
+    if (row < args.exact_prefix_rows) {
+        output[destination] = reduced[reduced_index];
+    } else {
+        uint baseline_row = baseline_indices[parent];
+        if (baseline_row == 0xffffffffu) {
+            output[destination] = reduced[reduced_index];
+            return;
+        }
+        uint baseline_index = args.baseline_offset +
+            baseline_row * args.width + column;
+        float update = float(reduced[reduced_index]) -
+                       float(baseline[baseline_index]);
+        output[destination] = bfloat(
+            float(original[args.original_offset + destination]) +
+            args.update_scale * update);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_token_expand_delta_bf16_emu(
                          device const ushort *original [[buffer(0)]],
                          device const ushort *reduced [[buffer(1)]],
                          device const ushort *baseline [[buffer(2)]],
@@ -9850,7 +10233,78 @@ struct h3_token_expand_adaln_args {
 /* H3's hidden width is 5376. Keep the restored BF16 row in 10.5 KiB of
  * threadgroup memory across the reduction instead of writing and then
  * rereading the residual globally. The host caps width at 5376. */
+/* Native bfloat twin — family 9+ (docs/bf16-native.md, increment 3):
+ * bfloat I/O with hardware conversions; the restored-row delta, the
+ * row reduction, and the AdaLN math keep their f32 forms and rounding
+ * boundaries. */
 kernel void h3_token_expand_adaln_bf16(
+                          device const bfloat *original [[buffer(0)]],
+                          device const bfloat *reduced [[buffer(1)]],
+                          device const bfloat *baseline [[buffer(2)]],
+                          device const uint *baseline_indices [[buffer(3)]],
+                          device const uint *parents [[buffer(4)]],
+                          device bfloat *residual [[buffer(5)]],
+                          device const bfloat *weight [[buffer(6)]],
+                          device const bfloat *modulation [[buffer(7)]],
+                          device const uint *row_map [[buffer(8)]],
+                          device bfloat *output [[buffer(9)]],
+                          constant h3_token_expand_adaln_args &args
+                              [[buffer(10)]],
+                          uint3 group [[threadgroup_position_in_grid]],
+                          uint3 thread_position
+                              [[thread_position_in_threadgroup]],
+                          uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    uint row = group.x;
+    uint tid = thread_position.x;
+    uint threads = threadgroup_size.x;
+    if (row >= args.rows) return;
+    threadgroup float reductions[256];
+    threadgroup bfloat restored_values[5376];
+    uint parent = parents[row];
+    uint baseline_row = baseline_indices[parent];
+    bool direct = row < args.exact_prefix_rows ||
+                  baseline_row == 0xffffffffu;
+    float local_sum = 0.0f;
+    for (uint column = tid; column < args.width; column += threads) {
+        uint destination = row * args.width + column;
+        uint reduced_index = parent * args.width + column;
+        bfloat restored = reduced[reduced_index];
+        if (!direct) {
+            uint baseline_index = args.baseline_offset +
+                baseline_row * args.width + column;
+            float update = float(restored) -
+                           float(baseline[baseline_index]);
+            restored = bfloat(
+                float(original[args.original_offset + destination]) +
+                args.update_scale * update);
+        }
+        restored_values[column] = restored;
+        residual[destination] = restored;
+        float value = float(restored);
+        local_sum = fma(value, value, local_sum);
+    }
+    reductions[tid] = local_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = threads / 2; stride; stride >>= 1) {
+        if (tid < stride) reductions[tid] += reductions[tid + stride];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float inverse = rsqrt(reductions[0] / float(args.width) + args.epsilon);
+    uint base = row_map[row] * args.slots * args.width;
+    for (uint column = tid; column < args.width; column += threads) {
+        float normalized = float(restored_values[column]) * inverse *
+            float(weight[column]);
+        float shift = float(
+            modulation[base + args.shift_slot * args.width + column]);
+        float scale = float(
+            modulation[base + args.scale_slot * args.width + column]);
+        output[row * args.width + column] =
+            bfloat(normalized * (1.0f + scale) + shift);
+    }
+}
+
+/* bf16-emu sibling — families 7-8. */
+kernel void h3_token_expand_adaln_bf16_emu(
                          device const ushort *original [[buffer(0)]],
                          device const ushort *reduced [[buffer(1)]],
                          device const ushort *baseline [[buffer(2)]],
