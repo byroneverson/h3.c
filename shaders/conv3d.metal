@@ -1,4 +1,4 @@
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 
 // f32 twin of h3_linear_tile_bf16_emu: identical lane map, K blocks, and
 // operand reuse. Elements are 4 bytes, so each packed load doubles:
@@ -783,5 +783,5 @@ kernel void h3_conv3d_depthwise_bf16_emu(
     output[plane_base + (size_t)t * HW + row] = h3_f32_to_bf16(acc);
 }
 
-#endif /* H3_GPU_FAMILY 7..9 (f32 tiles; K7 increment 9 measurement) */
+#endif /* H3_GPU_FAMILY >= 7 (f32 tiles; K7 increment 9 measurement) */
 

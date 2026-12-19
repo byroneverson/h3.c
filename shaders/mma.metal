@@ -7,14 +7,17 @@
 // formulation (A = weights, B = input^T), fp32 accumulation, fused
 // bias, row-guarded store.
 //
-// f16 kernels (family 7-9): half x half MMAs. On M1 Max this runs
+// f16 kernels (family 7+): half x half MMAs. On M1 Max this runs
 // +41-43% over MPSGraph on the deep-K FC2 shape, ahead on every
 // production shape including the f16 cliff shape, and deterministically
 // (no kernel-selection cliff or slow pick); -2.3 to -2.6% behind
 // MPSGraph on QKV/FC1.
 //
-// bf16 kernels (family 7-9): bf16 operands widen to fp32 by bit shift
-// (exact), fp32 MMAs. Same structure and shape gates as the f16 pair.
+// bf16-emu kernels (family 7-9): bf16 operands widen to fp32 by bit
+// shift (exact), fp32 MMAs — the f32-widened route for families without
+// a bf16 matrix unit. Same structure as the f16 pair; its family cap at
+// 9 is where the native bf16 tiles (linear_tile.metal, family 9+) take
+// over.
 //
 // Host gate (h3_gpu_linear): universal over rows and N since K7
 // increment 8. K must still be a multiple of 32 (the register-stream

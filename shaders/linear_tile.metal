@@ -1,10 +1,14 @@
 /* Tiled linear (GEMM) kernels — one family-guarded region per dtype
  * variant. The guards differ by hardware capability, so the regions stay
- * distinct inside this one file: f16 and bf16-emulated tiles cover families
- * 7-9; native bf16 tiles are family 9 only (the bf16 matrix unit — apple10
- * rides NAX instead). */
+ * distinct inside this one file: the f16 tiles cover families 7+ (the
+ * register-MMA floor); the native bf16 tiles are family 9+ (the first
+ * generation with a working bfloat matrix unit); the bf16-emulated tiles
+ * back the families without one. Families are forward-compatible — no
+ * region carries an upper ceiling; apple9/apple10 run the f16 and native
+ * bf16 regions. The int8 NAX surface (apple10) is an opt-in overlay on
+ * top, not a replacement. */
 
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 
 // Element e (0..1) of a 32-bit word holding two packed halves.
 inline half h3_pick_f16(uint32_t word, uint e) {
@@ -123,19 +127,21 @@ inline void h3_linear_tile(device const half *input,
 H3_LINEAR_TILE_KERNEL(h3_linear_m32n256_f16, 32, 256)
 H3_LINEAR_TILE_KERNEL(h3_linear_m64n128_f16, 64, 128)
 
-#endif /* H3_GPU_FAMILY 7..9 (f16 tiles; K2 widened the cap 8 -> 9) */
+#endif /* H3_GPU_FAMILY >= 7 (f16 tiles) */
 
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY == 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 9
 
 // Native bf16 twin of the f16 register-streaming tile above
 // (docs/bf16-native.md, gap G1): a clone of h3_linear_tile with the
 // operands as real bfloat — hardware bfloat x bfloat MMAs with fp32
 // accumulation (h3_mma_acc<bfloat>, the same form the E12/E13 native
 // flash kernels use). Apple7/8 have no bf16 matrix unit (native
-// bfloat MMA corrupts there), so family 9 is the only generation
-// that compiles AND dispatches this; families 7-8 keep the f32-widened
-// _bf16_emu tiles, and apple10 rides the int8 NAX surface (the tile
-// gate declines there). Untestable on the M1 Max by construction —
+// bfloat MMA corrupts there), so this is family 9+; families 7-8 keep
+// the f32-widened _bf16_emu tiles. apple10 runs these too — the int8
+// NAX surface is an opt-in overlay (tensor-ops policy), not a
+// replacement, so with NAX darkened apple10 still has a native bf16
+// linear route instead of falling to the naive floor. Untestable on the
+// M1 Max by construction —
 // the f16 clone is the concept; apple9+ performance parity is the
 // expectation, not a measurement.
 
@@ -253,7 +259,7 @@ inline void h3_linear_tile_bf16(device const bfloat *input,
 H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m32n256_bf16, 32, 256)
 H3_LINEAR_TILE_KERNEL_BF16(h3_linear_m64n128_bf16, 64, 128)
 
-#endif /* H3_GPU_FAMILY == 9 (native bf16 tiles; apple10 rides NAX) */
+#endif /* H3_GPU_FAMILY >= 9 (native bf16 tiles) */
 
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
 

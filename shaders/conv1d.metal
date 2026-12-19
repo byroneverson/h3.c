@@ -161,7 +161,7 @@ struct conv1d_direct_args {
  * empty (measured 135.9 GB/s on ENC-in and 40.3 GB/s on DEC-post vs a
  * ~400 GB/s ceiling). Both read the PyTorch OIK weight
  * [c_out][c_in][k] directly — the weights are tiny, no repack — and run
- * stride 1 on families 7-9.
+ * stride 1 on families 7+.
  *
  * h3_conv1d_cin1_f32 — c_in == 1 (encoder initial conv 1->64 k7).
  * Output-write bound: every output reads one tap window of the single
@@ -302,9 +302,9 @@ kernel void h3_conv1d_cout1_f32(
 // is tap-major / ci-minor, matching the f32 linear tile's fp32 MMA
 // chain. Requires c_in % 32 == 0 (clean 32-ci blocks per tap); c_out
 // and M tails clamp (weight row -> N-1, gather row -> M-1) and the
-// store guard drops the out-of-range results. Families outside 7-9
+// store guard drops the out-of-range results. Families below 7
 // decline at the entry.
-#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7
 struct conv1d_dense_args {
     uint batch;
     uint length;
@@ -469,7 +469,7 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
 // simdgroups).
 H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m128n64_f32, 128, 64)
 H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m256n32_f32, 256, 32)
-#endif /* H3_GPU_FAMILY 7..9 (conv1d dense MMA) */
+#endif /* H3_GPU_FAMILY >= 7 (conv1d dense MMA) */
 
 struct conv1d_pack_gemm_args {
     uint c_in;
