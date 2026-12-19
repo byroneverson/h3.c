@@ -629,6 +629,25 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         h3_gpu_caps caps;
         h3_metal_device_caps((__bridge void *)gpu.device, &caps);
         gpu.caps = caps;
+        /* Apple7 (M1) is the assumed floor: the register-MMA linear and
+         * conv tiles, the conv surfaces, and the f32/bf16/f16 paths all
+         * key off family >= 7, and nothing below it can run the model.
+         * One check here replaces the per-op !apple7 declines — on an
+         * unsupported device (e.g. an Intel Mac's AMD GPU) the per-op
+         * form would silently fall back op by op instead of failing
+         * clearly at startup. The only capability checks kept past the
+         * floor are real hardware differences, not ceilings on what a
+         * newer family may run: apple9 (native bf16 vs the bf16-emu
+         * route) and apple10 (the int8 NAX tensor-ops surface, opt-in
+         * via the tensor-ops policy). Every other op is family-forward:
+         * apple9/apple10 run the apple7 kernels unchanged. */
+        if (!caps.apple7) {
+            if (error && error_size)
+                snprintf(error, error_size,
+                         "h3 requires an Apple7-family GPU (M1) or newer; "
+                         "this device reports family %d", family);
+            return NULL;
+        }
         /* The hardware compiled tensor-ops kernels (apple10); whether
          * this instance uses them, and in which mode, is the process
          * tensor-ops policy set from the config use-tensor-ops /
@@ -725,7 +744,7 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 inc 23: native f32 conv1d extreme-geometry tails
             // (encoder initial 1->64 output-write bound; decoder output
             // 8->1 input-read bound). Scalar/threadgroup, family-gated
-            // at dispatch (families 7-9).
+            // at dispatch (families 7+).
             @"h3_conv1d_cin1_f32",
             @"h3_conv1d_cout1_f32",
             // K7 inc 27: load-time OIK->OKI weight permute for the
@@ -862,9 +881,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_interpolate_bf16"];
             [names addObject:@"h3_lora_merge_bf16"];
         }
-        if (gpu.caps.apple7 && !gpu.caps.apple10) {
+        if (gpu.caps.apple7) {
             // Register-streaming simdgroup MMA dense linear for
-            // Apple7-9 (see h3_shaders.metal; dispatched from
+            // Apple7+ (see h3_shaders.metal; dispatched from
             // h3_gpu_linear). K2 2026-12-12: f16's cap widened 8 -> 9
             // to match bf16 — the kernels are family-agnostic.
             [names addObject:@"h3_linear_m32n256_f16"];
@@ -882,18 +901,21 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m32n256_bf16_emu"];
             [names addObject:@"h3_linear_m64n128_bf16_emu"];
         }
-        if (gpu.caps.apple9 && !gpu.caps.apple10) {
+        if (gpu.caps.apple9) {
             // Native bfloat tiles — clones of the f16 register-stream
             // structure with real bfloat operands (hardware bfloat MMA,
-            // fp32 accumulation). Family 9 only: apple10 rides the
-            // int8 NAX surface and the tile gate declines there.
-            // Untestable on the M1 Max (native bfloat MMA corrupts
-            // below family 9); the family-9 metal compile is the
-            // verification.
+            // fp32 accumulation). Family 9+ (the first generation with a
+            // working bfloat matrix unit); apple10 runs these too — the
+            // int8 NAX surface is an opt-in overlay on top (tensor-ops
+            // policy), not a replacement, so with NAX darkened apple10
+            // still has a native bf16 linear route instead of falling
+            // to the naive floor. Untestable on the M1 Max (native
+            // bfloat MMA corrupts below family 9); the family-9 metal
+            // compile is the verification.
             [names addObject:@"h3_linear_m32n256_bf16"];
             [names addObject:@"h3_linear_m64n128_bf16"];
         }
-        if (gpu.caps.apple7 && !gpu.caps.apple10) {
+        if (gpu.caps.apple7) {
             // K7 increment 9: f32 twin of the tiles above (same lane
             // map / K blocks / fp32 MMAs, 4-byte elements). Increment
             // 10: the gate selects them unconditionally (MPSGraph is
@@ -1953,7 +1975,7 @@ int h3_gpu_unpack_audio(h3_gpu *opaque, h3_gpu_tensor *output,
 
 // Pure predicate for the register-streaming MMA linear gate: would
 // h3_gpu_linear dispatch the MMA kernel for this shape, and which tile?
-// F16: family 7-9. BF16: family 7-9 (family 7 added 2026-12-09 with
+// F16: family 7+. BF16: family 7+ (emu below 9, native at 9+; family 7 added 2026-12-09 with
 // user approval; f16's cap widened 8 -> 9 2026-12-12 as K2 — both
 // kernels are family-agnostic simdgroup code, the f16 pair measured on
 // M1 Max via a forced family-8 compile; below 9 the f16 DiT's linears
@@ -1997,7 +2019,7 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     // 1.03-1.19x on healthy ones) has no MPS left to trade against.
     const int f32 = dtype == H3_GPU_F32;
     if (!f16 && !bf16 && !f32) return 0;
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     // rows == 0 would dispatch zero threadgroups anyway; decline so
     // the shape keeps its previous fall-through behavior.
     if (rows == 0) return 0;
@@ -2183,14 +2205,14 @@ skip_tensor_ops:
         return 1;
     }
 skip_tiled:
-    // Register-streaming simdgroup MMA dense linear (Apple7-9 F16,
+    // Register-streaming simdgroup MMA dense linear (Apple7+ F16,
     // BF16, and F32; kernels and measured rates in h3_shaders.metal).
     // Universal over rows and N since K7 increment 8 (K still % 32).
     // The gate and tile pick live in h3_gpu_mma_linear_tile so the
     // un-fused MLP path agrees with this dispatch on what "MMA
     // territory" means; K7 increment 10 removed MPSGraph from every
     // linear function, so gate declines (rows < 32 or N < 256 — the
-    // measured small-shape floor, K % 32 != 0, families outside 7-9,
+    // measured small-shape floor, K % 32 != 0, families below 7,
     // dev-disable-mma-linear for A/B runs) fall straight through to
     // the naive 16x16 kernels below.
     {
@@ -3746,7 +3768,7 @@ int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
 // The encoder permutes weights once at load time; the c_in <= 4 surface
 // (conv_in) routes h3_gpu_conv3d_thin_f32 and k1 no-pad convs route
 // h3_gpu_linear (measured faster than this kernel's kvol=1 path).
-// Families outside 7-9 decline.
+// Families below 7 decline.
 int h3_gpu_conv3d_dense_f32(h3_gpu *opaque, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
                       const h3_gpu_tensor *weight,
@@ -3773,7 +3795,7 @@ int h3_gpu_conv3d_dense_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         depth < ekd || height < ekh || width < ekw ||
         (input_channels % 32) != 0)
         return 0;
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     uint32_t output_depth = (depth - ekd) / stride_depth + 1;
     uint32_t output_height = (height - ekh) / stride_height + 1;
     uint32_t output_width = (width - ekw) / stride_width + 1;
@@ -3877,7 +3899,7 @@ int h3_gpu_conv3d_thin_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         !kernel_width || !stride_depth || !stride_height || !stride_width ||
         depth < ekd || height < ekh || width < ekw || input_channels > 4)
         return 0;
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     uint32_t output_depth = (depth - ekd) / stride_depth + 1;
     uint32_t output_height = (height - ekh) / stride_height + 1;
     uint32_t output_width = (width - ekw) / stride_width + 1;
@@ -3937,7 +3959,7 @@ int h3_gpu_conv3d_thin_f32(h3_gpu *opaque, h3_gpu_tensor *output,
 // order), NDHWC f32 -> NCDHW bf16. The MMA kernel requires c_in % 32 ==
 // 0, so the input/weight transposes ci-pad to 32 (zero-filled tail —
 // the conv_in c=24 surface rides this route). Gates: groups == 1,
-// family 7-9, rows >= 32 (the MMA kernel's own gates). Everything else
+// family 7+, rows >= 32 (the MMA kernel's own gates). Everything else
 // (dwconv groups) declines and stays on the graph until its own native
 // route lands. experimental: measured against the graph before any
 // caller is routed here.
@@ -3954,7 +3976,7 @@ int h3_gpu_conv3d_sandwich_bf16(
     if (!b || !c || !t || !h || !w || !c_out || !kt || !kh || !kw ||
         !bias || groups != 1)
         return 0;
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     const uint32_t tp = t + 2 * pt, hp = h + 2 * ph, wp = w + 2 * pw;
     if (tp < kt || hp < kh || wp < kw) return 0;
     const uint32_t ot = tp - kt + 1, oh = hp - kh + 1, ow = wp - kw + 1;
@@ -4075,7 +4097,7 @@ int h3_gpu_conv3d_depthwise_bf16(
                       uint32_t w, uint32_t kt, uint32_t pt) {
     H3GPU *gpu = GPU(opaque);
     if (!b || !c || !t || !h || !w || !kt || !bias) return 0;
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     if ((uint64_t)t + 2 * (uint64_t)pt < kt) return 0;
     const size_t in_n = (size_t)b * c * t * h * w;
     const size_t wt_n = (size_t)c * kt;  // OIDHW [c][1][kt][1][1]
@@ -4183,7 +4205,7 @@ int h3_gpu_conv_transpose1d(
 // PyTorch IOK weight permuted once at load by
 // h3_gpu_conv_transpose1d_pack_f32), input_channels % 4 == 0 and
 // output_channels % 8 == 0 (every production shape passes).
-// Families outside 7-9 decline. Routed from h3_audio_vae.c for
+// Families below 7 decline. Routed from h3_audio_vae.c for
 // transposed convs when the family and shape gates pass at load.
 int h3_gpu_conv_transpose1d_gather_f32(
                       h3_gpu *opaque, h3_gpu_tensor *output,
@@ -4200,7 +4222,7 @@ int h3_gpu_conv_transpose1d_gather_f32(
             2 * (uint64_t)padding ||
         (input_channels % 4) || (output_channels % 8))
         return 0;
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     uint32_t output_length = (uint32_t)((uint64_t)(length - 1) * stride +
                                         kernel - 2 * padding);
     size_t input_count = (size_t)batch * length * input_channels;
@@ -4289,7 +4311,7 @@ int h3_gpu_conv1d_thin_f32(
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t padding, uint32_t dilation) {
     H3GPU *gpu = GPU(opaque);
-    if (!gpu.caps.apple7 || gpu.caps.apple10) return 0;
+    if (!gpu.caps.apple7) return 0;
     if (!batch || !length || !input_channels || !output_channels ||
         !kernel || !dilation || dilation != 1 ||
         (uint64_t)length + 2 * (uint64_t)padding <
@@ -4360,7 +4382,7 @@ int h3_gpu_conv1d_thin_f32(
 // caller permutes once at load). Routes to the tap-outer MMA tile:
 // m256n32 for c_out <= 32 (the n64 tile wastes >=75% of the MMA work
 // there), m128n64 otherwise (fills N exactly at 64, fewer B re-stream
-// passes above). Declines families outside 7-9, c_in % 32 != 0, and
+// passes above). Declines families below 7, c_in % 32 != 0, and
 // rows < 32 (dispatch-bound tiny shapes) so the caller falls back to
 // the graph.
 int h3_gpu_conv1d_dense_f32(
