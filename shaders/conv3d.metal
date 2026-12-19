@@ -9,7 +9,14 @@
 // work; the cost is doubled operand registers (32+32 vs 16+16 per lane
 // per K block) — whether the fp32 MMA pipe or the extra registers bind
 // first is the measured question (K7 increment 9).
-template <ushort TileM, ushort TileN>
+//
+// K1 research: FM_/FN_ (fragments per lane along M/N) are template
+// parameters now; the production instantiations pass 4/4 exactly as the
+// former hardcoded constants, and the _thin variants pass 4/2 — half
+// the per-lane accumulators and weight registers, twice the threadgroups
+// for the same tile area (the short-K shapes measured worse with any
+// fattened per-thread state, so the occupancy direction is the open one).
+template <ushort TileM, ushort TileN, ushort FM_, ushort FN_>
 inline void h3_linear_tile_f32(device const float *input,
                                device const float *weight,
                                device const float *bias,
@@ -18,8 +25,8 @@ inline void h3_linear_tile_f32(device const float *input,
                                uint2 tg, uint sg, uint lane) {
     const uint K = args.input_dim;
     const uint N = args.output_dim;
-    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
-    constexpr uint FN = 4;
+    constexpr uint FM = FM_;
+    constexpr uint FN = FN_;
     constexpr uint SGN = TileN / (FN * 8);
     static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
     const h3_mma_lane l = h3_mma_lane_map(lane);
@@ -95,7 +102,7 @@ inline void h3_linear_tile_f32(device const float *input,
     }
 }
 
-#define H3_LINEAR_TILE_KERNEL_F32(name, tile_m, tile_n)                                        \
+#define H3_LINEAR_TILE_KERNEL_F32(name, tile_m, tile_n, frag_m, frag_n)                        \
     kernel void name(device const float *input [[buffer(0)]],                                   \
                      device const float *weight [[buffer(1)]],                                  \
                      device const float *bias [[buffer(2)]],                                    \
@@ -104,11 +111,28 @@ inline void h3_linear_tile_f32(device const float *input,
                      uint2 tg [[threadgroup_position_in_grid]],                                 \
                      uint sg [[simdgroup_index_in_threadgroup]],                                \
                      uint lane [[thread_index_in_simdgroup]]) {                                 \
-        h3_linear_tile_f32<tile_m, tile_n>(input, weight, bias, output, args, tg, sg, lane);    \
+        h3_linear_tile_f32<tile_m, tile_n, frag_m, frag_n>(                                     \
+            input, weight, bias, output, args, tg, sg, lane);                                   \
     }
 
-H3_LINEAR_TILE_KERNEL_F32(h3_linear_m32n256_f32, 32, 256)
-H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n128_f32, 64, 128)
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m32n256_f32, 32, 256, 4, 4)
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n128_f32, 64, 128, 4, 4)
+// K1 research: exact-fit N=64 tile (audio VAE encoder residual
+// pointwise K=N=64, rows 640k). The n128 tile wastes half its MMA
+// work there (10.5 GFLOP computed for 5.24 useful); this variant does
+// the same lane map / K-block algebra at TileN=64 (SGN=2, 4 simdgroups,
+// 128 threads) so every computed output is stored.
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n64_f32, 64, 64, 4, 4)
+// K1 research: "thin" twins — FN 4 -> 2 halves the per-lane accumulators
+// (8 vs 16 float2) and weight registers (4 vs 8 float4), doubling the
+// threadgroup count for the same tile area. The fatter K-loop variants
+// (manual prefetch, unroll-2) all measured 0.16-0.45x on the short-K
+// shapes, so per-thread state — not load latency — is the binding
+// resource; thin attacks it from the occupancy side. Threadgroup size
+// = the tile's lane map: (TileM/(FM*8)) * (TileN/(FN*8)) * 32 threads;
+// the host gate returns it alongside the tile name.
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n64_f32_thin, 64, 64, 4, 2)
+H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n128_f32_thin, 64, 128, 4, 2)
 
 // K7 inc 18: MMA implicit-GEMM f32 dense conv3d (the visual encoder's
 // dominant surface). Same register-stream fragment algebra as

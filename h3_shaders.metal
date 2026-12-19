@@ -69,3 +69,10 @@ using namespace mpp::tensor_ops;
 #include "shaders/veda.metal"
 #include "shaders/sol.metal"
 #include "shaders/tensor_attn.metal"
+
+// K1 research: cache-bust probe edit
+
+// K1 research: prefetch variant cache-bust 2
+
+// K1 research: unroll-2 cache-bust 3
+#define H3_K1_FINAL_BUILD 6

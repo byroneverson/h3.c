@@ -897,6 +897,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // naive 16x16 kernel).
             [names addObject:@"h3_linear_m32n256_f32"];
             [names addObject:@"h3_linear_m64n128_f32"];
+            // K1 research: exact-fit N=64 tile (audio VAE encoder
+            // residual pointwise K=N=64).
+            [names addObject:@"h3_linear_m64n64_f32"];
+            // K1 research: thin twins (FN 4 -> 2, occupancy direction).
+            [names addObject:@"h3_linear_m64n64_f32_thin"];
+            [names addObject:@"h3_linear_m64n128_f32_thin"];
         }
         if (gpu.caps.apple7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -1968,7 +1974,7 @@ static inline uint64_t h3_gpu_mma_padded_elements(uint32_t rows,
 static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
                                   uint32_t rows, uint32_t k, uint32_t n,
                                   const char **tile, uint32_t *tile_m,
-                                  uint32_t *tile_n) {
+                                  uint32_t *tile_n, uint32_t *threads) {
     if (h3_dev_get()->dev_disable_mma_linear) return 0;
     const int f16 = dtype == H3_GPU_F16;
     const int bf16 = dtype == H3_GPU_BF16;
@@ -1998,7 +2004,12 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
     // 0.13-0.19x. This is the old MPS guard boundary minus its
     // K >= 256 clause, which was MPS-cliff-specific rather than a
     // property of the tiles.
-    if (rows < 32 || n < 256) return 0;
+    // K1 research: the N floor is dtype-scoped. f32 measured 1.09-1.36x
+    // for the tiles at N=64/128 (audio VAE k1 s1/s2: exact-fit m64n64
+    // for N<128, m64n128 for N=128), so f32 drops to the n < 64 floor;
+    // f16/bf16 keep the measured 2026-12-13 n < 256 floor — their
+    // N=64/128 territory was never re-measured and stays declined.
+    if (rows < 32 || (f32 ? n < 64 : n < 256)) return 0;
     if (k >= 4096 && (n % 256) == 0) {
         *tile = f16 ? "h3_linear_m32n256_f16"
               : bf16 ? (gpu.caps.apple9 ? "h3_linear_m32n256_bf16"
@@ -2006,14 +2017,38 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
               : "h3_linear_m32n256_f32";
         *tile_m = 32;
         *tile_n = 256;
+        // Lane map: (32/(4*8)) row bands x (256/(4*8)) col bands x 32.
+        *threads = 256;
         return 1;
     }
+    // K1 research: f32 N in [64,128) rides the exact-fit m64n64 tile —
+    // the audio VAE encoder residual pointwise (K=N=64, rows 640k) ran
+    // 0.77x on the n128 tile's wasted half-width there. f16/bf16 keep
+    // m64n128 (no production N=64 shape below family 9's twins).
+    if (f32 && n < 128) {
+        *tile = "h3_linear_m64n64_f32";
+        *tile_m = 64;
+        *tile_n = 64;
+        // (64/(4*8)) x (64/(4*8)) x 32 = 128 threads.
+        *threads = 128;
+        return 1;
+    }
+    // K1 research (measured, reverted): f32 k >= 256 stays on the plain
+    // m64n128 tile. The thin (FN=2) twins and the fatter K-loop variants
+    // (manual prefetch, unroll-2) all measured worse on the short-K
+    // audio VAE shapes (0.16-0.82x vs the plain tile's 0.86-0.92x at
+    // s4/s5) — the FM=FN=4 body is a strong local optimum; the residual
+    // gap to MPSGraph (62-67% vs 73% of the f32 pipe) is inside the
+    // kernel body and unreachable without disassembly (see
+    // docs/kernel-rewrite-plan.md).
     *tile = f16 ? "h3_linear_m64n128_f16"
           : bf16 ? (gpu.caps.apple9 ? "h3_linear_m64n128_bf16"
                                     : "h3_linear_m64n128_bf16_emu")
           : "h3_linear_m64n128_f32";
     *tile_m = 64;
     *tile_n = 128;
+    // (64/(4*8)) x (128/(4*8)) x 32 = 256 threads.
+    *threads = 256;
     return 1;
 }
 
@@ -2146,9 +2181,10 @@ skip_tiled:
     // the naive 16x16 kernels below.
     {
         const char *tile_name = NULL;
-        uint32_t tile_m = 0, tile_n = 0;
+        uint32_t tile_m = 0, tile_n = 0, threads = 0;
         if (h3_gpu_mma_linear_tile(gpu, input_dtype, rows, input_dim,
-                                   output_dim, &tile_name, &tile_m, &tile_n)) {
+                                   output_dim, &tile_name, &tile_m, &tile_n,
+                                   &threads)) {
             NSString *tile = [NSString stringWithUTF8String:tile_name];
             if (!h3_gpu_require_command(gpu)) return 0;
             id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
@@ -2203,14 +2239,23 @@ skip_tiled:
                 [encoder setBuffer:TENSOR(bias_buffer).buffer offset:0 atIndex:2];
                 [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
                 [encoder setBytes:&args length:sizeof(args) atIndex:4];
-                // Both wide tiles run 8 simdgroups (256 threads). The
-                // grid covers both tail tiles (K7 increment 8: N tails
-                // mask inside the kernel); for rows % tile_m == 0 and
-                // N % tile_n == 0 it is identical to exact division.
+                // Threadgroup = the tile's lane map, returned by the
+                // gate: (tile_m/(FM*8)) row bands x (tile_n/(FN*8)) col
+                // bands x 32 lanes — 256 for the FM=FN=4 wide tiles,
+                // 128 for m64n64, 512/256 for the K1-research thin
+                // twins (FN=2). The gate computes it because the lane
+                // map's fragment count is not derivable from tile size
+                // alone. Hardcoding 256 would run the lane map's
+                // undefined simdgroups (duplicating the next tile's
+                // work) or starve it. The grid covers both tail tiles
+                // (K7 increment 8: N tails mask inside the kernel);
+                // for rows % tile_m == 0 and N % tile_n == 0 it is
+                // identical to exact division.
                 [encoder dispatchThreadgroups:
                         MTLSizeMake((rows + tile_m - 1) / tile_m,
                                     (output_dim + tile_n - 1) / tile_n, 1)
-                             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+                             threadsPerThreadgroup:
+                                MTLSizeMake(threads, 1, 1)];
                 [encoder endEncoding];
             }
             h3_gpu_stats stats = gpu.stats;
@@ -6289,9 +6334,9 @@ int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     // shapes keep the dedicated fused 16x16 kernel below. K7
     // increment 10: MPSGraph is gone from every linear function.
     const char *tile = NULL;
-    uint32_t tile_m = 0, tile_n = 0;
+    uint32_t tile_m = 0, tile_n = 0, threads = 0;
     if (h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim, output_dim,
-                               &tile, &tile_m, &tile_n))
+                               &tile, &tile_m, &tile_n, &threads))
         return h3_gpu_linear_split_scale_64_f16(opaque, output, input, weight,
                                                 bias, rows, input_dim,
                                                 output_dim);
