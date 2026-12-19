@@ -900,9 +900,6 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K1 research: exact-fit N=64 tile (audio VAE encoder
             // residual pointwise K=N=64).
             [names addObject:@"h3_linear_m64n64_f32"];
-            // K1 research: thin twins (FN 4 -> 2, occupancy direction).
-            [names addObject:@"h3_linear_m64n64_f32_thin"];
-            [names addObject:@"h3_linear_m64n128_f32_thin"];
         }
         if (gpu.caps.apple7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -2034,7 +2031,9 @@ static int h3_gpu_mma_linear_tile(H3GPU *gpu, h3_gpu_dtype dtype,
         return 1;
     }
     // K1 research (measured, reverted): f32 k >= 256 stays on the plain
-    // m64n128 tile. The thin (FN=2) twins and the fatter K-loop variants
+    // m64n128 tile. The thin (FN=2) twins — kept on the k7.k1pw branch
+    // as the negative record, stripped from main per the routed-only
+    // merge convention — and the fatter K-loop variants
     // (manual prefetch, unroll-2) all measured worse on the short-K
     // audio VAE shapes (0.16-0.82x vs the plain tile's 0.86-0.92x at
     // s4/s5) — the FM=FN=4 body is a strong local optimum; the residual
@@ -2242,8 +2241,7 @@ skip_tiled:
                 // Threadgroup = the tile's lane map, returned by the
                 // gate: (tile_m/(FM*8)) row bands x (tile_n/(FN*8)) col
                 // bands x 32 lanes — 256 for the FM=FN=4 wide tiles,
-                // 128 for m64n64, 512/256 for the K1-research thin
-                // twins (FN=2). The gate computes it because the lane
+                // 128 for m64n64. The gate computes it because the lane
                 // map's fragment count is not derivable from tile size
                 // alone. Hardcoding 256 would run the lane map's
                 // undefined simdgroups (duplicating the next tile's

@@ -123,16 +123,6 @@ H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n128_f32, 64, 128, 4, 4)
 // the same lane map / K-block algebra at TileN=64 (SGN=2, 4 simdgroups,
 // 128 threads) so every computed output is stored.
 H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n64_f32, 64, 64, 4, 4)
-// K1 research: "thin" twins — FN 4 -> 2 halves the per-lane accumulators
-// (8 vs 16 float2) and weight registers (4 vs 8 float4), doubling the
-// threadgroup count for the same tile area. The fatter K-loop variants
-// (manual prefetch, unroll-2) all measured 0.16-0.45x on the short-K
-// shapes, so per-thread state — not load latency — is the binding
-// resource; thin attacks it from the occupancy side. Threadgroup size
-// = the tile's lane map: (TileM/(FM*8)) * (TileN/(FN*8)) * 32 threads;
-// the host gate returns it alongside the tile name.
-H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n64_f32_thin, 64, 64, 4, 2)
-H3_LINEAR_TILE_KERNEL_F32(h3_linear_m64n128_f32_thin, 64, 128, 4, 2)
 
 // K7 inc 18: MMA implicit-GEMM f32 dense conv3d (the visual encoder's
 // dominant surface). Same register-stream fragment algebra as
