@@ -393,19 +393,20 @@ static int prepare_input(audio_context *audio, h3_gpu_tensor *input,
     OP(h3_gpu_unstandardize(audio->gpu, input, input, mean, std,
                             audio_count, LATENT_CHANNELS, 1),
         "audio_vae input unstandardize");
-    OP(h3_gpu_conv1d(audio->gpu, projected, input, projection.weight,
-                     projection.bias, STEREO, audio->length,
-                     LATENT_CHANNELS, LATENT_DIM, 1, 0, 1),
+    /* K7 k1pw (2026-12-18, tests/conv1d_k1_bench.c, branch k7.k1pw):
+     * the k1 no-pad convs are GEMMs and ride h3_gpu_linear like the
+     * video encoder's k1 shortcut (inc 18). Measured on the production
+     * shapes with the exact-fit m64n64 tile + the dtype-scoped f32
+     * N-floor: dec_in_proj 1.0-1.25x; the encoder residual pointwise
+     * (line ~888) s1 1.10-1.34x / s2 1.08-1.10x / s3 1.03x parity /
+     * s4 0.86x / s5 0.92x — the s4/s5 loss is byroneverson's accepted
+     * residual (the graph's kernel body stays ahead there; the M/N
+     * tile sweep found no better shape). The k=1 weight [c_out][c_in]
+     * is already the linear layout — no repack. */
+    OP(h3_gpu_linear(audio->gpu, projected, input, projection.weight,
+                     projection.bias, STEREO * audio->length,
+                     LATENT_CHANNELS, LATENT_DIM),
         "audio_vae input proj");
-    /* K7 increment 24 A/B (2026-12-18, tests/conv1d_k1_bench.c): the
-     * k1 no-pad convs were measured against h3_gpu_linear on the
-     * production shapes and STAY on the graph. Tiny-K makes them
-     * memory-bound: at N < 256 the naive 16x16 linear floor loses 3-5x
-     * to the graph's k1 conv kernel (the encoder residual pointwise,
-     * 64/128 channels x 320-640k rows, 0.21-0.34x); the MMA tiles tie
-     * or lose at N >= 256 (0.84-1.03x). Only the 32x32 mean projection
-     * wins (1.13x) and it converts in encoder_output. The video
-     * encoder's 3.58x k1 shortcut was a large-K regime; these are not. */
     OP(h3_gpu_conv1d(audio->gpu, hidden, projected, pre.weight, pre.bias, STEREO,
                      audio->length, LATENT_DIM, DECODER_DIM, 7, 3, 1),
         "audio_vae input pre conv");
@@ -885,9 +886,13 @@ static int encoder_residual(audio_context *audio, int stage, int residual,
         gpu_op(audio, h3_gpu_snake1d(
             audio->gpu, activated, branch, alpha2, STEREO, audio->length,
             channels), error, error_size, "audio_vae encoder residual snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d(
-            audio->gpu, branch, activated, conv2.weight, conv2.bias, STEREO,
-            audio->length, channels, channels, 1, 0, 1), error, error_size,
+        /* K7 k1pw: the pointwise (k=1, no-pad) residual conv is a GEMM —
+         * rides h3_gpu_linear (s1 1.10-1.34x, s2 1.08-1.10x, s3 parity,
+         * s4/s5 0.86/0.92x accepted; the [c_out][c_in] k=1 weight is
+         * already the linear layout). */
+        gpu_op(audio, h3_gpu_linear(
+            audio->gpu, branch, activated, conv2.weight, conv2.bias,
+            STEREO * audio->length, channels, channels), error, error_size,
             "audio_vae encoder residual pointwise conv") &&
         gpu_op(audio, h3_gpu_add_scaled(
             audio->gpu, audio->hidden, audio->hidden, branch, 1.0f, 1.0f,
@@ -1249,8 +1254,9 @@ static int encoder_output(audio_context *audio, h3_gpu_tensor *base,
         /* K7 increment 24: the mean projection (32x32, k1) is a GEMM —
          * measured 1.13x over the graph conv (2026-12-18 A/B,
          * tests/conv1d_k1_bench.c); the k=1 weight [c_out][c_in] is
-         * already the linear layout. The other k1 sites stay on the
-         * graph (see the inc-24 note at dec_in_proj). */
+         * already the linear layout. The other k1 sites converted with
+         * the k1pw research (dec_in_proj + the encoder residual
+         * pointwise; see the k1pw notes there). */
         gpu_op(audio, h3_gpu_linear(
             audio->gpu, latent, base, conv.weight, conv.bias,
             STEREO * audio->length, LATENT_CHANNELS, LATENT_CHANNELS),
