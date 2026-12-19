@@ -75,4 +75,5 @@ using namespace mpp::tensor_ops;
 // K1 research: prefetch variant cache-bust 2
 
 // K1 research: unroll-2 cache-bust 3
-#define H3_K1_THIN_RIPPED 7
+// K7 inc 27: dense conv1d tap-outer kernels landed (cache-bust 4).
+#define H3_K1_THIN_RIPPED 8
