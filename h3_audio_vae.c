@@ -47,6 +47,13 @@ typedef struct {
      * [k][c_in][c_out] at normalize time); everything else stays on
      * the MPSGraph path with the IOK weight. */
     int native;
+    /* K7 inc 27: stride-1 dense convs (kernel > 1, c_in % 32 == 0) on
+     * families 7-9 run natively on the tap-outer MMA tile (weight
+     * packed [c_out][k][c_in] at normalize time). Mutually exclusive
+     * with `native` (transpose vs not); when set the weight is packed
+     * and the call site must use h3_gpu_conv1d_dense_f32 — the graph
+     * cannot read the packed layout, so there is no graph fallback. */
+    int dense;
 } audio_conv;
 
 typedef struct {
@@ -180,6 +187,15 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     h3_gpu_get_caps(audio->gpu, &caps);
     conv->native = transpose && caps.apple7 && !caps.apple10 &&
         (input_channels % 4) == 0 && (output_channels % 8) == 0;
+    /* K7 inc 27: stride-1 dense convs (kernel > 1 — the k=1 pointwise
+     * convs ride h3_gpu_linear; strided downsamples stay on the graph
+     * until their own route lands) whose c_in is a clean multiple of
+     * 32 run natively on the tap-outer MMA tile. The static gate here
+     * matches h3_gpu_conv1d_dense_f32's; the dispatch-only runtime
+     * gates (rows >= 32, element counts < UINT32_MAX) are far from
+     * binding on every production audio shape. */
+    conv->dense = !transpose && stride == 1 && kernel > 1 &&
+        (input_channels % 32) == 0 && caps.apple7 && !caps.apple10;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);
     if (!conv->vector) return 0;
@@ -239,12 +255,59 @@ static int normalize_conv(audio_context *audio, audio_conv *conv,
         h3_gpu_tensor_free(conv->weight);
         conv->weight = packed;
     }
+    if (conv->dense) {
+        /* K7 inc 27: permute the OIK weight [c_out][c_in][k] into the
+         * packed [c_out][k][c_in] (ci fastest) GEMM B-operand layout
+         * the tap-outer tile reads. Runs once per weight, at load. */
+        size_t elements = (size_t)outer * inner;
+        h3_gpu_tensor *packed = h3_gpu_tensor_new(
+            audio->gpu, elements, H3_GPU_F32);
+        if (!packed) {
+            fail(error, error_size,
+                 "cannot allocate packed audio_vae weight: %s",
+                 h3_gpu_error(audio->gpu));
+            return 0;
+        }
+        if (!gpu_op(audio, h3_gpu_conv1d_pack_gemm_f32(
+            audio->gpu, packed, conv->weight, conv->input_channels,
+            conv->output_channels, conv->kernel), error, error_size,
+            "audio_vae pack dense conv weight")) {
+            h3_gpu_tensor_free(packed);
+            return 0;
+        }
+        h3_gpu_tensor_free(conv->weight);
+        conv->weight = packed;
+    }
     return 1;
 }
 
 static void retire_normalization_inputs(audio_conv *conv) {
     free_tensor(&conv->vector);
     free_tensor(&conv->magnitude);
+}
+
+/* K7 inc 27: stride-1 conv1d dispatch shared by the non-resblock dense
+ * sites (decoder conv_pre, the encoder's dilated residuals and final
+ * conv). A dense conv (weight packed [c_out][k][c_in] at normalize
+ * time) rides the tap-outer MMA tile; everything else rides the graph.
+ * There is no graph fallback for a dense conv — the graph cannot read
+ * the packed layout — and dense_f32's static gates match the dense
+ * flag, so every production shape here is accepted (measured 0.92-0.97x
+ * vs the graph across the full production envelope; parity). The
+ * decoder residual convs route through run_conv instead (they also try
+ * the thin kernel for the c_out==1 output conv). */
+static int run_stride1_conv1d(audio_context *audio, h3_gpu_tensor *output,
+                             const h3_gpu_tensor *input,
+                             const audio_conv *conv, uint32_t length) {
+    if (conv->dense)
+        return h3_gpu_conv1d_dense_f32(
+            audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+            length, conv->input_channels, conv->output_channels,
+            conv->kernel, conv->padding, conv->dilation);
+    return h3_gpu_conv1d(
+        audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+        length, conv->input_channels, conv->output_channels,
+        conv->kernel, conv->padding, conv->dilation);
 }
 
 static int load_activation(audio_context *audio,
@@ -407,8 +470,7 @@ static int prepare_input(audio_context *audio, h3_gpu_tensor *input,
                      projection.bias, STEREO * audio->length,
                      LATENT_CHANNELS, LATENT_DIM),
         "audio_vae input proj");
-    OP(h3_gpu_conv1d(audio->gpu, hidden, projected, pre.weight, pre.bias, STEREO,
-                     audio->length, LATENT_DIM, DECODER_DIM, 7, 3, 1),
+    OP(run_stride1_conv1d(audio, hidden, projected, &pre, audio->length),
         "audio_vae input pre conv");
     OP(h3_gpu_submit(audio->gpu),
         "audio_vae input submit");
@@ -519,13 +581,25 @@ static int run_conv(audio_context *audio, h3_gpu_tensor *output,
                 audio->gpu, output, input, conv->weight, conv->bias, STEREO,
                 length, conv->input_channels, conv->output_channels,
                 conv->kernel, conv->stride, conv->padding);
-    else {
+    else if (conv->dense) {
+        /* K7 inc 27: stride-1 dense convs (decoder residual convs,
+         * c_in % 32 == 0) ride the tap-outer MMA tile; the weight was
+         * packed [c_out][k][c_in] at normalize time. The graph cannot
+         * read the packed layout and dense_f32's static gates match
+         * the dense flag, so there is no graph fallback here — every
+         * production shape is accepted (measured 0.93x vs the graph,
+         * parity; the graph rides the f32 linear ceiling). */
+        ok = h3_gpu_conv1d_dense_f32(
+            audio->gpu, output, input, conv->weight, conv->bias, STEREO,
+            length, conv->input_channels, conv->output_channels,
+            conv->kernel, conv->padding, conv->dilation);
+    } else {
         /* K7 inc 23: the decoder output conv (8->1) rides the native
          * threadgroup-tile kernel, measured 1.10-1.17x over MPSGraph
-         * across warm and cold shader-cache states. Every other
-         * non-transpose shape (residual convs c_out >= 8) is declined
-         * by the thin kernel's gates and falls through to the graph;
-         * the encoder's 1->64 initial conv does not go through
+         * across warm and cold shader-cache states. The remaining
+         * graph fall-through is the high-stage residual convs (c_in
+         * 16/8, declined by the dense gate's c_in % 32 == 0) and the
+         * encoder's 1->64 initial conv, which does not go through
          * run_conv and stays on the graph on purpose (the thin c_in==1
          * kernel loses to the graph's warm JIT, 0.84-0.90x). */
         ok = h3_gpu_conv1d_thin_f32(
@@ -879,10 +953,9 @@ static int encoder_residual(audio_context *audio, int stage, int residual,
             audio->gpu, activated, audio->hidden, alpha1, STEREO,
             audio->length, channels), error, error_size,
             "audio_vae encoder residual snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d(
-            audio->gpu, branch, activated, conv1.weight, conv1.bias, STEREO,
-            audio->length, channels, channels, 7, 3 * dilation, dilation),
-            error, error_size, "audio_vae encoder residual dilated conv") &&
+        gpu_op(audio, run_stride1_conv1d(audio, branch, activated, &conv1,
+                                         audio->length),
+               error, error_size, "audio_vae encoder residual dilated conv") &&
         gpu_op(audio, h3_gpu_snake1d(
             audio->gpu, activated, branch, alpha2, STEREO, audio->length,
             channels), error, error_size, "audio_vae encoder residual snake1d") &&
@@ -994,10 +1067,9 @@ static int encoder_final_conv(audio_context *audio, char *error,
             audio->gpu, activated, audio->hidden, alpha, STEREO,
             audio->length, LATENT_DIM), error, error_size,
             "audio_vae encoder final snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d(
-            audio->gpu, hidden, activated, conv.weight, conv.bias, STEREO,
-            audio->length, LATENT_DIM, LATENT_DIM, 3, 1, 1), error,
-            error_size, "audio_vae encoder final convolution") &&
+        gpu_op(audio, run_stride1_conv1d(audio, hidden, activated, &conv,
+                                         audio->length),
+               error, error_size, "audio_vae encoder final convolution") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
                "audio_vae encoder final submit");
     if (ok) {

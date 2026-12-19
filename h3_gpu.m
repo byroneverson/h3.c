@@ -728,6 +728,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // at dispatch (families 7-9).
             @"h3_conv1d_cin1_f32",
             @"h3_conv1d_cout1_f32",
+            // K7 inc 27: load-time OIK->OKI weight permute for the
+            // dense conv1d GEMM kernel (family-agnostic scalar; only
+            // the tap-outer tiles below are family-gated).
+            @"h3_conv1d_pack_gemm_f32",
         ] mutableCopy];
         if (gpu.caps.apple7 && !gpu.caps.apple9) {
             /* bf16-emu siblings of the generic elementwise ops: ushort
@@ -900,6 +904,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K1 research: exact-fit N=64 tile (audio VAE encoder
             // residual pointwise K=N=64).
             [names addObject:@"h3_linear_m64n64_f32"];
+            // K7 inc 27: native f32 dense conv1d tap-outer tiles (the
+            // audio VAE residual / encoder-dilated surface; m128n64 for
+            // c_out >= 64, m256n32 for c_out <= 32). See
+            // h3_gpu_conv1d_dense_f32.
+            [names addObject:@"h3_conv1d_tapouter_m128n64_f32"];
+            [names addObject:@"h3_conv1d_tapouter_m256n32_f32"];
         }
         if (gpu.caps.apple7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -1613,6 +1623,11 @@ typedef struct {
     uint32_t batch, length, out_length, c_in, c_out, ksize, padding,
         dilation, has_bias, total;
 } conv1d_direct_args;
+typedef struct {
+    uint32_t batch, length, out_length, c_in, c_out, ksize, padding,
+        dilation, has_bias;
+} conv1d_dense_args;
+typedef struct { uint32_t c_in, ksize, total; } conv1d_pack_gemm_args;
 typedef struct { uint32_t elements; float minimum, maximum; } clip_args;
 typedef struct {
     uint32_t batch, depth, height, width, channels, depth_front;
@@ -4336,6 +4351,125 @@ int h3_gpu_conv1d_thin_f32(
             [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
             [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
             [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 27: native f32 dense conv1d (stride 1, kernel > 1) — the
+// audio VAE residual / encoder-dilated surface. The weight must be
+// packed [c_out][kernel][c_in] by h3_gpu_conv1d_pack_gemm_f32 (the
+// caller permutes once at load). Routes to the tap-outer MMA tile:
+// m256n32 for c_out <= 32 (the n64 tile wastes >=75% of the MMA work
+// there), m128n64 otherwise (fills N exactly at 64, fewer B re-stream
+// passes above). Declines families outside 7-9, c_in % 32 != 0, and
+// rows < 32 (dispatch-bound tiny shapes) so the caller falls back to
+// the graph.
+int h3_gpu_conv1d_dense_f32(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation) {
+    H3GPU *gpu = GPU(opaque);
+    if (!batch || !length || !input_channels || !output_channels ||
+        !kernel || !dilation ||
+        (uint64_t)length + 2 * (uint64_t)padding <
+            (uint64_t)dilation * (kernel - 1) + 1 ||
+        (input_channels % 32))
+        return 0;
+    const int family = gpu.gpuFamily;
+    if (family < 7 || family > 9) return 0;
+    uint32_t output_length = (uint32_t)((uint64_t)length +
+                                        2 * (uint64_t)padding -
+                                        (uint64_t)dilation * (kernel - 1));
+    const uint64_t rows = (uint64_t)batch * output_length;
+    if (rows < 32) return 0;
+    // The kernel's gather/store bases are uint (the 64-bit path cost
+    // real ALU in the first cut's profile): gate the element counts
+    // below UINT32_MAX. Largest production shape ~41M — far under.
+    if ((uint64_t)batch * length * input_channels >= UINT32_MAX ||
+        rows * output_channels >= UINT32_MAX)
+        return 0;
+    size_t input_count = (size_t)batch * length * input_channels;
+    size_t weight_count = (size_t)input_channels * output_channels * kernel;
+    size_t output_count = (size_t)batch * output_length * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
+                              @"conv1d dense input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
+                              @"conv1d dense weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32,
+                              @"conv1d dense output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_F32, @"conv1d dense bias")))
+        return 0;
+    const char *tile_name;
+    uint32_t tile_m, tile_n;
+    if (output_channels <= 32) {
+        tile_name = "h3_conv1d_tapouter_m256n32_f32";
+        tile_m = 256; tile_n = 32;
+    } else {
+        tile_name = "h3_conv1d_tapouter_m128n64_f32";
+        tile_m = 128; tile_n = 64;
+    }
+    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+    if (!pipeline) return 0;
+    // Threadgroup size = 32 * rowgroups * SGN, mirroring the shader's
+    // simdgroup decomposition: FM = TileM<32 ? TileM/8 : 4, rowgroups =
+    // TileM/(FM*8), SGN = TileN/32. Both tiles land on 256 threads
+    // (8 simdgroups).
+    const uint32_t fm = tile_m < 32 ? tile_m / 8 : 4;
+    const uint32_t rowgroups = tile_m / (fm * 8);
+    const uint32_t sgn = tile_n / 32;
+    const uint32_t threads = 32 * rowgroups * sgn;
+    conv1d_dense_args args = {
+        batch, length, output_length, input_channels, output_channels,
+        kernel, padding, dilation, bias ? 1u : 0u
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    return h3_gpu_dispatch_threadgroups(gpu, tile,
+        MTLSizeMake((uint32_t)((rows + tile_m - 1) / tile_m),
+                    (output_channels + tile_n - 1) / tile_n, 1),
+        MTLSizeMake(threads, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// K7 inc 27: load-time permute of a Conv1d weight from the PyTorch OIK
+// layout [output_channels][input_channels][kernel] into the GEMM
+// B-operand layout [output_channels][kernel][input_channels] (ci
+// fastest) that h3_gpu_conv1d_dense_f32 reads. Both tensors are f32;
+// runs once per weight.
+int h3_gpu_conv1d_pack_gemm_f32(h3_gpu *opaque, h3_gpu_tensor *output,
+                                const h3_gpu_tensor *weight,
+                                uint32_t input_channels,
+                                uint32_t output_channels,
+                                uint32_t kernel) {
+    H3GPU *gpu = GPU(opaque);
+    if (!input_channels || !output_channels || !kernel) return 0;
+    size_t count = (size_t)input_channels * output_channels * kernel;
+    if (count > UINT32_MAX) return 0;
+    if (!h3_gpu_require_dtype(gpu, weight, count, H3_GPU_F32,
+                              @"conv1d pack gemm weight") ||
+        !h3_gpu_require_dtype(gpu, output, count, H3_GPU_F32,
+                              @"conv1d pack gemm output"))
+        return 0;
+    conv1d_pack_gemm_args args = {input_channels, kernel,
+                                  (uint32_t)count};
+    uint32_t group_count = (uint32_t)((count + 255) / 256);
+    return h3_gpu_dispatch_threadgroups(gpu,
+        @"h3_conv1d_pack_gemm_f32",
+        MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&args length:sizeof(args) atIndex:2];
         });
 }
 

@@ -241,6 +241,100 @@ int main(void) {
     compare(added, add_expected, 4, 1e-7f, "scaled add");
     compare(clipped, clip_expected, 4, 1e-7f, "clip");
 
+    /* K7 inc 27: dense conv1d regression (stride 1, kernel > 1, c_in >= 32).
+     * Exercises pack_gemm + dense_f32 against the CPU reference. Minimal
+     * dense-eligible shape: batch=1, length=32, c_in=32, c_out=32, k=3, pad=1,
+     * dil=1. The weight is loaded in OIK layout [c_out][c_in][k], packed to
+     * OKI [c_out][k][c_in] by h3_gpu_conv1d_pack_gemm_f32, then the dense
+     * kernel reads the packed layout. */
+    {
+        const int dense_batch = 1, dense_length = 32, dense_cin = 32;
+        const int dense_cout = 32, dense_kernel = 3, dense_pad = 1;
+        const int dense_dil = 1;
+        const int dense_in_count = dense_batch * dense_length * dense_cin;
+        const int dense_weight_count = dense_cout * dense_cin * dense_kernel;
+        const int dense_out_count = dense_batch * dense_length * dense_cout;
+
+        /* Deterministic input: [batch][length][c_in] time-major. */
+        float *dense_input = calloc(dense_in_count, sizeof(float));
+        for (int i = 0; i < dense_in_count; i++)
+            dense_input[i] = (float)((i * 13) % 101 - 50) / 100.0f;
+
+        /* Weight in OIK layout [c_out][c_in][k] (PyTorch convention). */
+        float *dense_weight_oik = calloc(dense_weight_count, sizeof(float));
+        for (int n = 0; n < dense_cout; n++)
+            for (int c = 0; c < dense_cin; c++)
+                for (int k = 0; k < dense_kernel; k++)
+                    dense_weight_oik[(n * dense_cin + c) * dense_kernel + k] =
+                        (float)((n * 17 + c * 7 + k * 3) % 101 - 50) / 200.0f;
+
+        /* Bias [c_out]. */
+        float *dense_bias = calloc(dense_cout, sizeof(float));
+        for (int n = 0; n < dense_cout; n++)
+            dense_bias[n] = (float)((n * 5) % 11 - 5) / 50.0f;
+
+        /* CPU reference (uses OIK weight layout). */
+        float *dense_expected = calloc(dense_out_count, sizeof(float));
+        conv_reference(dense_expected, dense_input, dense_weight_oik,
+                       dense_bias, dense_length, dense_cin, dense_cout,
+                       dense_kernel, dense_pad, dense_dil);
+
+        /* GPU tensors. */
+        h3_gpu_tensor *dense_input_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, dense_input, dense_in_count,
+                                      H3_GPU_F32));
+        h3_gpu_tensor *dense_weight_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, dense_weight_oik,
+                                      dense_weight_count, H3_GPU_F32));
+        h3_gpu_tensor *dense_bias_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, dense_bias, dense_cout,
+                                      H3_GPU_F32));
+        h3_gpu_tensor *dense_output = own(
+            &test, h3_gpu_tensor_new(test.gpu, dense_out_count, H3_GPU_F32));
+
+        /* Pack OIK → OKI for the dense kernel. */
+        h3_gpu_tensor *dense_weight_packed = own(
+            &test, h3_gpu_tensor_new(test.gpu, dense_weight_count, H3_GPU_F32));
+
+        /* Dense conv1d dispatch: pack + conv in one begin/submit block. */
+        gpu_ok(&test, h3_gpu_begin(test.gpu), "begin dense");
+        gpu_ok(&test,
+               h3_gpu_conv1d_pack_gemm_f32(test.gpu, dense_weight_packed,
+                                           dense_weight_gpu, dense_cin,
+                                           dense_cout, dense_kernel),
+               "conv1d pack gemm weight");
+        gpu_ok(&test,
+               h3_gpu_conv1d_dense_f32(
+                   test.gpu, dense_output, dense_input_gpu,
+                   dense_weight_packed, dense_bias_gpu, dense_batch,
+                   dense_length, dense_cin, dense_cout, dense_kernel,
+                   dense_pad, dense_dil),
+               "conv1d dense f32");
+        gpu_ok(&test, h3_gpu_submit(test.gpu), "submit dense");
+
+        /* Read back and compare (tolerance 2e-5f for f32 accumulation). */
+        float *dense_got = calloc(dense_out_count, sizeof(float));
+        if (!dense_got || !h3_gpu_tensor_read(dense_output, dense_got,
+                                              dense_out_count))
+            die("conv1d dense readback");
+        for (int i = 0; i < dense_out_count; i++) {
+            float diff = fabsf(dense_got[i] - dense_expected[i]);
+            if (diff > 2e-5f) {
+                fprintf(stderr,
+                        "FAIL tests/test_audio_gpu.c: conv1d dense: index %d "
+                        "expected %.6f got %.6f (diff %.6e)\n",
+                        i, dense_expected[i], dense_got[i], diff);
+                exit(1);
+            }
+        }
+
+        free(dense_input);
+        free(dense_weight_oik);
+        free(dense_bias);
+        free(dense_expected);
+        free(dense_got);
+    }
+
     h3_gpu_stats stats;
     if (!h3_gpu_get_stats(test.gpu, &stats) || stats.mps_conv_dispatches != 2)
         die("MPS Conv1d dispatch count mismatch");

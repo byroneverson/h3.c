@@ -280,3 +280,217 @@ kernel void h3_conv1d_cout1_f32(
     }
 }
 
+// K7 inc 27: native f32 dense conv1d (the audio VAE's residual /
+// encoder-dilated surface; stride 1, kernel > 1, c_in % 32 == 0). The
+// input is time-major [batch][length][c_in] with NO caller padding:
+// the symmetric zero padding lives in the gather, so each row carries
+// a validity flag for the tap and out-of-range rows contribute zeros
+// (the base clamps to row 0 so even a mis-predicated load stays in
+// bounds). The weight is [c_out][tap][ci] (ci fastest — the GEMM
+// B-operand order, h3_conv1d_pack_gemm_f32) so the B operand streams
+// like the GEMM.
+//
+// Structure: tap-outer / ci-inner nest. The tap loop is outermost and
+// the ci loop innermost, so the gather base and mask are computed once
+// per tap in the outer loop and are loop-invariant inside the inner
+// ci loop — which then pipelines across iterations exactly like the
+// f32 linear tile. (The earlier flat-K nest carried the gather base
+// across the inner loop as a loop-carried dependency that blocked that
+// pipelining; making the base cheap to recompute recovered only ~1/6
+// of the gap, while a loop-invariant base reached the linear ceiling.
+// See docs/kernel-rewrite-plan.md §7 incs 25-26.) Accumulation order
+// is tap-major / ci-minor, matching the f32 linear tile's fp32 MMA
+// chain. Requires c_in % 32 == 0 (clean 32-ci blocks per tap); c_out
+// and M tails clamp (weight row -> N-1, gather row -> M-1) and the
+// store guard drops the out-of-range results. Families outside 7-9
+// decline at the entry.
+#if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 7 && H3_GPU_FAMILY <= 9
+struct conv1d_dense_args {
+    uint batch;
+    uint length;
+    uint out_length;
+    uint c_in;
+    uint c_out;
+    uint ksize;
+    uint padding;
+    uint dilation;
+    uint has_bias;
+};
+
+// Consume one 32-ci fragment block into the accumulator: 4 s steps
+// of FN*FM 8x8x8 MMAs (same lane algebra as the linear tiles).
+template <uint FNv, uint FMv>
+inline void h3_conv1d_mma_block(thread float2 (&acc)[FNv][FMv],
+                                thread const float4 (&xv)[FMv][2],
+                                thread const float4 (&wv)[FNv][2]) {
+#pragma unroll
+    for (uint s = 0; s < 4; ++s) {
+        vec<float, 2> b[FMv];
+#pragma unroll
+        for (uint j = 0; j < FMv; ++j)
+            b[j] = vec<float, 2>(xv[j][0][s], xv[j][1][s]);
+#pragma unroll
+        for (uint i = 0; i < FNv; ++i) {
+            const vec<float, 2> a(wv[i][0][s], wv[i][1][s]);
+#pragma unroll
+            for (uint j = 0; j < FMv; ++j)
+                h3_mma_acc<float>(acc[i][j], a, b[j]);
+        }
+    }
+}
+
+template <ushort TileM, ushort TileN>
+inline void h3_conv1d_tile_tapouter_f32(device const float *input,
+                                        device const float *weight,
+                                        device const float *bias,
+                                        device float *output,
+                                        constant conv1d_dense_args &args,
+                                        uint2 tg, uint sg, uint lane) {
+    const uint M = args.batch * args.out_length;
+    const uint N = args.c_out;
+    const uint c_in = args.c_in;
+    const uint kvol = args.ksize;
+
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 4;
+    constexpr uint SGN = TileN / (FN * 8);
+    static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    // Tap-invariant per-row decomposition: which output position and
+    // batch each of the row's M entries maps to.
+    uint pos[FM][2];
+    uint row_base[FM][2];
+    int pos_pad[FM][2];
+#pragma unroll
+    for (uint j = 0; j < FM; ++j)
+#pragma unroll
+        for (uint e = 0; e < 2; ++e) {
+            uint m = row0 + 8 * j + e;
+            if (m >= M) m = M - 1;
+            pos[j][e] = m % args.out_length;
+            row_base[j][e] = (m / args.out_length) * args.length * c_in;
+            pos_pad[j][e] = (int)pos[j][e] - (int)args.padding;
+        }
+
+    // Tap-invariant weight row bases ([c_out][tap][ci] pack). N tail:
+    // weight rows at or past N clamp to the last valid row; what they
+    // feed only reaches outputs the store guard drops (n >= N).
+    device const float *wbase[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint wrow = col0 + 8 * i;
+        wbase[i] = weight + (wrow < N ? wrow : N - 1) * (kvol * c_in) +
+                   4 * fn;
+    }
+
+    for (uint t = 0; t < kvol; ++t) {
+        const int tap_dil = (int)t * (int)args.dilation;
+        // Per-tap base + mask: loop-invariant for the inner loop.
+        uint basel[FM][2];
+        float rowok[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const int li = pos_pad[j][e] + tap_dil;
+                const bool ok = li >= 0 && li < (int)args.length;
+                rowok[j][e] = ok ? 1.0f : 0.0f;
+                basel[j][e] =
+                    row_base[j][e] + (ok ? (uint)li * c_in : 0u);
+            }
+        const uint wtap = t * c_in;
+        for (uint ci0 = 0; ci0 < c_in; ci0 += 32) {
+            float4 xv[FM][2];
+            float4 wv[FN][2];
+#pragma unroll
+            for (uint j = 0; j < FM; ++j)
+#pragma unroll
+                for (uint e = 0; e < 2; ++e)
+                    xv[j][e] =
+                        *reinterpret_cast<device const float4 *>(
+                            input + basel[j][e] + ci0 + 4 * fm) *
+                        rowok[j][e];
+#pragma unroll
+            for (uint i = 0; i < FN; ++i) {
+                wv[i][0] = *reinterpret_cast<device const float4 *>(
+                    wbase[i] + wtap + ci0);
+                wv[i][1] = *reinterpret_cast<device const float4 *>(
+                    wbase[i] + wtap + ci0 + 4);
+            }
+            h3_conv1d_mma_block<FN, FM>(acc, xv, wv);
+        }
+    }
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
+        const float b = args.has_bias ? bias[n] : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint row = row0 + 8 * j + e;
+                if (row >= M) continue;  // M tail
+                const ulong o = (ulong)row * N + n;
+                output[o] = acc[i][j][e] + b;
+            }
+    }
+}
+
+#define H3_CONV1D_TAPOUTER_KERNEL_F32(name, tile_m, tile_n)                           \
+    kernel void name(device const float *input [[buffer(0)]],                          \
+                     device const float *weight [[buffer(1)]],                         \
+                     device const float *bias [[buffer(2)]],                           \
+                     device float *output [[buffer(3)]],                               \
+                     constant conv1d_dense_args &args [[buffer(4)]],                   \
+                     uint2 tg [[threadgroup_position_in_grid]],                        \
+                     uint sg [[simdgroup_index_in_threadgroup]],                       \
+                     uint lane [[thread_index_in_simdgroup]]) {                        \
+        h3_conv1d_tile_tapouter_f32<tile_m, tile_n>(input, weight, bias, output,       \
+                                                    args, tg, sg, lane);               \
+    }
+
+// m128n64 for c_out >= 64 (fills N exactly at 64, fewer B re-stream
+// passes above); m256n32 for c_out <= 32 (the n64 tile would waste
+// >=75% of the MMA work there). Both land on 256 threads (8
+// simdgroups).
+H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m128n64_f32, 128, 64)
+H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m256n32_f32, 256, 32)
+#endif /* H3_GPU_FAMILY 7..9 (conv1d dense MMA) */
+
+struct conv1d_pack_gemm_args {
+    uint c_in;
+    uint ksize;
+    uint total;
+};
+
+/* K7 inc 27: load-time permute of a Conv1d weight from the PyTorch
+ * OIK layout [c_out][c_in][k] into the GEMM B-operand layout
+ * [c_out][k][c_in] (ci fastest) that h3_gpu_conv1d_dense_f32 reads.
+ * Scalar, one thread per element, load time only. */
+kernel void h3_conv1d_pack_gemm_f32(
+    device const float *input [[buffer(0)]],
+    device float *output [[buffer(1)]],
+    constant conv1d_pack_gemm_args &args [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.total) return;
+    const uint o = gid / (args.ksize * args.c_in);
+    const uint rest = gid % (args.ksize * args.c_in);
+    const uint t = rest / args.c_in;
+    const uint i = rest % args.c_in;
+    output[gid] = input[((size_t)o * args.c_in + i) * args.ksize + t];
+}
+
