@@ -85,8 +85,9 @@ using namespace mpp::tensor_ops;
 // the shipped tap-pair m256/m128 bodies are unchanged since bust 18.
 // K7 inc 31: cin1k7 encoder_in tile + tap-major pack kernel landed.
 // Busts 19-23 were the schedule experiments (tap-major tile, NOFMA
-// ablation, position-major, position-pair interleave); 24 is the final
-// body — new kernel name (the pack) in the library, the compiler
-// service serves stale libraries across processes even for fresh
-// names, so every distinct body gets a fresh bust value.
-#define H3_K1_THIN_RIPPED 24
+// ablation, position-major, position-pair interleave); 24 is the
+// cin1k7 final body. 25: the small-c kernels renamed to their geometry
+// (h3_conv1d_c{8,16}_f32) — new kernel names in the library, the
+// compiler service serves stale libraries across processes even for
+// fresh names, so every distinct body gets a fresh bust value.
+#define H3_K1_THIN_RIPPED 25

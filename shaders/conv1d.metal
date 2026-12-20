@@ -436,7 +436,7 @@ kernel void h3_conv1d_pack_cin1_f32(
  * MMA tile below took stage 5 over at inc 30. The kernel
  * itself is family-agnostic like the rest of the thin family. */
 template <ushort Cin, ushort Cout>
-inline void h3_conv1d_smallc_tile_f32(device const float *input,
+inline void h3_conv1d_c_tile_f32(device const float *input,
                                       device const float *weight,
                                       device const float *bias,
                                       device float *output,
@@ -515,7 +515,7 @@ inline void h3_conv1d_smallc_tile_f32(device const float *input,
     }
 }
 
-#define H3_CONV1D_SMALLC_KERNEL_F32(name, cin, cout)                                     \
+#define H3_CONV1D_C_KERNEL_F32(name, cin, cout)                                     \
     kernel void name(device const float *input [[buffer(0)]],                             \
                      device const float *weight [[buffer(1)]],                            \
                      device const float *bias [[buffer(2)]],                              \
@@ -524,14 +524,14 @@ inline void h3_conv1d_smallc_tile_f32(device const float *input,
                      uint tid [[thread_index_in_threadgroup]],                            \
                      uint2 tgid [[threadgroup_position_in_grid]]) {                       \
         threadgroup float tile[(256 + 64) * ((cin) + 1)];                                 \
-        h3_conv1d_smallc_tile_f32<cin, cout>(input, weight, bias, output, args,          \
+        h3_conv1d_c_tile_f32<cin, cout>(input, weight, bias, output, args,          \
                                              tile, tid, tgid);                           \
     }
 
 // Square shapes only (the decoder residual convs are square by
 // construction); the entry declines cross shapes to the graph.
-H3_CONV1D_SMALLC_KERNEL_F32(h3_conv1d_smallc8_f32, 8, 8)
-H3_CONV1D_SMALLC_KERNEL_F32(h3_conv1d_smallc16_f32, 16, 16)
+H3_CONV1D_C_KERNEL_F32(h3_conv1d_c8_f32, 8, 8)
+H3_CONV1D_C_KERNEL_F32(h3_conv1d_c16_f32, 16, 16)
 
 // K7 inc 27: native f32 dense conv1d (the audio VAE's residual /
 // encoder-dilated surface; stride 1, kernel > 1, c_in % 32 == 0). The
