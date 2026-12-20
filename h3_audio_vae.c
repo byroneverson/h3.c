@@ -185,7 +185,10 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     conv->transpose = transpose;
     h3_gpu_caps caps;
     h3_gpu_get_caps(audio->gpu, &caps);
-    conv->native = transpose && caps.apple7 && !caps.apple10 &&
+    /* Family-forward (K7 caps cleanup): apple7 is the floor, enforced once
+     * at GPU creation — neither flag below carries an apple10 ceiling, so
+     * newer families run the same native conv kernels as apple7. */
+    conv->native = transpose && caps.apple7 &&
         (input_channels % 4) == 0 && (output_channels % 8) == 0;
     /* K7 inc 27: stride-1 dense convs (kernel > 1 — the k=1 pointwise
      * convs ride h3_gpu_linear; strided downsamples stay on the graph
@@ -195,7 +198,7 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
      * gates (rows >= 32, element counts < UINT32_MAX) are far from
      * binding on every production audio shape. */
     conv->dense = !transpose && stride == 1 && kernel > 1 &&
-        (input_channels % 32) == 0 && caps.apple7 && !caps.apple10;
+        (input_channels % 32) == 0 && caps.apple7;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);
     if (!conv->vector) return 0;
