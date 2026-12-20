@@ -68,15 +68,13 @@ int main(int argc, char **argv) {
     printf("AudioVAE waveform: max abs %.7g, relative L2 %.7g\n",
            maximum, relative_l2);
     printf("AudioVAE: %.3f GiB allocated, %.3f GPU seconds, "
-           "%llu MPS convolutions, %llu submissions\n",
+           "%llu submissions\n",
            (double)got.gpu_stats.allocated_bytes / (1024.0 * 1024.0 * 1024.0),
            got.gpu_stats.gpu_seconds,
-           (unsigned long long)got.gpu_stats.mps_conv_dispatches,
            (unsigned long long)got.gpu_stats.submissions);
     if (maximum >= 1e-3 || relative_l2 >= 0.05)
         die("native AudioVAE exceeds MLX parity bound");
-    if (got.gpu_stats.mps_conv_dispatches != 136 ||
-        got.gpu_stats.submissions != 16)
+    if (got.gpu_stats.submissions != 16)
         die("native AudioVAE dispatch structure changed unexpectedly");
 
     h3_audio_waveform_free(&got);

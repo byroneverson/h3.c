@@ -48,7 +48,6 @@ static const dev_field s_fields[] = {
     DEV_FIELD(dev_bench_int8_qkv_ab),
     DEV_FIELD(dev_bench_int8_mlp_ab),
     DEV_FIELD(dev_flash_bf16_emulate),
-    DEV_FIELD(dev_disable_graph_data_cache),
     DEV_FIELD(dev_debug_gpu_memory),
     DEV_FIELDS(dev_zero_copy_weights),
     DEV_FIELD(dev_disable_mma_linear),
@@ -96,7 +95,6 @@ static const dev_field s_fields[] = {
     DEV_FIELDS(dev_flash_f16_mode),
     DEV_FIELDS(dev_int8_mlp_stage),
     DEV_FIELDS(dev_int8_group_quant_128_cache),
-    DEV_FIELDS(dev_reuse_mps_command),
     DEV_FIELDS(dev_veda_mpp),
     DEV_FIELDS(dev_ffmpeg),
     DEV_FIELDS(dev_ffprobe),
@@ -130,7 +128,6 @@ void h3_dev_apply(const h3_config *config) {
     s_dev.dev_bench_int8_qkv_ab = config->dev_bench_int8_qkv_ab;
     s_dev.dev_bench_int8_mlp_ab = config->dev_bench_int8_mlp_ab;
     s_dev.dev_flash_bf16_emulate = config->dev_flash_bf16_emulate;
-    s_dev.dev_disable_graph_data_cache = config->dev_disable_graph_data_cache;
     s_dev.dev_debug_gpu_memory = config->dev_debug_gpu_memory;
     s_dev.dev_zero_copy_weights = config->dev_zero_copy_weights;
     s_dev.dev_disable_mma_linear = config->dev_disable_mma_linear;
@@ -178,7 +175,6 @@ void h3_dev_apply(const h3_config *config) {
     s_dev.dev_flash_f16_mode = config->dev_flash_f16_mode;
     s_dev.dev_int8_mlp_stage = config->dev_int8_mlp_stage;
     s_dev.dev_int8_group_quant_128_cache = config->dev_int8_group_quant_128_cache;
-    s_dev.dev_reuse_mps_command = config->dev_reuse_mps_command;
     s_dev.dev_veda_mpp = config->dev_veda_mpp;
     s_dev.dev_ffmpeg = config->dev_ffmpeg;
     s_dev.dev_ffprobe = config->dev_ffprobe;

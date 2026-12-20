@@ -662,11 +662,10 @@ int main(int argc, char **argv) {
                       VIDEO_ROWS * 96, 0.25);
     h3_gpu_stats stats;
     require(h3_gpu_get_stats(test.gpu, &stats), "cannot read GPU stats");
-    printf("real full step: %.3f GiB allocated, %llu direct, %llu SDPA, "
+    printf("real full step: %.3f GiB allocated, %llu direct, "
            "%llu blits, %.3f GPU seconds, %llu submission\n",
            (double)stats.allocated_bytes / (1024.0 * 1024.0 * 1024.0),
            (unsigned long long)stats.direct_dispatches,
-           (unsigned long long)stats.mps_sdpa_dispatches,
            (unsigned long long)stats.blit_copies, stats.gpu_seconds,
            (unsigned long long)stats.submissions);
     require(stats.submissions == 2,

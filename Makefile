@@ -4,7 +4,6 @@ CFLAGS := -std=c11 -O3 -MMD -MP -Wall -Wextra -Wpedantic -Wshadow \
 	-Wconversion -Wno-sign-conversion -D_DARWIN_C_SOURCE
 OBJCFLAGS := $(CFLAGS) -fobjc-arc
 FRAMEWORKS := -framework Foundation -framework Metal \
-	-framework MetalPerformanceShaders -framework MetalPerformanceShadersGraph \
 	-framework Accelerate
 LDLIBS := $(FRAMEWORKS) -licucore -lm
 

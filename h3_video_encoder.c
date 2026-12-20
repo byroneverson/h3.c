@@ -424,8 +424,8 @@ static int conv_op(encoder_context *encoder, h3_gpu_tensor *output,
     // load-time layout choice. k1 no-pad convs (the channel shortcuts +
     // quant) are GEMMs — measured 3.58x graph on the biggest shortcut vs
     // 2.45x for the dense conv kernel's kvol=1 path; c_in <= 4 (conv_in)
-    // is the thin kernel; c_in % 32 == 0 the dense kernel. The MPSGraph
-    // conv3d entries are no longer routed by any production caller.
+    // is the thin kernel; c_in % 32 == 0 the dense kernel. The
+    // MPSGraph conv3d entries were retired outright in inc 32.
     int ok;
     if (conv->kernel == 1 && !conv->depth_front && !conv->height_before &&
         !conv->height_after && !conv->width_before && !conv->width_after) {

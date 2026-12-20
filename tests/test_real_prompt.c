@@ -147,12 +147,11 @@ int main(int argc, char **argv) {
            embedding.tokens, embedding.width,
            (unsigned long long)hash_bf16(embedding.values, elements), elapsed);
     printf("GPU accounting: %.3f GiB allocated, %llu MMA linears, "
-           "%llu MPS linears, %llu direct dispatches, %llu submission, "
+           "%llu direct dispatches, %llu submission, "
            "%.3f GPU seconds\n",
            (double)embedding.gpu_stats.allocated_bytes /
                (1024.0 * 1024.0 * 1024.0),
            (unsigned long long)embedding.gpu_stats.mma_linear_dispatches,
-           (unsigned long long)embedding.gpu_stats.mps_linear_dispatches,
            (unsigned long long)embedding.gpu_stats.direct_dispatches,
            (unsigned long long)embedding.gpu_stats.submissions,
            embedding.gpu_stats.gpu_seconds);

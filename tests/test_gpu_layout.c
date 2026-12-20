@@ -1028,13 +1028,8 @@ static void lora_merge_cross_case(test_context *test, h3_gpu_dtype base_dtype,
  * the same-dtype kernel and are compared at storage resolution. The six
  * cross-dtype cases (K7 inc 11) ride h3_lora_merge_<base>_from_<lora>
  * and are compared at base resolution. A zero scale is a successful
- * no-op, and negative or NaN scales are rejected. No case may take an
- * MPSGraph dispatch path — the linear class is MPS-free since inc 10,
- * and the cross-dtype graph was retired in inc 11. */
+ * no-op, and negative or NaN scales are rejected. */
 static void test_gpu_lora(test_context *test) {
-    h3_gpu_stats before, after;
-    require(h3_gpu_get_stats(test->gpu, &before),
-            "cannot read Metal statistics");
     enum { OUT = 4, RANK = 2, IN = 3 };
     size_t out_count = (size_t)OUT * IN;
     size_t b_count = (size_t)OUT * RANK;
@@ -1131,14 +1126,6 @@ static void test_gpu_lora(test_context *test) {
     require(!h3_gpu_lora(test->gpu, untouched, tensor_b, tensor_a,
                          OUT, RANK, IN, NAN),
             "NaN lora scale accepted");
-
-    /* K7 inc 11: no case above may touch an MPSGraph path — the linear
-     * class has been MPS-free since inc 10 and the cross-dtype graph
-     * was retired here, so the counter must not move. */
-    require(h3_gpu_get_stats(test->gpu, &after),
-            "cannot read Metal statistics");
-    require(after.mps_linear_dispatches == before.mps_linear_dispatches,
-            "lora merge took an MPSGraph dispatch path (K7 inc 11)");
 }
 
 /* K7 inc 14: causal grouped-query attention on the custom bf16
@@ -1184,9 +1171,6 @@ static void test_gqa_causal(test_context *test) {
     gpu_ok(test, h3_gpu_tensor_write(t_q, q_bits, q_count), "gqa q write");
     gpu_ok(test, h3_gpu_tensor_write(t_k, k_bits, kv_count), "gqa k write");
     gpu_ok(test, h3_gpu_tensor_write(t_v, v_bits, kv_count), "gqa v write");
-    h3_gpu_stats before, after;
-    require(h3_gpu_get_stats(test->gpu, &before),
-            "cannot read Metal statistics");
     gpu_ok(test, h3_gpu_begin(test->gpu), "begin gqa causal");
     gpu_ok(test, h3_gpu_gqa_causal(test->gpu, t_out, t_q, t_k, t_v,
                                    GSEQ, GQH, GKVH, GD, scale),
@@ -1231,12 +1215,6 @@ static void test_gqa_causal(test_context *test) {
             }
         }
     }
-    /* K7 inc 14: the kernel is the only path — the mps_sdpa counter
-     * (which the retired graph incremented) must not move. */
-    require(h3_gpu_get_stats(test->gpu, &after),
-            "cannot read Metal statistics");
-    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
-            "gqa causal took an MPSGraph dispatch path (K7 inc 14)");
 
     /* f32 operands are rejected (bf16-only contract). */
     h3_gpu_tensor *f_q = own(test, h3_gpu_tensor_new(test->gpu, q_count,

@@ -526,7 +526,6 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-bench-int8-qkv-ab", config->dev_bench_int8_qkv_ab);
         PARSE_BOOL(@"dev-bench-int8-mlp-ab", config->dev_bench_int8_mlp_ab);
         PARSE_BOOL(@"dev-flash-bf16-emulate", config->dev_flash_bf16_emulate);
-        PARSE_BOOL(@"dev-disable-graph-data-cache", config->dev_disable_graph_data_cache);
         PARSE_BOOL(@"dev-debug-gpu-memory", config->dev_debug_gpu_memory);
         config->dev_zero_copy_weights = h3_dup_string(dict, @"dev-zero-copy-weights", &hasError);
         PARSE_BOOL(@"dev-disable-mma-linear", config->dev_disable_mma_linear);
@@ -574,7 +573,6 @@ h3_config *h3_config_load(const char *filepath) {
         config->dev_flash_f16_mode = h3_dup_string(dict, @"dev-flash-f16-mode", &hasError);
         config->dev_int8_mlp_stage = h3_dup_string(dict, @"dev-int8-mlp-stage", &hasError);
         config->dev_int8_group_quant_128_cache = h3_dup_string(dict, @"dev-int8-group-quant-128-cache", &hasError);
-        config->dev_reuse_mps_command = h3_dup_string(dict, @"dev-reuse-mps-command", &hasError);
         config->dev_veda_mpp = h3_dup_string(dict, @"dev-veda-mpp", &hasError);
         config->dev_ffmpeg = h3_dup_string(dict, @"dev-ffmpeg", &hasError);
         config->dev_ffprobe = h3_dup_string(dict, @"dev-ffprobe", &hasError);
@@ -625,7 +623,6 @@ void h3_config_free(h3_config *config) {
     free((char *)config->dev_flash_f16_mode);
     free((char *)config->dev_int8_mlp_stage);
     free((char *)config->dev_int8_group_quant_128_cache);
-    free((char *)config->dev_reuse_mps_command);
     free((char *)config->dev_veda_mpp);
     free((char *)config->dev_ffmpeg);
     free((char *)config->dev_zero_copy_weights);

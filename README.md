@@ -915,18 +915,12 @@ MLP input, while the current attention-output arena becomes the MLP output after
 its branch has been consumed. This removes 61.25 MiB at 512-class geometry and
 99.63 MiB at 864-class geometry without changing dispatches or arithmetic.
 The `dev-disable-dit-activation-alias` config key restores separate diagnostic buffers.
-MPSGraph tensor-data wrappers for immutable DiT weights and biases are retained
-with their resident buffers. This avoids rebuilding the same binding metadata
-for every block and denoiser evaluation without copying tensor storage; measured
-ABBA gains were 1.6% on M3 Max and 0.4-1.1% on M5 Max. Activation wrappers stay
-transient because retaining them regressed the M5. The outputs remain
-byte-identical, and the `dev-disable-graph-data-cache` config key restores transient wrappers
-for all tensors.
-On M3/older hardware, the four MPSGraph segments in each DiT block also reuse
-one `MPSCommandBuffer` wrapper for their shared underlying Metal command buffer.
-Repeated thermal-balanced runs measured 1.0-1.6% faster on M3 Max; M5 measured
-neutral, so it retains fresh wrappers. The `dev-reuse-mps-command` config key (`"0"` or `"1"`) overrides
-the automatic selection. Results are byte-identical.
+MPSGraph is fully retired: every DiT, VAE, and attention dispatch is now a
+native Metal compute kernel. The graph-data-cache and MPS-command-reuse dev
+keys that tuned the retired graph path are gone with it. Each native kernel
+was converted from its graph route increment by increment with output parity
+established per conversion (see the kernel rewrite record in the development
+notes).
 On M5, the serving Euler sampler keeps its patch-packed F32 latents and cached
 BF16 velocities in Metal buffers. Each selected denoiser refresh is completed
 before the next is encoded, avoiding MPSGraph back-pressure while removing all

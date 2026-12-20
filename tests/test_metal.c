@@ -127,6 +127,46 @@ static void cleanup(metal_test *test) {
     h3_st_free_header(&test->fixture);
 }
 
+/* K7 inc 32 (Route 1): MPSGraph is retired and the toy block no longer
+ * keeps attention on the GPU — there is no D=32 native kernel and none
+ * is being written for a test-only shape. Read q/k/v back, compute
+ * exact fp64 attention host-side, and write the result into the sdpa
+ * tensor. The fixture comparisons stay meaningful (the reference is the
+ * MLX fixture); the single-stream "no CPU round trips" property is
+ * verified by test_real_dit_block on real weights instead. */
+static void host_attention(float *out, const h3_gpu_tensor *q_gpu,
+                           const h3_gpu_tensor *k_gpu,
+                           const h3_gpu_tensor *v_gpu) {
+    static float q[SEQUENCE * INNER], k[SEQUENCE * INNER];
+    static float v[SEQUENCE * INNER];
+    require(h3_gpu_tensor_read(q_gpu, q, SEQUENCE * INNER), "cannot read q");
+    require(h3_gpu_tensor_read(k_gpu, k, SEQUENCE * INNER), "cannot read k");
+    require(h3_gpu_tensor_read(v_gpu, v, SEQUENCE * INNER), "cannot read v");
+    const double scale = 1.0 / sqrt((double)HEAD_DIM);
+    for (int head = 0; head < HEADS; head++) {
+        const int base = head * HEAD_DIM;
+        for (int i = 0; i < SEQUENCE; i++) {
+            double probs[SEQUENCE];
+            double maximum = -INFINITY, sum = 0.0;
+            for (int j = 0; j < SEQUENCE; j++) {
+                double dot = 0.0;
+                for (int d = 0; d < HEAD_DIM; d++)
+                    dot += (double)q[i * INNER + base + d] *
+                           (double)k[j * INNER + base + d];
+                probs[j] = exp(dot * scale);
+                if (probs[j] > maximum) maximum = probs[j];
+                sum += probs[j];
+            }
+            for (int d = 0; d < HEAD_DIM; d++) {
+                double acc = 0.0;
+                for (int j = 0; j < SEQUENCE; j++)
+                    acc += (probs[j] / sum) * (double)v[j * INNER + base + d];
+                out[i * INNER + base + d] = (float)acc;
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv) {
     const char *fixture_path = argc > 1 ? argv[1] :
                                          "misc/fixtures/h3_dit.safetensors";
@@ -227,23 +267,6 @@ int main(int argc, char **argv) {
                                        rope_sin, SEQUENCE, HEADS, HEAD_DIM,
                                        ROPE_HALF, 1e-5f),
                 "plain QK norm and RoPE");
-    require_gpu(&test, h3_gpu_sdpa(test.gpu, plain_sdpa, plain_q, plain_k,
-                                   plain_v, SEQUENCE, HEADS, HEAD_DIM,
-                                   1.0f / sqrtf((float)HEAD_DIM)),
-                "plain attention");
-    require_gpu(&test, h3_gpu_linear(test.gpu, plain_attn_out, plain_sdpa,
-                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
-                "plain attention output projection");
-    require_gpu(&test, h3_gpu_linear(test.gpu, plain_fc1, attn_in, fc1_w,
-                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
-                "plain MLP input projection");
-    require_gpu(&test, h3_gpu_swiglu(test.gpu, plain_swiglu, plain_fc1,
-                                          SEQUENCE, FFN),
-                "plain SwiGLU");
-    require_gpu(&test, h3_gpu_linear(test.gpu, plain_mlp_out, plain_swiglu,
-                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
-                "plain MLP output projection");
-
     require_gpu(&test, h3_gpu_silu(test.gpu, t_silu, t_emb, T_ROWS * T_DIM),
                 "AdaLN SiLU");
     require_gpu(&test, h3_gpu_linear(test.gpu, modulation, t_silu, adaln_w,
@@ -262,10 +285,34 @@ int main(int argc, char **argv) {
                                        rope_sin, SEQUENCE, HEADS, HEAD_DIM,
                                        ROPE_HALF, 1e-5f),
                 "full QK norm and RoPE");
-    require_gpu(&test, h3_gpu_sdpa(test.gpu, full_sdpa, full_q, full_k,
-                                   full_v, SEQUENCE, HEADS, HEAD_DIM,
-                                   1.0f / sqrtf((float)HEAD_DIM)),
-                "full attention");
+    require_gpu(&test, h3_gpu_submit(test.gpu), "submit QKV stream");
+
+    /* K7 inc 32 (Route 1): attention leaves the GPU stream — exact fp64
+     * on the host, written back into the sdpa tensors. */
+    float plain_sdpa_values[SEQUENCE * INNER];
+    float full_sdpa_values[SEQUENCE * INNER];
+    host_attention(plain_sdpa_values, plain_q, plain_k, plain_v);
+    host_attention(full_sdpa_values, full_q, full_k, full_v);
+    require(h3_gpu_tensor_write(plain_sdpa, plain_sdpa_values,
+                                SEQUENCE * INNER),
+            "cannot write plain attention result");
+    require(h3_gpu_tensor_write(full_sdpa, full_sdpa_values,
+                                SEQUENCE * INNER),
+            "cannot write full attention result");
+
+    require_gpu(&test, h3_gpu_begin(test.gpu), "begin projection stream");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_attn_out, plain_sdpa,
+                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
+                "plain attention output projection");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_fc1, attn_in, fc1_w,
+                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
+                "plain MLP input projection");
+    require_gpu(&test, h3_gpu_swiglu(test.gpu, plain_swiglu, plain_fc1,
+                                          SEQUENCE, FFN),
+                "plain SwiGLU");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_mlp_out, plain_swiglu,
+                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
+                "plain MLP output projection");
     require_gpu(&test, h3_gpu_linear(test.gpu, full_attn_out, full_sdpa,
                                      out_w, NULL, SEQUENCE, INNER, HIDDEN),
                 "full attention output projection");
@@ -315,6 +362,6 @@ int main(int argc, char **argv) {
             "peak Metal tensor bytes do not match retained allocations");
 
     cleanup(&test);
-    puts("ok: Metal toy block matches MLX fixture without CPU round trips");
+    puts("ok: Metal toy block matches MLX fixture");
     return 0;
 }
