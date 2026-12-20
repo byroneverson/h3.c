@@ -7,8 +7,10 @@
 
 /* K7 inc 29: 32 -> 48 — the small-c regression's two shapes register
  * eight tensors (four per shape x two shapes) on top of the 27 the
- * suite already owned. */
-enum { MAX_TENSORS = 48 };
+ * suite already owned. K7 inc 30: 48 -> 64 — the tap-pair regression's
+ * four shapes register twenty (five per shape, the decline case
+ * included). */
+enum { MAX_TENSORS = 64 };
 
 typedef struct {
     h3_gpu *gpu;
@@ -458,8 +460,9 @@ int main(void) {
      * The weight stays OIK — this path never packs. Shape 2 drops the
      * bias to cover the has_bias=0 init (the reference gets a zeroed
      * bias; conv_reference reads bias[out] unconditionally). The third
-     * case asserts the c_in == 16 shapes decline (stage 5 is pinned on
-     * the graph at inc 29 — the gate must not admit them). */
+     * case asserts the c_in == 16 shapes decline at THIS entry (stage 5
+     * rides the tap-pair dense tile at inc 30 — the thin gate must not
+     * admit them). */
     {
         static const struct {
             int cin, cout, kernel, pad, dil, length, batch;
@@ -473,7 +476,8 @@ int main(void) {
              * 290 (2 tiles: 256 + a 34-thread tail), the max halo
              * (span 50) the entry's gate allows in practice. */
             {8, 8, 11, 25, 5, 290, 2, 0, 0},
-            /* stage 5 proportions: c = 16 must decline (pinned). */
+            /* stage 5 proportions: c = 16 must decline here (the
+             * tap-pair dense entry owns it at inc 30). */
             {16, 16, 7, 9, 3, 300, 2, 1, 1},
         };
         for (int s = 0; s < 3; s++) {
@@ -573,6 +577,138 @@ int main(void) {
             free(sc_bias);
             free(sc_expected);
             free(sc_got);
+        }
+    }
+
+    /* K7 inc 30: tap-pair dense conv1d regression (decoder stage 5
+     * residual shapes — c_in == c_out == 16, stride 1, dilated) —
+     * pack_gemm + dense_f32's tap-pair m256n16 tile against the
+     * stride-1 CPU reference. batch=2 exercises the per-batch row axis and both
+     * lengths straddle 256-row M tiles (tail rows clamp + drop). Shape
+     * 2 drops the bias (has_bias=0 init). Shape 3 asserts the entry
+     * declines c_out != 16 at c_in = 16 (the masked gate is exact:
+     * c_in == 16 && c_out == 16 && stride == 1). */
+    {
+        static const struct {
+            int cin, cout, kernel, pad, dil, length, batch;
+            int has_bias;
+            int expect_decline;
+        } mk_shapes[4] = {
+            /* stage 5 proportions, k=3 dil=1 — the minimal pair case
+             * (1 pair block + 1 masked tail block); length 300 ->
+             * output 300, rows 600 (per batch: 256 + 44-row tail). */
+            {16, 16, 3, 1, 1, 300, 2, 1, 0},
+            /* stage 5 proportions, k=7 dil=3 — length 300 -> output
+             * 300, rows 600 (3 tiles: 256 + 256 + 88-row tail). */
+            {16, 16, 7, 9, 3, 300, 2, 1, 0},
+            /* stage 5 proportions, k=11 dil=5 — length 290 -> output
+             * 290, rows 580 (3 tiles: 256 + 256 + 68-row tail). */
+            {16, 16, 11, 25, 5, 290, 2, 0, 0},
+            /* c_in = 16 with c_out = 32: the masked gate declines
+             * (c_in % 32 != 0 and not the masked shape). */
+            {16, 32, 3, 1, 1, 300, 1, 1, 1},
+        };
+        for (int s = 0; s < 4; s++) {
+            const int mk_length = mk_shapes[s].length;
+            const int mk_cin = mk_shapes[s].cin;
+            const int mk_cout = mk_shapes[s].cout;
+            const int mk_kernel = mk_shapes[s].kernel;
+            const int mk_pad = mk_shapes[s].pad;
+            const int mk_dil = mk_shapes[s].dil;
+            const int mk_batch = mk_shapes[s].batch;
+            const int mk_out_length =
+                mk_length + 2 * mk_pad - mk_dil * (mk_kernel - 1);
+            const int mk_in_count = mk_batch * mk_length * mk_cin;
+            const int mk_weight_count = mk_cout * mk_cin * mk_kernel;
+            const int mk_out_count = mk_batch * mk_out_length * mk_cout;
+
+            float *mk_input = calloc(mk_in_count, sizeof(float));
+            for (int i = 0; i < mk_in_count; i++)
+                mk_input[i] = (float)((i * 13) % 101 - 50) / 100.0f;
+
+            float *mk_weight_oik = calloc(mk_weight_count, sizeof(float));
+            for (int n = 0; n < mk_cout; n++)
+                for (int c = 0; c < mk_cin; c++)
+                    for (int k = 0; k < mk_kernel; k++)
+                        mk_weight_oik[(n * mk_cin + c) * mk_kernel + k] =
+                            (float)((n * 17 + c * 7 + k * 3) % 101 - 50) /
+                            200.0f;
+
+            float *mk_bias = calloc(mk_cout, sizeof(float));
+            if (mk_shapes[s].has_bias)
+                for (int n = 0; n < mk_cout; n++)
+                    mk_bias[n] = (float)((n * 5) % 11 - 5) / 50.0f;
+
+            h3_gpu_tensor *mk_input_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, mk_input, mk_in_count,
+                                          H3_GPU_F32));
+            h3_gpu_tensor *mk_weight_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, mk_weight_oik,
+                                          mk_weight_count, H3_GPU_F32));
+            h3_gpu_tensor *mk_bias_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, mk_bias, mk_cout,
+                                          H3_GPU_F32));
+            h3_gpu_tensor *mk_output = own(
+                &test, h3_gpu_tensor_new(test.gpu, mk_out_count, H3_GPU_F32));
+            h3_gpu_tensor *mk_weight_packed = own(
+                &test, h3_gpu_tensor_new(test.gpu, mk_weight_count,
+                                         H3_GPU_F32));
+
+            gpu_ok(&test, h3_gpu_begin(test.gpu), "begin masked");
+            gpu_ok(&test,
+                   h3_gpu_conv1d_pack_gemm_f32(test.gpu, mk_weight_packed,
+                                               mk_weight_gpu, mk_cin,
+                                               mk_cout, mk_kernel),
+                   "conv1d pack gemm weight (masked)");
+            int ok = h3_gpu_conv1d_dense_f32(
+                test.gpu, mk_output, mk_input_gpu, mk_weight_packed,
+                mk_shapes[s].has_bias ? mk_bias_gpu : NULL, mk_batch,
+                mk_length, mk_cin, mk_cout, mk_kernel, mk_pad, mk_dil);
+            if (mk_shapes[s].expect_decline) {
+                if (ok) {
+                    fprintf(stderr, "FAIL tests/test_audio_gpu.c: conv1d "
+                            "masked shape %d: c_in=%d c_out=%d must decline\n",
+                            s, mk_cin, mk_cout);
+                    exit(1);
+                }
+            } else {
+                gpu_ok(&test, ok, "conv1d dense masked f32");
+            }
+            gpu_ok(&test, h3_gpu_submit(test.gpu), "submit masked");
+            if (mk_shapes[s].expect_decline) {
+                free(mk_input); free(mk_weight_oik); free(mk_bias);
+                continue;
+            }
+
+            float *mk_expected = calloc(mk_out_count, sizeof(float));
+            for (int b = 0; b < mk_batch; b++)
+                conv_reference(mk_expected +
+                                   (size_t)b * mk_out_length * mk_cout,
+                               mk_input + (size_t)b * mk_length * mk_cin,
+                               mk_weight_oik, mk_bias, mk_length, mk_cin,
+                               mk_cout, mk_kernel, mk_pad, mk_dil);
+
+            float *mk_got = calloc(mk_out_count, sizeof(float));
+            if (!mk_got ||
+                !h3_gpu_tensor_read(mk_output, mk_got, mk_out_count))
+                die("conv1d masked readback");
+            for (int i = 0; i < mk_out_count; i++) {
+                float diff = fabsf(mk_got[i] - mk_expected[i]);
+                if (diff > 2e-5f) {
+                    fprintf(stderr,
+                            "FAIL tests/test_audio_gpu.c: conv1d masked "
+                            "shape %d: index %d expected %.6f got %.6f "
+                            "(diff %.6e)\n",
+                            s, i, mk_expected[i], mk_got[i], diff);
+                    exit(1);
+                }
+            }
+
+            free(mk_input);
+            free(mk_weight_oik);
+            free(mk_bias);
+            free(mk_expected);
+            free(mk_got);
         }
     }
 
