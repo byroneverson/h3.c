@@ -747,6 +747,10 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // at dispatch (families 7+).
             @"h3_conv1d_cin1_f32",
             @"h3_conv1d_cout1_f32",
+            // K7 inc 29: small-c square conv1d tiles (decoder stage 5/6
+            // residual convs, c_in = c_out in {8, 16}, dilated).
+            @"h3_conv1d_smallc8_f32",
+            @"h3_conv1d_smallc16_f32",
             // K7 inc 27: load-time OIK->OKI weight permute for the
             // dense conv1d GEMM kernel (family-agnostic scalar; only
             // the tap-outer tiles below are family-gated).
@@ -4300,7 +4304,10 @@ int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *opaque, h3_gpu_tensor *output,
 // decline (their c_in % 4 / c_out % 8 gates) and where MPSGraph's
 // implicit GEMM leaves its tile mostly empty (measured 135.9 / 40.3 GB/s
 // vs a ~400 GB/s ceiling). The OIK weight [c_out][c_in][k] is read
-// directly — the weights are tiny, no repack. Returns 0 for every other
+// directly — the weights are tiny, no repack. K7 inc 29 adds the
+// small-c tail: square c_in = c_out in {8, 16} (the decoder stage 5/6
+// residual convs) ride h3_conv1d_smallc{8,16}_f32 at any dilation whose
+// halo fits the tile ((k-1)*dilation <= 64). Returns 0 for every other
 // shape so the caller falls back to MPSGraph.
 int h3_gpu_conv1d_thin_f32(
                       h3_gpu *opaque, h3_gpu_tensor *output,
@@ -4313,16 +4320,28 @@ int h3_gpu_conv1d_thin_f32(
     H3GPU *gpu = GPU(opaque);
     if (!gpu.caps.apple7) return 0;
     if (!batch || !length || !input_channels || !output_channels ||
-        !kernel || !dilation || dilation != 1 ||
+        !kernel || !dilation ||
         (uint64_t)length + 2 * (uint64_t)padding <
             (uint64_t)dilation * (kernel - 1) + 1)
         return 0;
-    // Only the two extreme tails; everything else declines to the graph.
-    const int cin_tail =
+    /* The inc-23 tails are dilation-1 shapes; the inc-29 small-c tail
+     * adds dilated shapes (the stage 5/6 residual convs ride dilation
+     * 1/3/5), bounded by the tile's static halo capacity. c_in == 16
+     * (stage 5) is PINNED on the graph: the TM=1/TM=2 scalar tiles
+     * measured 0.37-0.84x there (tests/conv1d_smallc_ab.c) — at 2816
+     * FMAs + ~2816 weight loads per position the scalar kernel cannot
+     * beat the graph's MMA instruction density (512 FMAs per MMA
+     * instruction), and both kernel generations plateau at ~graph
+     * parity. The h3_conv1d_smallc16_f32 kernel stays in the library
+     * unrouted (the inc-23 cin1 pattern) as the measured waypoint. */
+    const int cin_tail = dilation == 1 &&
         (input_channels == 1 && (output_channels % 4) == 0);
-    const int cout_tail = (output_channels == 1 && input_channels <= 8 &&
-                           kernel <= 16);
-    if (!cin_tail && !cout_tail) return 0;
+    const int cout_tail = dilation == 1 &&
+        (output_channels == 1 && input_channels <= 8 && kernel <= 16);
+    const int smallc_tail =
+        input_channels == 8 && output_channels == 8 &&
+        (kernel - 1) * dilation <= 64;
+    if (!cin_tail && !cout_tail && !smallc_tail) return 0;
     uint32_t output_length = (uint32_t)((uint64_t)length +
                                         2 * (uint64_t)padding -
                                         (uint64_t)dilation * (kernel - 1));
@@ -4353,6 +4372,25 @@ int h3_gpu_conv1d_thin_f32(
         return h3_gpu_dispatch_threadgroups(gpu,
             @"h3_conv1d_cin1_f32",
             MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),
+            ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+                [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+                [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+                [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+                [encoder setBytes:&args length:sizeof(args) atIndex:4];
+            });
+    }
+    if (smallc_tail) {
+        /* K7 inc 29: one threadgroup per 256-position tile (128 threads
+         * x TM=2 positions), per batch; the static threadgroup tile is
+         * sized for the (k-1)*dilation <= 64 halo bound at the entry.
+         * The gate admits c_in == 8 only — the c_in == 16 tile is in
+         * the library unrouted (the inc-23 cin1 pattern; see the pin
+         * note above the gates). */
+        const uint32_t tiles = (output_length + 255) / 256;
+        if (!tiles) return 0;
+        return h3_gpu_dispatch_threadgroups(gpu, @"h3_conv1d_smallc8_f32",
+            MTLSizeMake(tiles, batch, 1), MTLSizeMake(128, 1, 1),
             ^(id<MTLComputeCommandEncoder> encoder) {
                 [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
                 [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];

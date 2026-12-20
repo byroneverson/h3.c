@@ -5,7 +5,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { MAX_TENSORS = 32 };
+/* K7 inc 29: 32 -> 48 — the small-c regression's two shapes register
+ * eight tensors (four per shape x two shapes) on top of the 27 the
+ * suite already owned. */
+enum { MAX_TENSORS = 48 };
 
 typedef struct {
     h3_gpu *gpu;
@@ -445,6 +448,132 @@ int main(void) {
         free(s_bias);
         free(s_expected);
         free(s_got);
+    }
+
+    /* K7 inc 29: small-c conv1d regression (decoder stage 6 residual
+     * shapes — square c_in = c_out = 8, dilated, stride 1) —
+     * h3_gpu_conv1d_thin_f32's small-c tail against the stride-1 CPU
+     * reference. batch=2 exercises the per-batch threadgroup axis and
+     * both lengths straddle a 256-tile boundary (tail threads drop).
+     * The weight stays OIK — this path never packs. Shape 2 drops the
+     * bias to cover the has_bias=0 init (the reference gets a zeroed
+     * bias; conv_reference reads bias[out] unconditionally). The third
+     * case asserts the c_in == 16 shapes decline (stage 5 is pinned on
+     * the graph at inc 29 — the gate must not admit them). */
+    {
+        static const struct {
+            int cin, cout, kernel, pad, dil, length, batch;
+            int has_bias;
+            int expect_decline;
+        } sc_shapes[3] = {
+            /* stage 6 proportions, k=7 dil=3 — length 300 -> output
+             * 300 (2 tiles: 256 + a 44-thread tail). */
+            {8, 8, 7, 9, 3, 300, 2, 1, 0},
+            /* stage 6 proportions, k=11 dil=5 — length 290 -> output
+             * 290 (2 tiles: 256 + a 34-thread tail), the max halo
+             * (span 50) the entry's gate allows in practice. */
+            {8, 8, 11, 25, 5, 290, 2, 0, 0},
+            /* stage 5 proportions: c = 16 must decline (pinned). */
+            {16, 16, 7, 9, 3, 300, 2, 1, 1},
+        };
+        for (int s = 0; s < 3; s++) {
+            const int sc_length = sc_shapes[s].length;
+            const int sc_cin = sc_shapes[s].cin;
+            const int sc_cout = sc_shapes[s].cout;
+            const int sc_kernel = sc_shapes[s].kernel;
+            const int sc_pad = sc_shapes[s].pad;
+            const int sc_dil = sc_shapes[s].dil;
+            const int sc_batch = sc_shapes[s].batch;
+            const int sc_out_length =
+                sc_length + 2 * sc_pad - sc_dil * (sc_kernel - 1);
+            const int sc_in_count = sc_batch * sc_length * sc_cin;
+            const int sc_weight_count = sc_cout * sc_cin * sc_kernel;
+            const int sc_out_count = sc_batch * sc_out_length * sc_cout;
+
+            float *sc_input = calloc(sc_in_count, sizeof(float));
+            for (int i = 0; i < sc_in_count; i++)
+                sc_input[i] = (float)((i * 13) % 101 - 50) / 100.0f;
+
+            float *sc_weight = calloc(sc_weight_count, sizeof(float));
+            for (int n = 0; n < sc_cout; n++)
+                for (int c = 0; c < sc_cin; c++)
+                    for (int k = 0; k < sc_kernel; k++)
+                        sc_weight[(n * sc_cin + c) * sc_kernel + k] =
+                            (float)((n * 17 + c * 7 + k * 3) % 101 - 50) /
+                            200.0f;
+
+            float *sc_bias = calloc(sc_cout, sizeof(float));
+            /* calloc zeroes it; the no-bias shape keeps the zeros so
+             * the reference (which reads bias[out] unconditionally)
+             * matches the GPU's has_bias=0 init. */
+            if (sc_shapes[s].has_bias)
+                for (int n = 0; n < sc_cout; n++)
+                    sc_bias[n] = (float)((n * 5) % 11 - 5) / 50.0f;
+
+            h3_gpu_tensor *sc_input_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, sc_input, sc_in_count,
+                                          H3_GPU_F32));
+            h3_gpu_tensor *sc_weight_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, sc_weight,
+                                          sc_weight_count, H3_GPU_F32));
+            h3_gpu_tensor *sc_bias_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, sc_bias, sc_cout,
+                                          H3_GPU_F32));
+            h3_gpu_tensor *sc_output = own(
+                &test, h3_gpu_tensor_new(test.gpu, sc_out_count, H3_GPU_F32));
+
+            gpu_ok(&test, h3_gpu_begin(test.gpu), "begin small-c");
+            int ok = h3_gpu_conv1d_thin_f32(
+                test.gpu, sc_output, sc_input_gpu, sc_weight_gpu,
+                sc_shapes[s].has_bias ? sc_bias_gpu : NULL,
+                sc_batch, sc_length, sc_cin, sc_cout, sc_kernel,
+                sc_pad, sc_dil);
+            if (sc_shapes[s].expect_decline) {
+                if (ok) {
+                    fprintf(stderr, "FAIL tests/test_audio_gpu.c: conv1d "
+                            "small-c shape %d: c_in=%d must decline\n",
+                            s, sc_cin);
+                    exit(1);
+                }
+            } else {
+                gpu_ok(&test, ok, "conv1d thin small-c f32");
+            }
+            gpu_ok(&test, h3_gpu_submit(test.gpu), "submit small-c");
+            if (sc_shapes[s].expect_decline) {
+                free(sc_input); free(sc_weight); free(sc_bias);
+                continue;
+            }
+
+            float *sc_expected = calloc(sc_out_count, sizeof(float));
+            for (int b = 0; b < sc_batch; b++)
+                conv_reference(sc_expected +
+                                   (size_t)b * sc_out_length * sc_cout,
+                               sc_input + (size_t)b * sc_length * sc_cin,
+                               sc_weight, sc_bias, sc_length, sc_cin, sc_cout,
+                               sc_kernel, sc_pad, sc_dil);
+
+            float *sc_got = calloc(sc_out_count, sizeof(float));
+            if (!sc_got ||
+                !h3_gpu_tensor_read(sc_output, sc_got, sc_out_count))
+                die("conv1d small-c readback");
+            for (int i = 0; i < sc_out_count; i++) {
+                float diff = fabsf(sc_got[i] - sc_expected[i]);
+                if (diff > 2e-5f) {
+                    fprintf(stderr,
+                            "FAIL tests/test_audio_gpu.c: conv1d small-c "
+                            "shape %d: index %d expected %.6f got %.6f "
+                            "(diff %.6e)\n",
+                            s, i, sc_expected[i], sc_got[i], diff);
+                    exit(1);
+                }
+            }
+
+            free(sc_input);
+            free(sc_weight);
+            free(sc_bias);
+            free(sc_expected);
+            free(sc_got);
+        }
     }
 
     h3_gpu_stats stats;

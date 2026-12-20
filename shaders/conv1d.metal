@@ -280,6 +280,133 @@ kernel void h3_conv1d_cout1_f32(
     }
 }
 
+/* K7 inc 29: native f32 conv1d for the audio VAE decoder's high-stage
+ * residual convs — stage 5/6 (square c_in = c_out in {8, 16}, kernels
+ * {3,7,11}, dilations {1,3,5}, stride 1). These were the last MPSGraph
+ * conv1d surface with real headroom: the graph's 32x32 implicit-GEMM
+ * tile leaves >= 50% of itself empty at c_out 16/8 and ran 0.31-1.76 TF
+ * / 35-54 GB/s across the six production shapes (tests/conv1d_pins_ab.c)
+ * vs a ~400 GB/s ceiling. The dense tap-outer MMA tile cannot take
+ * them: its ci loop steps in 32-channel blocks with per-lane float4
+ * gathers that read across row boundaries at c_in 16/8, and a masked
+ * 32-block would waste half the MMA work on top of the N-tile waste.
+ *
+ * Structure: the cout1 threadgroup tile above generalized to the square
+ * small-c shapes — a threadgroup stages a TILE-position input window
+ * (dilated halo included) with a +1 column stride (even c_in -> odd
+ * stride, bank-conflict free). Each thread owns TM=2 output positions x
+ * all c_out channels (TM*Cout accumulators, template-unrolled into
+ * registers): the weight scalars are the instruction bottleneck at
+ * c_in=16 (k*c_in*c_out broadcast loads per position), so TM blocks
+ * amortize every weight load across TM positions. The tap loop walks
+ * the window from threadgroup memory and the OIK weight scalars
+ * broadcast from L2 (<= 11 KB, no repack). The cooperative tile load
+ * stays branchless (clamped index x 0/1 mask, the inc-20 lesson); the
+ * static tile is sized for the entry's (k-1)*dilation <= 64 halo bound.
+ * Gates (entry): stride 1, c_in == c_out == 8 (routed at inc 29),
+ * (k-1)*dilation <= 64; the 16-channel instantiation stays in the
+ * library unrouted — stage 5 (c = 16) is pinned on the graph there
+ * (the scalar tiles measured 0.37-0.84x, plateauing at graph parity;
+ * see the entry's pin note). The kernel itself is family-agnostic
+ * like the rest of the thin family. */
+template <ushort Cin, ushort Cout>
+inline void h3_conv1d_smallc_tile_f32(device const float *input,
+                                      device const float *weight,
+                                      device const float *bias,
+                                      device float *output,
+                                      constant conv1d_direct_args &args,
+                                      threadgroup float *tile,
+                                      uint tid, uint2 tgid) {
+    const uint TM = 2;
+    const uint T = 128;             // threads per threadgroup
+    const uint TILE = T * TM;       // positions per threadgroup (256)
+    const uint STRIDE = Cin + 1;    // even c_in -> odd stride: conflict free
+    const uint TP = TILE + args.dilation * (args.ksize - 1);
+    const uint b = tgid.y;
+    const uint l0 = tgid.x * TILE;
+    const int len = (int)args.length;
+
+    // Cooperative coalesced tile load: tile[m][i] = input[b][l0-padding+m][i].
+    // Branchless (clamped index x 0/1 mask): the ternary-around-load form
+    // compiles to a branch per element (the inc-20 lesson).
+    for (uint idx = tid; idx < TP * Cin; idx += T) {
+        const uint m = idx / Cin;
+        const uint i = idx % Cin;
+        const int li = (int)l0 - (int)args.padding + (int)m;
+        const int safe = min(max(li, 0), len - 1);
+        tile[m * STRIDE + i] =
+            input[(size_t)b * args.length * Cin +
+                  (size_t)safe * Cin + i] *
+            (float)((li >= 0) & (li < len));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Strided position assignment (l = l0 + tid + j*T) keeps the warp's
+    // tile reads lane-consecutive (bank-conflict free at any STRIDE).
+    float acc[TM][Cout];
+#pragma unroll
+    for (uint j = 0; j < TM; j++)
+#pragma unroll
+        for (uint n = 0; n < Cout; n++)
+            acc[j][n] = args.has_bias ? bias[n] : 0.0f;
+
+    // Tap-outer / ci-inner / position-inner / n-innermost: one shared
+    // memory x load per (tap, ci, position) feeds Cout FMAs against the
+    // broadcast OIK weight scalars (weight[n][ci][t] =
+    // weight[(n*c_in + ci)*k + t]; the n-step is a compile-time
+    // immediate offset). Each weight load feeds TM positions.
+    const uint k = args.ksize;
+    const uint wrow = Cin * k;
+    for (uint t = 0; t < k; t++) {
+        const uint td = t * args.dilation;
+#pragma unroll
+        for (uint i = 0; i < Cin; i++) {
+            float x[TM];
+#pragma unroll
+            for (uint j = 0; j < TM; j++)
+                x[j] = tile[(tid + j * T + td) * STRIDE + i];
+            const device const float *w = weight + i * k + t;
+#pragma unroll
+            for (uint n = 0; n < Cout; n++) {
+                const float wv = w[n * wrow];
+#pragma unroll
+                for (uint j = 0; j < TM; j++)
+                    acc[j][n] = fma(x[j], wv, acc[j][n]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint j = 0; j < TM; j++) {
+        const uint l = l0 + tid + j * T;
+        if (l >= args.out_length) continue;  // tail tile: past the end
+        device float4 *out4 = reinterpret_cast<device float4 *>(
+            output + ((size_t)b * args.out_length + l) * args.c_out);
+#pragma unroll
+        for (uint n4 = 0; n4 < Cout / 4; n4++)
+            out4[n4] = float4(acc[j][4 * n4], acc[j][4 * n4 + 1],
+                              acc[j][4 * n4 + 2], acc[j][4 * n4 + 3]);
+    }
+}
+
+#define H3_CONV1D_SMALLC_KERNEL_F32(name, cin, cout)                                     \
+    kernel void name(device const float *input [[buffer(0)]],                             \
+                     device const float *weight [[buffer(1)]],                            \
+                     device const float *bias [[buffer(2)]],                              \
+                     device float *output [[buffer(3)]],                                  \
+                     constant conv1d_direct_args &args [[buffer(4)]],                     \
+                     uint tid [[thread_index_in_threadgroup]],                            \
+                     uint2 tgid [[threadgroup_position_in_grid]]) {                       \
+        threadgroup float tile[(256 + 64) * ((cin) + 1)];                                 \
+        h3_conv1d_smallc_tile_f32<cin, cout>(input, weight, bias, output, args,          \
+                                             tile, tid, tgid);                           \
+    }
+
+// Square shapes only (the decoder residual convs are square by
+// construction); the entry declines cross shapes to the graph.
+H3_CONV1D_SMALLC_KERNEL_F32(h3_conv1d_smallc8_f32, 8, 8)
+H3_CONV1D_SMALLC_KERNEL_F32(h3_conv1d_smallc16_f32, 16, 16)
+
 // K7 inc 27: native f32 dense conv1d (the audio VAE's residual /
 // encoder-dilated surface; stride 1, kernel > 1, c_in % 32 == 0). The
 // input is time-major [batch][length][c_in] with NO caller padding:

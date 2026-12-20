@@ -604,12 +604,18 @@ static int run_conv(audio_context *audio, h3_gpu_tensor *output,
     } else {
         /* K7 inc 23: the decoder output conv (8->1) rides the native
          * threadgroup-tile kernel, measured 1.10-1.17x over MPSGraph
-         * across warm and cold shader-cache states. The remaining
-         * graph fall-through is the high-stage residual convs (c_in
-         * 16/8, declined by the dense gate's c_in % 32 == 0) and the
-         * encoder's 1->64 initial conv, which does not go through
-         * run_conv and stays on the graph on purpose (the thin c_in==1
-         * kernel loses to the graph's warm JIT, 0.84-0.90x). */
+         * across warm and cold shader-cache states. K7 inc 29: the
+         * stage 6 residual convs (c_in = c_out = 8, kernels {3,7,11},
+         * dilations {1,3,5}) join it on the thin entry's small-c tail
+         * (measured >= parity on all three geometries, 1.08-1.76x on
+         * the graph's worst shape). The stage 5 convs (c = 16) stay
+         * on the graph — the scalar small-c tiles measured 0.37-0.84x
+         * there and plateau at graph parity (the graph's MMA executes
+         * 512 FMAs per instruction; pinned with data at inc 29). The
+         * encoder's 1->64 initial conv does not go through run_conv
+         * and stays on the graph on purpose (the thin c_in==1 kernel
+         * loses to the graph's warm JIT, 0.84-0.90x; pinned at inc 23,
+         * re-confirmed at the inc-28 revisit). */
         ok = h3_gpu_conv1d_thin_f32(
             audio->gpu, output, input, conv->weight, conv->bias, STEREO,
             length, conv->input_channels, conv->output_channels,
