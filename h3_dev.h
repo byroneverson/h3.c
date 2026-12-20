@@ -57,7 +57,6 @@ typedef struct {
     bool dev_flash_bf16_emulate;            /* was H3_FLASH_BF16_EMULATE */
 
     /* --- GPU-layer gates (bool) --- */
-    bool dev_disable_graph_data_cache;      /* was H3_DISABLE_GRAPH_DATA_CACHE */
     bool dev_debug_gpu_memory;              /* was H3_DEBUG_GPU_MEMORY */
     bool dev_disable_mma_linear;            /* was H3_DISABLE_MMA_LINEAR */
     bool dev_disable_nax_linear;            /* was H3_DISABLE_NAX_LINEAR */
@@ -117,7 +116,6 @@ typedef struct {
     const char *dev_flash_f16_mode;          /* was H3_FLASH_F16_MODE */
     const char *dev_int8_mlp_stage;          /* was H3_INT8_MLP_STAGE ("fc1", "fc2", or "bf16") */
     const char *dev_int8_group_quant_128_cache; /* was H3_INT8_GROUP_QUANT_128_CACHE ("0" off, else on) */
-    const char *dev_reuse_mps_command;       /* was H3_REUSE_MPS_COMMAND ("0" off, else on) */
     const char *dev_veda_mpp;                /* was H3_VEDA_MPP ("0" off, "1" on) */
     /* Tri-state, as the env was: "1" maps every weight, "transformer"
      * maps transformer weights only, "0" or unset is the default

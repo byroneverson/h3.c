@@ -75,8 +75,8 @@ static void conv_reference(float *output, const float *input,
 }
 
 /* K7 inc 28: strided forward conv1d reference (cross-correlation, same
- * padding). Output length is the strided formula the native tile and the
- * graph both use: (length + 2*padding - dilation*(kernel-1) - 1)/stride + 1.
+ * padding). Output length is the strided formula the native tile uses:
+ * (length + 2*padding - dilation*(kernel-1) - 1)/stride + 1.
  * Weight is OIK [c_out][c_in][k], matching conv_reference. */
 static void conv_strided_reference(float *output, const float *input,
                                    const float *weight, const float *bias,
@@ -94,30 +94,6 @@ static void conv_strided_reference(float *output, const float *input,
                 for (int in = 0; in < input_channels; in++) {
                     sum += input[source * input_channels + in] *
                            weight[(out * input_channels + in) * kernel + k];
-                }
-            }
-            output[time * output_channels + out] = sum;
-        }
-    }
-}
-
-static void transpose_reference(float *output, const float *input,
-                                const float *weight, const float *bias,
-                                int length, int input_channels,
-                                int output_channels, int kernel, int stride,
-                                int padding) {
-    int output_length = (length - 1) * stride + kernel - 2 * padding;
-    for (int time = 0; time < output_length; time++) {
-        for (int out = 0; out < output_channels; out++) {
-            float sum = bias[out];
-            for (int k = 0; k < kernel; k++) {
-                int numerator = time + padding - k;
-                if (numerator < 0 || numerator % stride) continue;
-                int source = numerator / stride;
-                if (source >= length) continue;
-                for (int in = 0; in < input_channels; in++) {
-                    sum += input[source * input_channels + in] *
-                           weight[(in * output_channels + out) * kernel + k];
                 }
             }
             output[time * output_channels + out] = sum;
@@ -179,7 +155,6 @@ int main(void) {
         -0.2f, 0.7f, 0.1f, -0.4f, 0.3f, 0.5f,
     };
     const float magnitudes[] = {1.5f, 0.75f};
-    const float bias_values[] = {0.1f, -0.2f};
     float normalized[12];
     for (int outer = 0; outer < 2; outer++) {
         float square = 0.0f;
@@ -192,16 +167,6 @@ int main(void) {
             normalized[outer * 6 + index] =
                 vector_values[outer * 6 + index] * scale;
     }
-    float conv_expected[8];
-    conv_reference(conv_expected, input_values, normalized, bias_values,
-                   4, 2, 2, 3, 1, 1);
-
-    const float transpose_weight[] = {0.2f, 0.3f, -0.1f, 0.4f,
-                                      -0.5f, 0.1f, 0.25f, 0.2f};
-    const float transpose_bias[] = {0.05f};
-    float transpose_expected[6];
-    transpose_reference(transpose_expected, input_values, transpose_weight,
-                        transpose_bias, 3, 2, 1, 4, 2, 1);
 
     float filter[12] = {0};
     filter[5] = filter[6] = 0.5f;
@@ -226,16 +191,6 @@ int main(void) {
         test.gpu, magnitudes, 2, H3_GPU_F32));
     h3_gpu_tensor *weight = own(&test, h3_gpu_tensor_new(test.gpu, 12,
                                                          H3_GPU_F32));
-    h3_gpu_tensor *bias = own(&test, h3_gpu_tensor_load(
-        test.gpu, bias_values, 2, H3_GPU_F32));
-    h3_gpu_tensor *conv = own(&test, h3_gpu_tensor_new(test.gpu, 8,
-                                                       H3_GPU_F32));
-    h3_gpu_tensor *trans_weight = own(&test, h3_gpu_tensor_load(
-        test.gpu, transpose_weight, 8, H3_GPU_F32));
-    h3_gpu_tensor *trans_bias = own(&test, h3_gpu_tensor_load(
-        test.gpu, transpose_bias, 1, H3_GPU_F32));
-    h3_gpu_tensor *trans = own(&test, h3_gpu_tensor_new(test.gpu, 6,
-                                                        H3_GPU_F32));
     h3_gpu_tensor *alpha_gpu = own(&test, h3_gpu_tensor_load(
         test.gpu, alpha, 2, H3_GPU_F32));
     h3_gpu_tensor *beta_gpu = own(&test, h3_gpu_tensor_load(
@@ -254,11 +209,6 @@ int main(void) {
     gpu_ok(&test, h3_gpu_begin(test.gpu), "begin");
     gpu_ok(&test, h3_gpu_weight_norm(test.gpu, weight, vector, magnitude,
                                      2, 6), "weight norm");
-    gpu_ok(&test, h3_gpu_conv1d(test.gpu, conv, input, weight, bias,
-                                1, 4, 2, 2, 3, 1, 1), "Conv1d");
-    gpu_ok(&test, h3_gpu_conv_transpose1d(
-        test.gpu, trans, input, trans_weight, trans_bias,
-        1, 3, 2, 1, 4, 2, 1), "ConvTranspose1d");
     gpu_ok(&test, h3_gpu_alias_free_snake(
         test.gpu, activated, input, alpha_gpu, beta_gpu, filter_gpu,
         filter_gpu, 1, 4, 2), "alias-free SnakeBeta");
@@ -269,8 +219,6 @@ int main(void) {
     gpu_ok(&test, h3_gpu_submit(test.gpu), "submit");
 
     compare(weight, normalized, 12, 2e-6f, "weight norm");
-    compare(conv, conv_expected, 8, 2e-5f, "Conv1d");
-    compare(trans, transpose_expected, 6, 2e-5f, "ConvTranspose1d");
     compare(activated, activation_expected, 8, 2e-5f, "SnakeBeta");
     compare(added, add_expected, 4, 1e-7f, "scaled add");
     compare(clipped, clip_expected, 4, 1e-7f, "clip");
@@ -877,9 +825,6 @@ int main(void) {
         }
     }
 
-    h3_gpu_stats stats;
-    if (!h3_gpu_get_stats(test.gpu, &stats) || stats.mps_conv_dispatches != 2)
-        die("MPS Conv1d dispatch count mismatch");
     for (size_t index = 0; index < test.count; index++)
         h3_gpu_tensor_free(test.owned[index]);
     h3_gpu_free(test.gpu);

@@ -540,9 +540,6 @@ static void test_mlp_split_f16(h3_gpu *gpu) {
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches == before.mma_linear_dispatches,
                     "naive-forced f16 MLP took the MMA dispatch path");
-            require(after.mps_linear_dispatches ==
-                        before.mps_linear_dispatches,
-                    "naive-forced f16 MLP took an MPSGraph dispatch path");
         }
         for (size_t i = 0; i < (size_t)rows * n; i++) {
             const double delta = fabs(bf16_to_f32(split_out[i]) -
@@ -769,9 +766,6 @@ static void test_mlp_split_bf16(h3_gpu *gpu) {
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches == before.mma_linear_dispatches,
                     "naive-forced bf16 MLP took the MMA dispatch path");
-            require(after.mps_linear_dispatches ==
-                        before.mps_linear_dispatches,
-                    "naive-forced bf16 MLP took an MPSGraph dispatch path");
         }
         for (size_t i = 0; i < (size_t)rows * n; i++) {
             const double delta = fabs(bf16_to_f32(split_out[i]) -
@@ -985,9 +979,6 @@ static void test_linear_split_scale_64_f16(h3_gpu *gpu) {
                     "cannot read Metal statistics");
             require(after.mma_linear_dispatches == before.mma_linear_dispatches,
                     "naive-forced scale-64 linear took the MMA dispatch path");
-            require(after.mps_linear_dispatches ==
-                        before.mps_linear_dispatches,
-                    "naive-forced scale-64 linear took an MPSGraph dispatch path");
         }
         for (size_t i = 0; i < (size_t)rows * n; i++) {
             const double delta = fabs(bf16_to_f32(split_out[i]) -
@@ -1638,9 +1629,7 @@ static void test_mma_linear_universal(h3_gpu *gpu) {
                 "cannot read Metal statistics");
         require(after.direct_dispatches == before.direct_dispatches + 1 &&
                     after.mma_linear_dispatches ==
-                        before.mma_linear_dispatches &&
-                    after.mps_linear_dispatches ==
-                        before.mps_linear_dispatches,
+                        before.mma_linear_dispatches,
                 "K%32!=0 shape did not take the 16x16 fall-through path");
         h3_gpu_tensor_free(t_input);
         h3_gpu_tensor_free(t_weight);
@@ -1731,9 +1720,7 @@ static void test_mma_linear_universal(h3_gpu *gpu) {
                     "cannot read Metal statistics");
             require(after.direct_dispatches == before.direct_dispatches + 1 &&
                         after.mma_linear_dispatches ==
-                            before.mma_linear_dispatches &&
-                        after.mps_linear_dispatches ==
-                            before.mps_linear_dispatches,
+                            before.mma_linear_dispatches,
                     "small-shape floor shape did not take the 16x16 "
                     "fall-through path");
             h3_gpu_tensor_free(t_input);

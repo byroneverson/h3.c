@@ -84,16 +84,14 @@ int main(int argc, char **argv) {
     printf("visual encoder: max abs %.7g, relative L2 %.7g\n",
            maximum, relative_l2);
     printf("visual encoder: %.3f GiB allocated, %.3f GPU seconds, "
-           "%llu MPS convolutions, %llu submissions\n",
+           "%llu submissions\n",
            (double)got.gpu_stats.allocated_bytes / (1024.0 * 1024.0 * 1024.0),
            got.gpu_stats.gpu_seconds,
-           (unsigned long long)got.gpu_stats.mps_conv_dispatches,
            (unsigned long long)got.gpu_stats.submissions);
     if (maximum >= 2e-3 || relative_l2 >= 0.02)
         die("native visual encoder exceeds MLX parity bound");
     int tiles = axis_tiles(height) * axis_tiles(width);
-    if (got.gpu_stats.mps_conv_dispatches != (uint64_t)(34 * tiles) ||
-        got.gpu_stats.submissions != (uint64_t)(18 * tiles))
+    if (got.gpu_stats.submissions != (uint64_t)(18 * tiles))
         die("native visual encoder dispatch structure changed unexpectedly");
     h3_video_latent_free(&got);
     h3_st_free_header(&fixture);

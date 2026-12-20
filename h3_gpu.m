@@ -1,7 +1,5 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
-#import <MetalPerformanceShaders/MetalPerformanceShaders.h>
-#import <MetalPerformanceShadersGraph/MetalPerformanceShadersGraph.h>
 
 #include "h3_dev.h"
 #include "h3_gpu.h"
@@ -21,17 +19,16 @@
 #include <unistd.h>
 
 typedef struct {
-    MPSDataType mps;
     size_t size;
     NSString *str;
 } gpu_dtype;
 
 static gpu_dtype gpu_dtypes[] = {
-    { MPSDataTypeFloat32,   4, @"f32" },    // H3_GPU_F32
-    { MPSDataTypeBFloat16,  2, @"bf16" },   // H3_GPU_BF32
-    { MPSDataTypeInt8,      1, @"i8" },     // H3_GPU_I8
-    { MPSDataTypeUInt32,    4, @"u32" },    // H3_GPU_U32
-    { MPSDataTypeFloat16,   2, @"f16" },    // H3_GPU_F16
+    { 4, @"f32" },    // H3_GPU_F32
+    { 2, @"bf16" },   // H3_GPU_BF32
+    { 1, @"i8" },     // H3_GPU_I8
+    { 4, @"u32" },    // H3_GPU_U32
+    { 2, @"f16" },    // H3_GPU_F16
 };
 
 @class H3GPU;
@@ -41,23 +38,8 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic) size_t bytes;
 @property(nonatomic) h3_gpu_dtype dtype;
 @property(nonatomic, weak) H3GPU *owner;
-@property(nonatomic, strong) MPSGraphTensorData *graphData;
-@property(nonatomic, strong) NSArray<NSNumber *> *graphDataShape;
-@property(nonatomic) MPSDataType graphDataType;
 @end
 @implementation H3Tensor
-@end
-
-@interface H3SDPA : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *query;
-@property(nonatomic, strong) MPSGraphTensor *key;
-@property(nonatomic, strong) MPSGraphTensor *value;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3SDPA
 @end
 
 // Cached scratch for the un-fused MLP splits (FC1 / SwiGLU / FC2 as
@@ -95,20 +77,6 @@ static gpu_dtype gpu_dtypes[] = {
 @implementation H3SDPAFlash
 @end
 
-@interface H3Conv : NSObject
-@property(nonatomic, strong) MPSGraph *graph;
-@property(nonatomic, strong) MPSGraphTensor *input;
-@property(nonatomic, strong) MPSGraphTensor *weight;
-@property(nonatomic, strong) MPSGraphTensor *bias;
-@property(nonatomic, strong) MPSGraphTensor *output;
-@property(nonatomic, strong) NSArray<NSNumber *> *inputShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *weightShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *biasShape;
-@property(nonatomic, strong) NSArray<NSNumber *> *outputShape;
-@end
-@implementation H3Conv
-@end
-
 @interface H3GPU : NSObject
 @property(nonatomic, strong) id<MTLDevice> device;
 @property(nonatomic, strong) id<MTLCommandQueue> queue;
@@ -116,14 +84,10 @@ static gpu_dtype gpu_dtypes[] = {
 @property(nonatomic, strong) id<MTLCommandBuffer> command;
 @property(nonatomic, strong) NSMutableArray<id<MTLCommandBuffer>> *inflightCommands;
 @property(nonatomic, strong) NSDictionary<NSString *, id<MTLComputePipelineState>> *pipelines;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPA *> *sdpaCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3MLPSplit *> *mlpSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3LinearSplit *> *linearSplitCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3SDPAFlash *> *sdpaFlashCache;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, H3Tensor *> *mmaInputPadCache;
-@property(nonatomic, strong) NSMutableDictionary<NSString *, H3Conv *> *convCache;
-@property(nonatomic, strong) MPSCommandBuffer *mpsCommand;
-@property(nonatomic) BOOL reuseMPSCommandDefault;
 @property(nonatomic, copy) NSString *lastError;
 @property(nonatomic) h3_gpu_stats stats;
 @property(nonatomic, copy) NSString *profileLabel;
@@ -147,38 +111,6 @@ static H3GPU *GPU(h3_gpu *gpu) {
 
 static H3Tensor *TENSOR(const h3_gpu_tensor *tensor) {
     return (__bridge H3Tensor *)(void *)tensor;
-}
-
-static MPSGraphTensorData *h3_gpu_graph_data(const h3_gpu_tensor *tensor,
-                                             NSArray<NSNumber *> *shape,
-                                             MPSDataType data_type,
-                                             int stable) {
-    H3Tensor *object = TENSOR(tensor);
-    if (!stable || h3_dev_get()->dev_disable_graph_data_cache)
-        return [[MPSGraphTensorData alloc] initWithMTLBuffer:object.buffer
-            shape:shape dataType:data_type];
-    if (object.graphData && object.graphDataShape == shape &&
-        object.graphDataType == data_type) return object.graphData;
-    MPSGraphTensorData *data = [[MPSGraphTensorData alloc]
-        initWithMTLBuffer:object.buffer shape:shape dataType:data_type];
-    if (!object.graphData) {
-        object.graphData = data;
-        object.graphDataShape = shape;
-        object.graphDataType = data_type;
-    }
-    return data;
-}
-
-static MPSCommandBuffer *h3_gpu_mps_command(H3GPU *gpu) {
-    const char *override = h3_dev_get()->dev_reuse_mps_command;
-    BOOL reuse = override ? (*override && strcmp(override, "0")) :
-                            gpu.reuseMPSCommandDefault;
-    if (!reuse)
-        return [MPSCommandBuffer commandBufferWithCommandBuffer:gpu.command];
-    if (!gpu.mpsCommand || gpu.mpsCommand.rootCommandBuffer != gpu.command)
-        gpu.mpsCommand =
-            [MPSCommandBuffer commandBufferWithCommandBuffer:gpu.command];
-    return gpu.mpsCommand;
 }
 
 static double h3_gpu_now(void) {
@@ -234,7 +166,7 @@ static void h3_gpu_profile_emit(H3GPU *gpu, NSString *phase,
         "h3 profile: %-24s %-14s wall=%8.3fs encode=%7.3fs "
         "wait=%8.3fs root-gpu=%7.3fs "
         "peak=%7.3fGiB alloc=%7.3fGiB submissions=%llu "
-        "direct=%llu linear=%llu mma_linear=%llu conv=%llu attention=%llu\n",
+        "direct=%llu mma_linear=%llu\n",
         label.UTF8String, phase.UTF8String, wall,
         value.command_encode_seconds - start.command_encode_seconds,
         value.command_wait_seconds - start.command_wait_seconds,
@@ -247,14 +179,8 @@ static void h3_gpu_profile_emit(H3GPU *gpu, NSString *phase,
                                                  start.submissions),
         (unsigned long long)h3_gpu_counter_delta(value.direct_dispatches,
                                                  start.direct_dispatches),
-        (unsigned long long)h3_gpu_counter_delta(value.mps_linear_dispatches,
-                                                 start.mps_linear_dispatches),
         (unsigned long long)h3_gpu_counter_delta(value.mma_linear_dispatches,
-                                                 start.mma_linear_dispatches),
-        (unsigned long long)h3_gpu_counter_delta(value.mps_conv_dispatches,
-                                                 start.mps_conv_dispatches),
-        (unsigned long long)h3_gpu_counter_delta(value.mps_sdpa_dispatches,
-                                                 start.mps_sdpa_dispatches));
+                                                 start.mma_linear_dispatches));
 }
 
 static void h3_gpu_set_error(H3GPU *gpu, NSString *format, ...) {
@@ -509,7 +435,7 @@ static BOOL s_library_tensor_ops = NO;
  * hardware supports them (apple10); whether instances use them, and in
  * which mode, is the tensor-ops policy (h3_gpu_set_tensor_ops_policy),
  * applied per instance at creation. On tensor-ops compile failure, retry
- * without them: an older runtime must retain the ordinary MPSGraph/direct
+ * without them: an older runtime must retain the ordinary direct
  * Metal implementation. Returns nil with *error set on failure. */
 static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
                                                NSString *path,
@@ -550,7 +476,7 @@ static id<MTLLibrary> h3_library_cache_acquire(id<MTLDevice> device,
         }
         if (!library && wantsTensorOps) {
             /* TensorOps is optional: an older runtime must retain the
-             * ordinary MPSGraph/direct Metal implementation. */
+             * ordinary direct Metal implementation. */
             options.preprocessorMacros = @{ @"H3_GPU_FAMILY": familyMacro };
             *error = nil;
             library = [device newLibraryWithSource:source options:options error:error];
@@ -577,20 +503,15 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
         gpu.profileMarkWall = gpu.profileStartWall;
         gpu.device = MTLCreateSystemDefaultDevice();
         gpu.queue = [gpu.device newCommandQueue];
-        gpu.reuseMPSCommandDefault = YES;
         gpu.inflightCommands = [NSMutableArray array];
-        gpu.sdpaCache = [NSMutableDictionary dictionary];
         gpu.mlpSplitCache = [NSMutableDictionary dictionary];
         gpu.linearSplitCache = [NSMutableDictionary dictionary];
         gpu.sdpaFlashCache = [NSMutableDictionary dictionary];
         gpu.mmaInputPadCache = [NSMutableDictionary dictionary];
-        gpu.convCache = [NSMutableDictionary dictionary];
-        // K7 increment 6: the LUP-side caches were declared but never
-        // allocated — nil dictionaries, so graph lookups always missed
-        // and every one of those graphs was rebuilt per call. The
-        // inc 5/6 kernels bypass these mechanisms for same-dtype
-        // traffic; the initializations below make the remaining
-        // cross-dtype fallbacks actually cache.
+        // K7 inc 32: the MPSGraph SDPA/conv graph caches are gone with
+        // the graph itself; the native scratch caches above (MLP/linear
+        // splits, flash V^T staging, MMA input padding) are allocated
+        // once per GPU and released at teardown.
         if (!gpu.device || !gpu.queue) {
             if (error && error_size) snprintf(error, error_size, "cannot initialize Metal");
             return NULL;
@@ -1068,7 +989,6 @@ void h3_gpu_free(h3_gpu *gpu) {
         NSUInteger before = device.currentAllocatedSize;
         object.command = nil;
         object.inflightCommands = nil;
-        object.sdpaCache = nil;
         object.mlpSplitCache = nil;
         object.linearSplitCache = nil;
         object.sdpaFlashCache = nil;
@@ -1481,7 +1401,6 @@ int h3_gpu_continue(h3_gpu *opaque) {
     @autoreleasepool {
         id<MTLCommandBuffer> command = gpu.command;
         gpu.command = nil;
-        gpu.mpsCommand = nil;
         double commit_time = h3_gpu_now();
         [command commit];
         [gpu.inflightCommands addObject:command];
@@ -1505,7 +1424,6 @@ int h3_gpu_submit(h3_gpu *opaque) {
     @autoreleasepool {
         id<MTLCommandBuffer> command = gpu.command;
         gpu.command = nil;
-        gpu.mpsCommand = nil;
         double commit_time = h3_gpu_now();
         [command commit];
         [gpu.inflightCommands addObject:command];
@@ -2653,60 +2571,6 @@ int h3_gpu_mlp(h3_gpu *opaque, h3_gpu_tensor *output,
                                  rows, input_dim, hidden_dim, output_dim);
 }
 
-static inline H3SDPA *h3_gpu_sdpa_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                                        uint32_t batch, uint32_t sequence,
-                                        uint32_t heads, uint32_t head_dim,
-                                        float scale,
-                                        int causal, int headMajor, int outputHeadMajor) {
-    @autoreleasepool {
-        NSString *cacheKey = [NSString stringWithFormat: @"%u:%u:%u:%u:%u:%u:%.9g:%d:%d:%d",
-            output_dtype, input_dtype,
-            batch, sequence, heads, head_dim,
-            scale,
-            causal, headMajor, outputHeadMajor];
-        H3SDPA *cached = gpu.sdpaCache[cacheKey];
-        if (cached) return cached;
-        H3SDPA *sdpa = [[H3SDPA alloc] init];
-        sdpa.graph = [[MPSGraph alloc] init];
-        NSArray<NSNumber *> *rowMajorShape = @[@(batch), @(sequence), @(heads), @(head_dim)];
-        NSArray<NSNumber *> *headMajorShape = @[@(batch), @(heads), @(sequence), @(head_dim)];
-        sdpa.inputShape  = headMajor       ? headMajorShape : rowMajorShape;
-        sdpa.outputShape = outputHeadMajor ? headMajorShape : rowMajorShape;
-        sdpa.query = [sdpa.graph placeholderWithShape:sdpa.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        sdpa.key =   [sdpa.graph placeholderWithShape:sdpa.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        sdpa.value = [sdpa.graph placeholderWithShape:sdpa.inputShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        MPSGraphTensor *qt = headMajor ? sdpa.query : [sdpa.graph transposeTensor:sdpa.query dimension:1 withDimension:2 name:nil];
-        MPSGraphTensor *kt = headMajor ? sdpa.key   : [sdpa.graph transposeTensor:sdpa.key   dimension:1 withDimension:2 name:nil];
-        MPSGraphTensor *vt = headMajor ? sdpa.value : [sdpa.graph transposeTensor:sdpa.value dimension:1 withDimension:2 name:nil];
-        if (![sdpa.graph respondsToSelector:@selector(scaledDotProductAttentionWithQueryTensor:keyTensor:valueTensor:scale:name:)]) {
-            h3_gpu_set_error(gpu, @"native MPSGraph SDPA is unavailable");
-            return nil;
-        }
-        MPSGraphTensor *attention;
-        if (causal) {
-            size_t mask_count = (size_t)sequence * sequence;
-            float *mask_values = malloc(mask_count * sizeof(*mask_values));
-            if (!mask_values) return nil;
-            for (uint32_t row = 0; row < sequence; row++)
-                for (uint32_t column = 0; column < sequence; column++)
-                    mask_values[(size_t)row * sequence + column] =
-                        column <= row ? 0.0f : -INFINITY;
-            NSData *mask_data = [NSData dataWithBytesNoCopy:mask_values
-                length:mask_count * sizeof(*mask_values) freeWhenDone:YES];
-            MPSGraphTensor *mask = [sdpa.graph constantWithData:mask_data shape:@[@1, @1, @(sequence), @(sequence)] dataType:MPSDataTypeFloat32];
-            attention = [sdpa.graph scaledDotProductAttentionWithQueryTensor:qt
-                                    keyTensor:kt valueTensor:vt maskTensor:mask scale:scale name:nil];
-        } else {
-            attention = [sdpa.graph scaledDotProductAttentionWithQueryTensor:qt
-                                    keyTensor:kt valueTensor:vt scale:scale name:nil];
-        }
-        MPSGraphTensor *output = outputHeadMajor ? attention : [sdpa.graph transposeTensor:attention dimension:1 withDimension:2 name:nil];
-        sdpa.output = [sdpa.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.sdpaCache[cacheKey] = sdpa;
-        return sdpa;
-    }
-}
-
 static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
                                  const h3_gpu_tensor *query,
                                  const h3_gpu_tensor *key,
@@ -2758,11 +2622,9 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
         !h3_gpu_require_elements(gpu, value, count, @"SDPA value") ||
         !h3_gpu_require_elements(gpu, output, count, @"SDPA output")) return 0;
     /* K7 increment 15: f32 non-causal batch-1 head_dim-64 SDPA (the
-     * video VAE decoder) rides the f32 flash kernel; everything else
-     * (causal, other dims, batch, head-major output) stays on the
-     * graph until the arc's later increments cover them. A decline
-     * (dev-disable-sdpa-flash, family < 7) or a failed attempt falls
-     * through to the graph — the A/B hatch must not fail the call. */
+     * video VAE decoder) rides the f32 flash kernel. K7 inc 32: the
+     * graph fallback is retired — a decline (dev-disable-sdpa-flash,
+     * family < 7) or a failed attempt is a hard error below. */
     if (input_dtype == H3_GPU_F32 && output_dtype == H3_GPU_F32 &&
         batch == 1 && !causal && !outputHeadMajor && head_dim == 64) {
         if (h3_sdpa_flash_f32_d64(opaque, output, query, key, value,
@@ -2776,7 +2638,7 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
      * family-9 hardware A/B (the native bfloat path is unmeasurable
      * on this box). Row-major only — the headMajor flag was consumed
      * above, so the local variable gates a head-major caller's branch
-     * off; the graph stays the fallback for everything else. */
+     * off; a head-major caller declines (inc 32: no graph fallback). */
     if (input_dtype == H3_GPU_BF16 && output_dtype == H3_GPU_BF16 &&
         batch == 1 && !causal && !outputHeadMajor && head_dim == 72 &&
         !headMajor) {
@@ -2788,8 +2650,8 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
      * flash kernel: the last SDPA graph surface. Batched (grid z) with
      * a per-batch causal mask; f32 inputs are never head-major (the
      * headMajor flag above is bf16/f16-only), so the layout is always
-     * row-major [batch][row][head][dim]. A decline falls through to
-     * the graph. */
+     * row-major [batch][row][head][dim]. A decline is an error
+     * (inc 32: the graph is retired). */
     if (input_dtype == H3_GPU_F32 && output_dtype == H3_GPU_F32 &&
         causal && !outputHeadMajor && head_dim == 256) {
         if (h3_sdpa_flash_f32_d256_causal(opaque, output, query, key,
@@ -2797,37 +2659,17 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
                                           scale))
             return 1;
     }
-    H3SDPA *sdpa = h3_gpu_sdpa_graph(gpu, output_dtype, input_dtype, batch, sequence, heads, head_dim,
-                                      scale, causal, headMajor, outputHeadMajor);
-    if (!sdpa) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *outputData = h3_gpu_graph_data(output, sdpa.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        MPSGraphTensorData *queryData  = h3_gpu_graph_data(query,  sdpa.inputShape,  gpu_dtypes[input_dtype].mps,  0);
-        MPSGraphTensorData *keyData    = h3_gpu_graph_data(key,    sdpa.inputShape,  gpu_dtypes[input_dtype].mps,  0);
-        MPSGraphTensorData *valueData  = h3_gpu_graph_data(value,  sdpa.inputShape,  gpu_dtypes[input_dtype].mps,  0);
-        NSDictionary *feeds = @{sdpa.query: queryData,
-                                sdpa.key:   keyData,
-                                sdpa.value: valueData};
-        NSDictionary *results = @{sdpa.output: outputData};
-        @try {
-            // Disabling extra optimization fixes the macos 27 "Failed to import MPS module" error for now
-            MPSGraphCompilationDescriptor *compilationDescriptor = [[MPSGraphCompilationDescriptor alloc] init];
-            compilationDescriptor.optimizationLevel = MPSGraphOptimizationLevel0;
-            MPSGraphExecutionDescriptor *executionDescriptor = [[MPSGraphExecutionDescriptor alloc] init];
-            executionDescriptor.compilationDescriptor = compilationDescriptor;
-            [sdpa.graph encodeToCommandBuffer:command feeds:feeds targetOperations:nil
-                        resultsDictionary:results executionDescriptor:executionDescriptor];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph SDPA failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_sdpa_dispatches++;
-    gpu.stats = stats;
-    return 1;
+    /* K7 inc 32: MPSGraph is retired. The flash gates above cover every
+     * production SDPA surface (video VAE decoder f32 d64, Qwen vision
+     * bf16 d72, audio VAE encoder f32 d256 causal); a shape outside
+     * them has no route left — a decline is a hard error, the same
+     * precedent the DiT flash entries took when their graph fallback
+     * went. */
+    h3_gpu_set_error(gpu,
+        @"SDPA outside the native flash gates (batch %u, sequence %u, "
+        @"heads %u, head_dim %u, causal %d, head-major %d)",
+        batch, sequence, heads, head_dim, causal, outputHeadMajor);
+    return 0;
 }
 
 int h3_gpu_sdpa(h3_gpu *opaque, h3_gpu_tensor *output,
@@ -2847,15 +2689,6 @@ int h3_gpu_sdpa_causal(h3_gpu *opaque, h3_gpu_tensor *output,
                        float scale) {
     return h3_gpu_sdpa_impl(opaque, output, query, key, value, batch, sequence,
                             heads, head_dim, scale, 1, 0);
-}
-
-int h3_gpu_sdpa_head_major_output(
-                     h3_gpu *opaque, h3_gpu_tensor *output,
-                     const h3_gpu_tensor *query, const h3_gpu_tensor *key,
-                     const h3_gpu_tensor *value, uint32_t sequence,
-                     uint32_t heads, uint32_t head_dim, float scale) {
-    return h3_gpu_sdpa_impl(opaque, output, query, key, value, 1, sequence, heads,
-                       head_dim, scale, 0, 1);
 }
 
 // K7 increment 4 gate: the register-MMA flash attention covers bf16
@@ -3537,244 +3370,6 @@ int h3_gpu_video_qkv_rope(h3_gpu *opaque, h3_gpu_tensor *query,
         });
 }
 
-static H3Conv *h3_gpu_conv_graph(H3GPU *gpu, h3_gpu_dtype dtype,
-                                 uint32_t batch,
-                                 uint32_t length, uint32_t input_channels,
-                                 uint32_t output_channels, uint32_t kernel,
-                                 uint32_t stride, uint32_t padding,
-                                 uint32_t dilation, uint32_t output_length,
-                                 int transpose, int has_bias) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:
-            @"%d:%u:%u:%u:%u:%u:%u:%u:%u:%u:%d", transpose, dtype, batch,
-            length, input_channels, output_channels, kernel, stride,
-            padding, dilation, has_bias];
-        H3Conv *cached = gpu.convCache[key];
-        if (cached) return cached;
-
-        const MPSDataType mps_dtype = gpu_dtypes[dtype].mps;
-        H3Conv *conv = [[H3Conv alloc] init];
-        conv.graph = [[MPSGraph alloc] init];
-        conv.inputShape = @[@(batch), @1, @(length), @(input_channels)];
-        conv.weightShape = transpose ?
-            @[@(input_channels), @(output_channels), @1, @(kernel)] :
-            @[@(output_channels), @(input_channels), @1, @(kernel)];
-        conv.biasShape = @[@1, @1, @1, @(output_channels)];
-        conv.outputShape = @[@(batch), @1, @(output_length),
-                             @(output_channels)];
-        conv.input = [conv.graph placeholderWithShape:conv.inputShape
-                                              dataType:mps_dtype
-                                                  name:nil];
-        conv.weight = [conv.graph placeholderWithShape:conv.weightShape
-                                               dataType:mps_dtype
-                                                   name:nil];
-        MPSGraphConvolution2DOpDescriptor *descriptor =
-            [MPSGraphConvolution2DOpDescriptor
-                descriptorWithStrideInX:stride strideInY:1
-                dilationRateInX:dilation dilationRateInY:1 groups:1
-                paddingLeft:padding paddingRight:padding
-                paddingTop:0 paddingBottom:0
-                paddingStyle:MPSGraphPaddingStyleExplicit
-                dataLayout:MPSGraphTensorNamedDataLayoutNHWC
-                weightsLayout:MPSGraphTensorNamedDataLayoutOIHW];
-        MPSGraphTensor *result = transpose ?
-            [conv.graph convolutionTranspose2DWithSourceTensor:conv.input
-                 weightsTensor:conv.weight outputShape:conv.outputShape
-                 descriptor:descriptor name:nil] :
-            [conv.graph convolution2DWithSourceTensor:conv.input
-                 weightsTensor:conv.weight descriptor:descriptor name:nil];
-        if (has_bias) {
-            conv.bias = [conv.graph placeholderWithShape:conv.biasShape
-                                                dataType:mps_dtype
-                                                    name:nil];
-            result = [conv.graph additionWithPrimaryTensor:result
-                                           secondaryTensor:conv.bias name:nil];
-        }
-        conv.output = result;
-        gpu.convCache[key] = conv;
-        return conv;
-    }
-}
-
-static int h3_gpu_conv_mps(H3GPU *gpu, h3_gpu_dtype dtype,
-                           h3_gpu_tensor *output,
-                           const h3_gpu_tensor *input,
-                           const h3_gpu_tensor *weight,
-                           const h3_gpu_tensor *bias, uint32_t batch,
-                           uint32_t length, uint32_t input_channels,
-                           uint32_t output_channels, uint32_t kernel,
-                           uint32_t stride, uint32_t padding,
-                           uint32_t dilation, uint32_t output_length,
-                           int transpose) {
-    if (!h3_gpu_require_command(gpu)) return 0;
-    H3Conv *conv = h3_gpu_conv_graph(
-        gpu, dtype, batch, length, input_channels, output_channels, kernel,
-        stride, padding, dilation, output_length, transpose, bias != NULL);
-    if (!conv) return 0;
-    const MPSDataType mps_dtype = gpu_dtypes[dtype].mps;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *input_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(input).buffer shape:conv.inputShape
-            dataType:mps_dtype];
-        MPSGraphTensorData *weight_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(weight).buffer shape:conv.weightShape
-            dataType:mps_dtype];
-        MPSGraphTensorData *output_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(output).buffer shape:conv.outputShape
-            dataType:mps_dtype];
-        NSMutableDictionary *feeds = [@{conv.input: input_data,
-                                         conv.weight: weight_data} mutableCopy];
-        if (bias) {
-            MPSGraphTensorData *bias_data = [[MPSGraphTensorData alloc]
-                initWithMTLBuffer:TENSOR(bias).buffer shape:conv.biasShape
-                dataType:mps_dtype];
-            feeds[conv.bias] = bias_data;
-        }
-        NSDictionary *results = @{conv.output: output_data};
-        @try {
-            [conv.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph Conv1d failed: %@",
-                             exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_conv_dispatches++;
-    gpu.stats = stats;
-    return 1;
-}
-
-static H3Conv *h3_gpu_conv3d_graph_f32(
-        H3GPU *gpu, uint32_t batch, uint32_t depth, uint32_t height,
-        uint32_t width, uint32_t input_channels, uint32_t output_channels,
-        uint32_t kernel_depth, uint32_t kernel_height, uint32_t kernel_width,
-        uint32_t stride_depth, uint32_t stride_height, uint32_t stride_width,
-        uint32_t output_depth, uint32_t output_height, uint32_t output_width,
-        int has_bias) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:
-            @"3:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%d", batch, depth,
-            height, width, input_channels, output_channels, kernel_depth,
-            kernel_height, kernel_width, stride_depth, stride_height,
-            stride_width, has_bias];
-        H3Conv *cached = gpu.convCache[key];
-        if (cached) return cached;
-        H3Conv *conv = [[H3Conv alloc] init];
-        conv.graph = [[MPSGraph alloc] init];
-        conv.inputShape = @[@(batch), @(depth), @(height), @(width),
-                            @(input_channels)];
-        conv.weightShape = @[@(output_channels), @(input_channels),
-                             @(kernel_depth), @(kernel_height), @(kernel_width)];
-        conv.biasShape = @[@1, @1, @1, @1, @(output_channels)];
-        conv.outputShape = @[@(batch), @(output_depth), @(output_height),
-                             @(output_width), @(output_channels)];
-        conv.input = [conv.graph placeholderWithShape:conv.inputShape
-                                              dataType:MPSDataTypeFloat32
-                                                  name:nil];
-        conv.weight = [conv.graph placeholderWithShape:conv.weightShape
-                                               dataType:MPSDataTypeFloat32
-                                                   name:nil];
-        MPSGraphConvolution3DOpDescriptor *descriptor =
-            [MPSGraphConvolution3DOpDescriptor
-                descriptorWithStrideInX:stride_width
-                strideInY:stride_height strideInZ:stride_depth
-                dilationRateInX:1 dilationRateInY:1 dilationRateInZ:1 groups:1
-                paddingLeft:0 paddingRight:0 paddingTop:0 paddingBottom:0
-                paddingFront:0 paddingBack:0
-                paddingStyle:MPSGraphPaddingStyleExplicit
-                dataLayout:MPSGraphTensorNamedDataLayoutNDHWC
-                weightsLayout:MPSGraphTensorNamedDataLayoutOIDHW];
-        MPSGraphTensor *result = [conv.graph
-            convolution3DWithSourceTensor:conv.input weightsTensor:conv.weight
-            descriptor:descriptor name:nil];
-        if (has_bias) {
-            conv.bias = [conv.graph placeholderWithShape:conv.biasShape
-                                                dataType:MPSDataTypeFloat32
-                                                    name:nil];
-            result = [conv.graph additionWithPrimaryTensor:result
-                                           secondaryTensor:conv.bias name:nil];
-        }
-        conv.output = result;
-        gpu.convCache[key] = conv;
-        return conv;
-    }
-}
-
-int h3_gpu_conv3d_f32(h3_gpu *opaque, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t depth, uint32_t height, uint32_t width,
-                      uint32_t input_channels, uint32_t output_channels,
-                      uint32_t kernel_depth, uint32_t kernel_height,
-                      uint32_t kernel_width, uint32_t stride_depth,
-                      uint32_t stride_height, uint32_t stride_width) {
-    H3GPU *gpu = GPU(opaque);
-    if (!batch || !depth || !height || !width || !input_channels ||
-        !output_channels || !kernel_depth || !kernel_height || !kernel_width ||
-        !stride_depth || !stride_height || !stride_width ||
-        depth < kernel_depth || height < kernel_height || width < kernel_width)
-        return 0;
-    uint32_t output_depth = (depth - kernel_depth) / stride_depth + 1;
-    uint32_t output_height = (height - kernel_height) / stride_height + 1;
-    uint32_t output_width = (width - kernel_width) / stride_width + 1;
-    size_t input_count = (size_t)batch * depth * height * width * input_channels;
-    size_t weight_count = (size_t)output_channels * input_channels *
-                          kernel_depth * kernel_height * kernel_width;
-    size_t output_count = (size_t)batch * output_depth * output_height *
-                          output_width * output_channels;
-    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32, @"Conv3d input") ||
-        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32, @"Conv3d weight") ||
-        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_F32, @"Conv3d output") ||
-        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels, H3_GPU_F32, @"Conv3d bias")) ||
-        !h3_gpu_require_command(gpu)) return 0;
-    H3Conv *conv = h3_gpu_conv3d_graph_f32(
-        gpu, batch, depth, height, width, input_channels, output_channels,
-        kernel_depth, kernel_height, kernel_width, stride_depth, stride_height,
-        stride_width, output_depth, output_height, output_width, bias != NULL);
-    if (!conv) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *input_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(input).buffer shape:conv.inputShape
-            dataType:MPSDataTypeFloat32];
-        MPSGraphTensorData *weight_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(weight).buffer shape:conv.weightShape
-            dataType:MPSDataTypeFloat32];
-        MPSGraphTensorData *output_data = [[MPSGraphTensorData alloc]
-            initWithMTLBuffer:TENSOR(output).buffer shape:conv.outputShape
-            dataType:MPSDataTypeFloat32];
-        NSMutableDictionary *feeds = [@{conv.input: input_data,
-                                         conv.weight: weight_data} mutableCopy];
-        if (bias) {
-            MPSGraphTensorData *bias_data = [[MPSGraphTensorData alloc]
-                initWithMTLBuffer:TENSOR(bias).buffer shape:conv.biasShape
-                dataType:MPSDataTypeFloat32];
-            feeds[conv.bias] = bias_data;
-        }
-        NSDictionary *results = @{conv.output: output_data};
-        @try {
-            [conv.graph encodeToCommandBuffer:command feeds:feeds
-                targetOperations:nil resultsDictionary:results
-                executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph Conv3d failed: %@",
-                             exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_conv_dispatches++;
-    gpu.stats = stats;
-    return 1;
-}
-
 // K7 inc 18: the visual encoder's f32 dense conv3d (h3_conv3d_m*_f32
 // simdgroup MMA kernels). NDHWC / caller-padded / groups=1 / stride /
 // dilation contract, but the weight must be laid out [c_out][tap][ci]
@@ -4142,77 +3737,6 @@ int h3_gpu_conv3d_depthwise_bf16(
         });
 }
 
-int h3_gpu_conv1d_stride(h3_gpu *opaque, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t stride, uint32_t padding,
-                      uint32_t dilation) {
-    h3_gpu_dtype dtype = TENSOR(input).dtype;
-    if (dtype != TENSOR(weight).dtype || dtype != TENSOR(output).dtype ||
-        (bias && dtype != TENSOR(bias).dtype)) return 0;
-    H3GPU *gpu = GPU(opaque);
-    uint64_t effective = (uint64_t)dilation * (kernel - 1) + 1;
-    if (!batch || !length || !input_channels || !output_channels || !kernel ||
-        !stride || !dilation || (uint64_t)length + 2 * padding < effective)
-        return 0;
-    uint32_t output_length = (uint32_t)(((uint64_t)length + 2 * padding -
-                                         effective) / stride + 1);
-    size_t input_count = (size_t)batch * length * input_channels;
-    size_t weight_count = (size_t)output_channels * input_channels * kernel;
-    size_t output_count = (size_t)batch * output_length * output_channels;
-    if (!h3_gpu_require_dtype(gpu, input, input_count, dtype, @"Conv1d input") ||
-        !h3_gpu_require_dtype(gpu, weight, weight_count, dtype, @"Conv1d weight") ||
-        !h3_gpu_require_dtype(gpu, output, output_count, dtype, @"Conv1d output") ||
-        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels, dtype, @"Conv1d bias"))) return 0;
-    return h3_gpu_conv_mps(gpu, dtype, output, input, weight, bias, batch,
-        length, input_channels, output_channels, kernel, stride, padding,
-        dilation, output_length, 0);
-}
-
-int h3_gpu_conv1d(h3_gpu *opaque, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t padding, uint32_t dilation) {
-    return h3_gpu_conv1d_stride(opaque, output, input, weight, bias,
-        batch, length, input_channels, output_channels, kernel, 1, padding,
-        dilation);
-}
-
-int h3_gpu_conv_transpose1d(
-                      h3_gpu *opaque, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t stride, uint32_t padding) {
-    h3_gpu_dtype dtype = TENSOR(input).dtype;
-    if (dtype != TENSOR(weight).dtype || dtype != TENSOR(output).dtype ||
-        (bias && dtype != TENSOR(bias).dtype)) return 0;
-    H3GPU *gpu = GPU(opaque);
-    if (!batch || !length || !input_channels || !output_channels || !kernel ||
-        !stride || (uint64_t)(length - 1) * stride + kernel < 2 * padding)
-        return 0;
-    uint32_t output_length = (uint32_t)((uint64_t)(length - 1) * stride +
-                                        kernel - 2 * padding);
-    size_t input_count = (size_t)batch * length * input_channels;
-    size_t weight_count = (size_t)input_channels * output_channels * kernel;
-    size_t output_count = (size_t)batch * output_length * output_channels;
-    if (!h3_gpu_require_dtype(gpu, input, input_count, dtype, @"ConvTranspose1d input") ||
-        !h3_gpu_require_dtype(gpu, weight, weight_count, dtype, @"ConvTranspose1d weight") ||
-        !h3_gpu_require_dtype(gpu, output, output_count, dtype, @"ConvTranspose1d output") ||
-        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels, dtype, @"ConvTranspose1d bias"))) return 0;
-    return h3_gpu_conv_mps(gpu, dtype, output, input, weight, bias, batch,
-        length, input_channels, output_channels, kernel, stride, padding, 1,
-        output_length, 1);
-}
-
 // K7 inc 19: native f32 conv_transpose1d (gather-form direct kernel;
 // see h3_shaders.metal). Same contract as h3_gpu_conv_transpose1d —
 // output length (L-1)*S + K - 2P, bias optional — except the weight
@@ -4319,7 +3843,8 @@ int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *opaque, h3_gpu_tensor *output,
 // small-c tail: square c_in = c_out in {8, 16} (the decoder stage 5/6
 // residual convs) ride h3_conv1d_c{8,16}_f32 at any dilation whose
 // halo fits the tile ((k-1)*dilation <= 64). Returns 0 for every other
-// shape so the caller falls back to MPSGraph.
+// shape — with the graph retired (inc 32) a decline is a hard error
+// for the caller.
 int h3_gpu_conv1d_thin_f32(
                       h3_gpu *opaque, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -6942,114 +6467,6 @@ int h3_gpu_group_norm(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *inpu
             [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
             [encoder setBytes:&args length:sizeof(args) atIndex:4];
         });
-}
-static H3Conv *h3_gpu_conv3d_graph(H3GPU *gpu, h3_gpu_dtype output_dtype, h3_gpu_dtype input_dtype,
-                        uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
-                        uint32_t c_out, uint32_t groups,
-                        uint32_t kernel_t, uint32_t kernel_h, uint32_t kernel_w,
-                        uint32_t pad_t, uint32_t pad_h, uint32_t pad_w,
-                        uint32_t output_t, uint32_t output_h, uint32_t output_w) {
-    @autoreleasepool {
-        NSString *key = [NSString stringWithFormat:
-            @"%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u:%u",
-            output_dtype, input_dtype,
-            b, c, t, h, w, c_out, groups,
-            kernel_t, kernel_h, kernel_w,
-            pad_t, pad_h, pad_w];
-        H3Conv *cached = gpu.convCache[key];
-        if (cached) return cached;
-        H3Conv *conv = [[H3Conv alloc] init];
-        conv.graph = [[MPSGraph alloc] init];
-        // 5D Layout NCDHW: [B, C, D, H, W]
-        conv.inputShape  = @[@(b), @(c), @(t), @(h), @(w)];
-        // Weights Layout OIDHW: [Out_C, In_C, T, H, W]
-        conv.weightShape = @[@(c_out), @(c / groups), @(kernel_t), @(kernel_h), @(kernel_w)];
-        // Bias Layout NCDHW broadcast: [1, Out_C, 1, 1, 1]
-        conv.biasShape   = @[@1, @(c_out), @1, @1, @1];
-        // Output Shape NCDHW: [B, Out_C, Out_D, Out_H, Out_W]
-        conv.outputShape = @[@(b), @(c_out), @(output_t), @(output_h), @(output_w)];
-        conv.input  = [conv.graph placeholderWithShape:conv.inputShape  dataType:gpu_dtypes[input_dtype].mps name:nil];
-        conv.weight = [conv.graph placeholderWithShape:conv.weightShape dataType:gpu_dtypes[input_dtype].mps name:nil];
-        conv.bias   = [conv.graph placeholderWithShape:conv.biasShape   dataType:gpu_dtypes[input_dtype].mps name:nil];
-        MPSGraphConvolution3DOpDescriptor *descriptor = [MPSGraphConvolution3DOpDescriptor
-            descriptorWithStrideInX:1 strideInY:1 strideInZ:1
-            dilationRateInX:1 dilationRateInY:1 dilationRateInZ:1
-            groups:groups
-            paddingLeft:pad_w paddingRight:pad_w
-            paddingTop:pad_h paddingBottom:pad_h
-            paddingFront:pad_t paddingBack:pad_t
-            paddingStyle:MPSGraphPaddingStyleExplicit
-            dataLayout:MPSGraphTensorNamedDataLayoutNCDHW
-            weightsLayout:MPSGraphTensorNamedDataLayoutOIDHW];
-        MPSGraphTensor *output = [conv.graph convolution3DWithSourceTensor:conv.input weightsTensor:conv.weight
-                                                                descriptor:descriptor name:nil];
-        output = [conv.graph additionWithPrimaryTensor:output secondaryTensor:conv.bias name:nil];
-        conv.output = [conv.graph castTensor:output toType:gpu_dtypes[output_dtype].mps name:nil];
-        gpu.convCache[key] = conv;
-        return conv;
-    }
-}
-
-int h3_gpu_conv3d(h3_gpu *opaque, h3_gpu_tensor *output, const h3_gpu_tensor *input,
-                    const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
-                    uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
-                    uint32_t c_out, uint32_t groups,
-                    uint32_t kernel_t, uint32_t kernel_h, uint32_t kernel_w,
-                    uint32_t pad_t, uint32_t pad_h, uint32_t pad_w) {
-    if (!b || !c || !t || !h || !w || !c_out ||
-        !kernel_t || !kernel_h || !kernel_w)
-        return 0;
-    h3_gpu_dtype input_dtype = TENSOR(input).dtype;
-    h3_gpu_dtype output_dtype = TENSOR(output).dtype;
-    if (TENSOR(weight).dtype != input_dtype || TENSOR(bias).dtype != input_dtype) return 0;
-    H3GPU *gpu = GPU(opaque);
-    // Output dimension formula accounting for explicit padding on both ends
-    uint32_t stride_t = 1, stride_h = 1, stride_w = 1;
-    uint32_t output_t = (t + 2 * pad_t - kernel_t) / stride_t + 1;
-    uint32_t output_h = (h + 2 * pad_h - kernel_h) / stride_h + 1;
-    uint32_t output_w = (w + 2 * pad_w - kernel_w) / stride_w + 1;
-    size_t input_count  = (size_t)b * c * t * h * w;
-    size_t weight_count = (size_t)c_out * (c / groups) * kernel_t * kernel_h * kernel_w;
-    size_t output_count = (size_t)b * c_out * output_t * output_h * output_w;
-    if (!h3_gpu_require_elements(gpu, output, output_count, @"conv3d output") ||
-        !h3_gpu_require_elements(gpu, input, input_count, @"conv3d input") ||
-        !h3_gpu_require_elements(gpu, weight, weight_count, @"conv3d weight") ||
-        !h3_gpu_require_elements(gpu, bias, c_out, @"conv3d bias") ||
-        !h3_gpu_require_command(gpu)) return 0;
-    H3Conv *conv = h3_gpu_conv3d_graph(
-        gpu, output_dtype, input_dtype,
-        b, c, t, h, w, c_out, groups,
-        kernel_t, kernel_h, kernel_w,
-        pad_t, pad_h, pad_w,
-        output_t, output_h, output_w);
-    if (!conv) return 0;
-    @autoreleasepool {
-        MPSCommandBuffer *command = h3_gpu_mps_command(gpu);
-        MPSGraphTensorData *input_data = h3_gpu_graph_data(
-            input, conv.inputShape, gpu_dtypes[input_dtype].mps, 0);
-        MPSGraphTensorData *weight_data = h3_gpu_graph_data(
-            weight, conv.weightShape, gpu_dtypes[input_dtype].mps, 1);
-        MPSGraphTensorData *bias_data = h3_gpu_graph_data(
-            bias, conv.biasShape, gpu_dtypes[input_dtype].mps, 1);
-        MPSGraphTensorData *output_data = h3_gpu_graph_data(
-            output, conv.outputShape, gpu_dtypes[output_dtype].mps, 0);
-        NSMutableDictionary *feeds = [@{conv.input: input_data,
-                                        conv.weight: weight_data,
-                                        conv.bias: bias_data} mutableCopy];
-        NSDictionary *results = @{conv.output: output_data};
-        @try {
-            [conv.graph encodeToCommandBuffer:command feeds:feeds targetOperations:nil
-                            resultsDictionary:results executionDescriptor:nil];
-        } @catch (NSException *exception) {
-            h3_gpu_set_error(gpu, @"MPSGraph conv3d failed: %@", exception.reason);
-            return 0;
-        }
-        gpu.command = command.rootCommandBuffer;
-    }
-    h3_gpu_stats stats = gpu.stats;
-    stats.mps_conv_dispatches++;
-    gpu.stats = stats;
-    return 1;
 }
 
 int h3_gpu_scale_embed(h3_gpu *opaque, h3_gpu_tensor *output, h3_gpu_tensor *input, const h3_gpu_tensor *embed,

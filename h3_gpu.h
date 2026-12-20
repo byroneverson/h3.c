@@ -32,23 +32,17 @@ typedef struct {
     uint64_t peak_live_bytes;
     uint64_t tensor_allocations;
     uint64_t direct_dispatches;
-    /* MPSGraph linear-class dispatches. K7 increment 10 removed
-     * MPSGraph from every linear function; increment 11 retired the
-     * last site (the dormant cross-dtype LoRA merge graph). This
-     * counter stays 0 forever — kept for ABI stability. */
-    uint64_t mps_linear_dispatches;
     /* h3_gpu_linear dispatches that ran the register-streaming simdgroup
      * MMA linear kernel (Apple7-9 F16 / BF16 / F32) instead of the
      * naive 16x16 kernel. */
     uint64_t mma_linear_dispatches;
-    uint64_t mps_conv_dispatches;
-    uint64_t mps_sdpa_dispatches;
     uint64_t blit_copies;
     uint64_t submissions;
     double command_encode_seconds;
     double command_wait_seconds;
-    /* Root MTLCommandBuffer timestamps; MPSGraph may schedule child buffers,
-     * so command_wait_seconds is the complete turnaround measurement. */
+    /* Root MTLCommandBuffer timestamps (K7 inc 32: MPSGraph is retired,
+     * no child buffers are scheduled, so this is the complete GPU
+     * turnaround). */
     double gpu_seconds;
 } h3_gpu_stats;
 
@@ -229,12 +223,6 @@ int h3_gpu_sdpa_causal(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *value, uint32_t batch,
                        uint32_t sequence, uint32_t heads,
                        uint32_t head_dim, float scale);
-/* Preserve SDPA's native [head,row,dimension] output for an immediately
- * following layout-aware projection. */
-int h3_gpu_sdpa_head_major_output(h3_gpu *gpu, h3_gpu_tensor *output,
-                                  const h3_gpu_tensor *query, const h3_gpu_tensor *key,
-                                  const h3_gpu_tensor *value, uint32_t sequence,
-                                  uint32_t heads, uint32_t head_dim, float scale);
 /* Register-MMA flash attention (bf16 or f16, head_dim 128, non-causal)
   * for the DiT full self-attention on family 7+, replacing the
   * MPSGraph SDPA encode with two GPU dispatches (a V^T staging
@@ -251,11 +239,11 @@ int h3_gpu_sdpa_head_major_output(h3_gpu *gpu, h3_gpu_tensor *output,
   * enabled.
   * Input layout follows the headMajorSDPAInputs flag set
   * by the fused QKV producers, like h3_gpu_sdpa; output_head_major keeps
-  * the native [head,row,dimension] output like
-  * h3_gpu_sdpa_head_major_output. Returns 0 without setting an error
-  * when the shape, dtype or family falls outside the gate (or
-  * H3_DISABLE_SDPA_FLASH is set) so callers can fall back to the
-  * MPSGraph path; real failures set an error. */
+  * the native [head,row,dimension] output. Returns 0 without setting
+  * an error when the shape, dtype or family falls outside the gate (or
+  * H3_DISABLE_SDPA_FLASH is set); with the graph retired (inc 32) a
+  * decline is a hard error for the caller. Real failures set an
+  * error. */
 int h3_gpu_sdpa_flash_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
                            const h3_gpu_tensor *query, const h3_gpu_tensor *key,
                            const h3_gpu_tensor *value, uint32_t sequence,
@@ -338,36 +326,14 @@ int h3_gpu_video_qkv_rope(h3_gpu *gpu, h3_gpu_tensor *query,
 
 /* H3 AudioVAE uses time-major [batch,length,channels] activations and stores
  * Conv1d/ConvTranspose1d weights in PyTorch OIK/IOK order respectively. */
-int h3_gpu_conv1d(h3_gpu *gpu, h3_gpu_tensor *output,
-                  const h3_gpu_tensor *input,
-                  const h3_gpu_tensor *weight,
-                  const h3_gpu_tensor *bias, uint32_t batch,
-                  uint32_t length, uint32_t input_channels,
-                  uint32_t output_channels, uint32_t kernel,
-                  uint32_t padding, uint32_t dilation);
-int h3_gpu_conv1d_stride(h3_gpu *gpu, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t stride, uint32_t padding,
-                      uint32_t dilation);
-int h3_gpu_conv_transpose1d(
-                      h3_gpu *gpu, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t length, uint32_t input_channels,
-                      uint32_t output_channels, uint32_t kernel,
-                      uint32_t stride, uint32_t padding);
 // K7 inc 19: native f32 conv_transpose1d. Gather-form direct kernel
-// for the audio VAE decoder upsamples. Same contract as
-// h3_gpu_conv_transpose1d, except the weight must be packed
+// for the audio VAE decoder upsamples. Contract: output length
+// (length-1)*stride + kernel - 2*padding, cross-correlation taps,
+// bias optional — except the weight must be packed
 // [kernel][input_channels][output_channels] (the PyTorch IOK weight
 // permuted once at load by h3_gpu_conv_transpose1d_pack_f32),
 // input_channels % 4 == 0 and output_channels % 8 == 0. Families
-// outside 7-9 decline.
+// below 7 decline.
 int h3_gpu_conv_transpose1d_gather_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -388,21 +354,17 @@ int h3_gpu_conv_transpose1d_pack_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                                      uint32_t kernel);
 
 // K7 inc 23: native f32 conv1d for the audio VAE's extreme-geometry
-// tails (stride 1, dilation 1): c_in == 1 (encoder initial 1->64) and
-// c_out == 1 (decoder output 8->1). Same contract as h3_gpu_conv1d
-// (output length length + 2*padding - (kernel-1), cross-correlation
-// taps, bias optional); the weight is the plain PyTorch OIK
+// tails (stride 1, dilation 1): c_in == 1 (any encoder 1->c_out) and
+// c_out == 1 (decoder output 8->1). Contract: output length
+// length + 2*padding - (kernel-1), cross-correlation taps, bias
+// optional; the weight is the plain PyTorch OIK
 // [output_channels][input_channels][kernel] (no repack). Declines
 // c_in != 1 with c_out % 4 != 0, c_out != 1 with c_in > 8 or
-// kernel > 16, and families outside 7-9, so the caller falls back.
-//
-// Measurement (tail_probe, production L=320000 shapes): the c_out==1
-// leg beats MPSGraph 1.10-1.17x consistently and is routed in
-// h3_audio_vae's run_conv. The c_in==1 leg is NOT routed: the graph's
-// warm steady state (0.72-0.92 ms after shader-cache warming) beats the
-// kernel (0.84-1.09 ms) even though the cold first-run graph (1.2-1.56
-// ms) loses to it. Production never rebuilds per generation, so the
-// warm state is what ships.
+// kernel > 16, and families below 7 — a decline is a hard error for
+// the caller (inc 32: the graph fallback is retired). The production
+// encoder_in shape (c_in 1, k 7, pad 3) rides
+// h3_gpu_conv1d_cin1k7_f32 (inc 31); this entry keeps the other
+// c_in = 1 shapes.
 int h3_gpu_conv1d_thin_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -420,8 +382,9 @@ int h3_gpu_conv1d_thin_f32(
 // kernel's float4 weight loads. Gates: output_channels % 4 == 0,
 // length % 4 == 0 (16 B batch row-base alignment; production pads to
 // HOP_LENGTH = 800), length + 2*padding >= 7, c_out <= 256; anything
-// else declines so the caller falls back (h3_gpu_conv1d_thin_f32 keeps
-// the other c_in = 1 shapes on the OIK-read cin1 tile).
+// else declines — a hard error for the caller (inc 32);
+// h3_gpu_conv1d_thin_f32 keeps the other c_in = 1 shapes on the
+// OIK-read cin1 tile.
 int h3_gpu_conv1d_cin1k7_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -446,7 +409,8 @@ int h3_gpu_conv1d_pack_cin1_f32(h3_gpu *gpu, h3_gpu_tensor *output,
 // (length + 2*padding - dilation*(kernel-1) - 1) / stride + 1; the
 // weight pack and input_channels % 32 == 0 requirement are unchanged
 // (the pack is stride-independent). Families below 7 and rows < 32
-// decline so the caller falls back to the graph.
+// decline — a hard error for the caller (inc 32: the graph is
+// retired).
 int h3_gpu_conv1d_dense_strided_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -458,9 +422,9 @@ int h3_gpu_conv1d_dense_strided_f32(
                       uint32_t dilation);
 
 // K7 inc 27: native f32 dense conv1d (stride 1, kernel > 1) — the
-// audio VAE's residual / encoder-dilated surface. Same contract as
-// h3_gpu_conv1d (output length length + 2*padding - dilation*(kernel-1),
-// cross-correlation taps, bias optional), except the weight must be
+// audio VAE's residual / encoder-dilated surface. Contract: output
+// length length + 2*padding - dilation*(kernel-1), cross-correlation
+// taps, bias optional — except the weight must be
 // packed [c_out][kernel][c_in] (the PyTorch OIK weight permuted once at
 // load by h3_gpu_conv1d_pack_gemm_f32) and input_channels % 32 == 0.
 // Since inc 28 this is h3_gpu_conv1d_dense_strided_f32 with stride 1.
@@ -536,19 +500,6 @@ int h3_gpu_vae_encoder_pad(
                     uint32_t channels, uint32_t depth_front,
                     uint32_t height_before, uint32_t height_after,
                     uint32_t width_before, uint32_t width_after);
-// K7 inc 18: MPSGraph reference path (NDHWC f32, caller-padded, groups=1,
-// OIDHW weight). No production caller routes here anymore — the visual
-// encoder uses h3_gpu_conv3d_dense_f32 / h3_gpu_conv3d_thin_f32 /
-// h3_gpu_linear. Kept as the probe's A/B baseline reference.
-int h3_gpu_conv3d_f32(h3_gpu *gpu, h3_gpu_tensor *output,
-                      const h3_gpu_tensor *input,
-                      const h3_gpu_tensor *weight,
-                      const h3_gpu_tensor *bias, uint32_t batch,
-                      uint32_t depth, uint32_t height, uint32_t width,
-                      uint32_t input_channels, uint32_t output_channels,
-                      uint32_t kernel_depth, uint32_t kernel_height,
-                      uint32_t kernel_width, uint32_t stride_depth,
-                      uint32_t stride_height, uint32_t stride_width);
 // K7 inc 18: the visual encoder's f32 dense conv3d (simdgroup MMA
 // implicit GEMM). NDHWC / caller-padded / groups=1 / stride / dilation
 // contract; the weight is [c_out][tap][ci] (tap = kt*kh*kw, ci fastest)
@@ -872,17 +823,6 @@ int h3_gpu_group_norm(h3_gpu *gpu, h3_gpu_tensor *output, h3_gpu_tensor *input,
                     const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
                     uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
                     uint32_t groups);
-
-/* K7 inc 18: MPSGraph reference path (NCDHW bf16, internal pad, bias
- * mandatory, stride 1). No production caller routes here anymore — LUP
- * uses h3_gpu_conv3d_sandwich_bf16 / h3_gpu_conv3d_depthwise_bf16.
- * Kept as the probe's A/B baseline reference. */
-int h3_gpu_conv3d(h3_gpu *gpu, h3_gpu_tensor *output, const h3_gpu_tensor *input,
-                    const h3_gpu_tensor *weight, const h3_gpu_tensor *bias,
-                    uint32_t b, uint32_t c, uint32_t t, uint32_t h, uint32_t w,
-                    uint32_t c_out, uint32_t groups,
-                    uint32_t kernel_t, uint32_t kernel_h, uint32_t kernel_w,
-                    uint32_t pad_t, uint32_t pad_h, uint32_t pad_w);
 
 /* Modulation out = in * (1 + scale) + shift, custom kernel only
  * (K7 inc 13): output, input, and embed must share one dtype — the

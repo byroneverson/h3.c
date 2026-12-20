@@ -279,10 +279,9 @@ int main(int argc, char **argv) {
     require(h3_gpu_get_stats(test.gpu, &stats), "cannot read Metal counters");
     h3_gpu_caps caps;
     h3_gpu_get_caps(test.gpu, &caps);
-    printf("Qwen dispatches: %llu MMA linear, %llu MPS linear, %llu direct; "
+    printf("Qwen dispatches: %llu MMA linear, %llu direct; "
            "%.2f MiB, %llu submission\n",
            (unsigned long long)stats.mma_linear_dispatches,
-           (unsigned long long)stats.mps_linear_dispatches,
            (unsigned long long)stats.direct_dispatches,
            (double)stats.allocated_bytes / (1024.0 * 1024.0),
            (unsigned long long)stats.submissions);
@@ -295,12 +294,10 @@ int main(int argc, char **argv) {
     // declines every dtype: all seven ride the naive kernel.
     if (caps.apple7 && !caps.apple10) {
         require(stats.mma_linear_dispatches == 5 &&
-                    stats.mps_linear_dispatches == 0 &&
                     stats.direct_dispatches == 2,
                 "Qwen linears did not ride the expected MMA/naive split");
     } else {
         require(stats.mma_linear_dispatches == 0 &&
-                    stats.mps_linear_dispatches == 0 &&
                     stats.direct_dispatches == 7,
                 "below family 7 every Qwen linear must ride the naive "
                 "kernel");

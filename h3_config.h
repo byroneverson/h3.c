@@ -215,7 +215,6 @@ typedef struct {
     bool dev_bench_int8_qkv_ab;
     bool dev_bench_int8_mlp_ab;
     bool dev_flash_bf16_emulate;
-    bool dev_disable_graph_data_cache;
     bool dev_debug_gpu_memory;
     bool dev_disable_mma_linear;
     bool dev_disable_nax_linear;
@@ -262,7 +261,6 @@ typedef struct {
     const char *dev_flash_f16_mode;              // NULL: unset
     const char *dev_int8_mlp_stage;              // NULL: unset
     const char *dev_int8_group_quant_128_cache;  // NULL: unset
-    const char *dev_reuse_mps_command;           // NULL: unset
     const char *dev_veda_mpp;                    // NULL: unset
     const char *dev_zero_copy_weights;           // NULL: unset ("1"/"transformer"/"0")
     const char *dev_ffmpeg;                      // NULL: unset
@@ -354,7 +352,6 @@ typedef struct {
     .dev_bench_int8_qkv_ab = false, \
     .dev_bench_int8_mlp_ab = false, \
     .dev_flash_bf16_emulate = false, \
-    .dev_disable_graph_data_cache = false, \
     .dev_debug_gpu_memory = false, \
     .dev_disable_mma_linear = false, \
     .dev_disable_nax_linear = false, \
@@ -401,7 +398,6 @@ typedef struct {
     .dev_flash_f16_mode = NULL, \
     .dev_int8_mlp_stage = NULL, \
     .dev_int8_group_quant_128_cache = NULL, \
-    .dev_reuse_mps_command = NULL, \
     .dev_veda_mpp = NULL, \
     .dev_zero_copy_weights = NULL, \
     .dev_ffmpeg = NULL, \

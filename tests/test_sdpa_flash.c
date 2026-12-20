@@ -371,12 +371,9 @@ static void run_f32_d64_case(h3_gpu *gpu, uint32_t sequence,
                 name);
     require(h3_gpu_submit(gpu), "submit failed");
     require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
-    // The staged f32 kernel is one direct dispatch (no V^T
-    // pre-pass); the graph path (mps_sdpa_dispatches) must not fire.
+    // The staged f32 kernel is one direct dispatch (no V^T pre-pass).
     require(after.direct_dispatches >= before.direct_dispatches + 1,
             "f32 flash dispatches did not advance");
-    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
-            "f32 D=64 SDPA took the MPSGraph path (K7 inc 15)");
     require(h3_gpu_tensor_read(t_output, got, count), "read failed");
     double worst = 0.0;
     size_t worst_i = 0;
@@ -494,12 +491,9 @@ static void run_bf16_d72_case(h3_gpu *gpu, uint32_t sequence,
                 name);
     require(h3_gpu_submit(gpu), "submit failed");
     require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
-    // The staged d72 kernel is one direct dispatch (no V^T pre-pass);
-    // the graph path (mps_sdpa_dispatches) must not fire.
+    // The staged d72 kernel is one direct dispatch (no V^T pre-pass).
     require(after.direct_dispatches >= before.direct_dispatches + 1,
             "bf16 d72 flash dispatches did not advance");
-    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
-            "bf16 D=72 SDPA took the MPSGraph path (K7 inc 16)");
     require(h3_gpu_tensor_read(t_output, got, count), "read failed");
     double worst = 0.0;
     size_t worst_i = 0;
@@ -626,12 +620,9 @@ static void run_f32_d256_causal_case(h3_gpu *gpu, uint32_t batch,
     require(h3_gpu_submit(gpu), "submit failed");
     require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
     // The causal route is two direct dispatches (V^T pre-pass +
-    // flash kernel); the graph path (mps_sdpa_dispatches) must not
-    // fire.
+    // flash kernel).
     require(after.direct_dispatches >= before.direct_dispatches + 2,
             "f32 d256 causal flash dispatches did not advance");
-    require(after.mps_sdpa_dispatches == before.mps_sdpa_dispatches,
-            "f32 D=256 causal SDPA took the MPSGraph path (K7 inc 17)");
     require(h3_gpu_tensor_read(t_output, got, count), "read failed");
     double worst = 0.0;
     size_t worst_i = 0;

@@ -69,18 +69,14 @@ int main(int argc, char **argv) {
     printf("audio encoder: max abs %.7g, relative L2 %.7g\n",
            maximum, relative_l2);
     printf("audio encoder: %.3f GiB allocated, %.3f GPU seconds, "
-           "%llu MPS convolutions, %llu MPS attention, %llu submissions\n",
+           "%llu submissions\n",
            (double)got.gpu_stats.allocated_bytes /
                (1024.0 * 1024.0 * 1024.0),
            got.gpu_stats.gpu_seconds,
-           (unsigned long long)got.gpu_stats.mps_conv_dispatches,
-           (unsigned long long)got.gpu_stats.mps_sdpa_dispatches,
            (unsigned long long)got.gpu_stats.submissions);
     if (maximum >= 2e-3 || relative_l2 >= 0.02)
         die("native audio encoder exceeds MLX parity bound");
-    if (got.gpu_stats.mps_conv_dispatches != 38 ||
-        got.gpu_stats.mps_sdpa_dispatches != 1 ||
-        got.gpu_stats.submissions != 26)
+    if (got.gpu_stats.submissions != 26)
         die("native audio encoder dispatch structure changed unexpectedly");
 
     h3_audio_latent_free(&got);

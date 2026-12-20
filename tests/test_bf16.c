@@ -1056,61 +1056,6 @@ static void bench_token_expand_adaln(test_context *test) {
            fused_average / old_average);
 }
 
-static void bench_h3_sdpa(test_context *test) {
-    enum { MAX_SEQUENCE = 1550, H3_HEADS = 56, DIMENSION = 128 };
-    size_t elements = (size_t)MAX_SEQUENCE * H3_HEADS * DIMENSION;
-    h3_gpu_tensor *query = fresh(test, elements);
-    h3_gpu_tensor *key = fresh(test, elements);
-    h3_gpu_tensor *value = fresh(test, elements);
-    h3_gpu_tensor *output = fresh(test, elements);
-    const float scale = 1.0f / sqrtf((float)DIMENSION);
-    const uint32_t shapes[] = {976, 1550};
-    require_gpu(test, h3_gpu_begin(test->gpu), "begin H3 SDPA warmup");
-    for (int warm = 0; warm < 8; warm++) {
-        for (size_t index = 0; index < sizeof(shapes) / sizeof(*shapes);
-             index++)
-            require_gpu(test, h3_gpu_sdpa(
-                test->gpu, output, query, key, value, shapes[index], H3_HEADS,
-                DIMENSION, scale), "encode H3 SDPA warmup");
-    }
-    require_gpu(test, h3_gpu_submit(test->gpu), "submit H3 SDPA warmup");
-
-    static const uint32_t pattern[] = {
-        976, 1550, 1550, 976, 1550, 976,
-        976, 1550, 976, 1550, 1550, 976
-    };
-    double small_seconds = 0.0, large_seconds = 0.0;
-    double small_encode = 0.0, large_encode = 0.0;
-    int small_count = 0, large_count = 0;
-    for (size_t sample = 0; sample < sizeof(pattern) / sizeof(*pattern);
-         sample++) {
-        double start = monotonic_seconds();
-        require_gpu(test, h3_gpu_begin(test->gpu), "begin H3 SDPA benchmark");
-        double encode_start = monotonic_seconds();
-        require_gpu(test, h3_gpu_sdpa(
-            test->gpu, output, query, key, value, pattern[sample], H3_HEADS,
-            DIMENSION, scale), "encode H3 SDPA benchmark");
-        double encode = monotonic_seconds() - encode_start;
-        require_gpu(test, h3_gpu_submit(test->gpu), "submit H3 SDPA benchmark");
-        double elapsed = monotonic_seconds() - start;
-        if (pattern[sample] == shapes[0]) {
-            small_seconds += elapsed;
-            small_encode += encode;
-            small_count++;
-        } else {
-            large_seconds += elapsed;
-            large_encode += encode;
-            large_count++;
-        }
-        printf("  H3 SDPA %u tokens %.6fs encode %.6fs\n",
-               pattern[sample], elapsed, encode);
-    }
-    printf("H3 SDPA MPSGraph 976 %.6fs encode %.6fs, 1550 %.6fs "
-           "encode %.6fs\n", small_seconds / small_count,
-           small_encode / small_count, large_seconds / large_count,
-           large_encode / large_count);
-}
-
 static void test_euler_update(test_context *test) {
     float sample_values[] = {-7.0f, -8.0f, 10.0f, 20.0f,
                              30.0f, 40.0f, -9.0f};
@@ -1184,6 +1129,56 @@ static void require_same_bf16(h3_gpu_tensor *left, h3_gpu_tensor *right,
     require(memcmp(a, b, elements * sizeof(*a)) == 0, message);
     free(a);
     free(b);
+}
+
+/* K7 inc 32 (Route 1): MPSGraph is retired and the toy block no longer
+ * keeps attention on the GPU — there is no D=32 native attention kernel
+ * and none is being written for a test-only shape. Read the bf16 q/k/v
+ * back, compute exact fp64 attention host-side, and write the bf16
+ * result (round-to-nearest-even) back into the sdpa tensor. The fixture
+ * comparisons stay meaningful (the reference is the BF16 MLX oracle);
+ * the single-stream "no CPU round trips" property is verified by
+ * test_real_dit_block on real weights instead. */
+static void host_attention_bf16(h3_gpu_tensor *out,
+                                const h3_gpu_tensor *q_gpu,
+                                const h3_gpu_tensor *k_gpu,
+                                const h3_gpu_tensor *v_gpu) {
+    static uint16_t q[SEQUENCE * INNER], k[SEQUENCE * INNER];
+    static uint16_t v[SEQUENCE * INNER], result[SEQUENCE * INNER];
+    require(h3_gpu_tensor_read(q_gpu, q, SEQUENCE * INNER), "cannot read q");
+    require(h3_gpu_tensor_read(k_gpu, k, SEQUENCE * INNER), "cannot read k");
+    require(h3_gpu_tensor_read(v_gpu, v, SEQUENCE * INNER), "cannot read v");
+    const double scale = 1.0 / sqrt((double)HEAD_DIM);
+    for (int head = 0; head < HEADS; head++) {
+        const int base = head * HEAD_DIM;
+        for (int i = 0; i < SEQUENCE; i++) {
+            double probs[SEQUENCE];
+            double maximum = -INFINITY, sum = 0.0;
+            for (int j = 0; j < SEQUENCE; j++) {
+                double dot = 0.0;
+                for (int d = 0; d < HEAD_DIM; d++)
+                    dot += (double)bf16_to_f32(q[i * INNER + base + d]) *
+                           (double)bf16_to_f32(k[j * INNER + base + d]);
+                probs[j] = exp(dot * scale);
+                if (probs[j] > maximum) maximum = probs[j];
+                sum += probs[j];
+            }
+            for (int d = 0; d < HEAD_DIM; d++) {
+                double acc = 0.0;
+                for (int j = 0; j < SEQUENCE; j++)
+                    acc += (probs[j] / sum) *
+                           (double)bf16_to_f32(v[j * INNER + base + d]);
+                float value = (float)acc;
+                uint32_t bits;
+                memcpy(&bits, &value, sizeof(bits));
+                uint32_t lsb = (bits >> 16) & 1u;
+                bits += 0x7FFFu + lsb;
+                result[i * INNER + base + d] = (uint16_t)(bits >> 16);
+            }
+        }
+    }
+    require(h3_gpu_tensor_write(out, result, SEQUENCE * INNER),
+            "cannot write attention result");
 }
 
 static void test_wide_token_adaln(test_context *test) {
@@ -1321,11 +1316,6 @@ int main(int argc, char **argv) {
             die("H3_BENCH_PATCH_PROJECTION must be a row count");
         bench_patch_projection(&test,
             parsed == 1 ? 2835 : (uint32_t)parsed);
-        cleanup(&test);
-        return 0;
-    }
-    if (getenv("H3_BENCH_SDPA")) {
-        bench_h3_sdpa(&test);
         cleanup(&test);
         return 0;
     }
@@ -1566,21 +1556,6 @@ int main(int argc, char **argv) {
                                        plain_qkv, q_norm, k_norm, rope_cos,
                                        rope_sin, SEQUENCE, HEADS, HEAD_DIM,
                                        ROPE_HALF, 1e-5f), "plain RoPE");
-    require_gpu(&test, h3_gpu_sdpa(test.gpu, plain_sdpa, plain_q, plain_k,
-                                   plain_v, SEQUENCE, HEADS, HEAD_DIM,
-                                   1.0f / sqrtf((float)HEAD_DIM)),
-                "plain attention");
-    require_gpu(&test, h3_gpu_linear(test.gpu, plain_attn, plain_sdpa,
-                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
-                "plain attention output");
-    require_gpu(&test, h3_gpu_linear(test.gpu, plain_fc1, attn_in, fc1_w,
-                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
-                "plain MLP input");
-    require_gpu(&test, h3_gpu_swiglu(test.gpu, plain_swiglu, plain_fc1,
-                                     SEQUENCE, FFN), "plain SwiGLU");
-    require_gpu(&test, h3_gpu_linear(test.gpu, plain_mlp, plain_swiglu,
-                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
-                "plain MLP output");
     require_gpu(&test, h3_gpu_mlp(test.gpu, fused_mlp, attn_in, fc1_w,
                                   fc2_w, SEQUENCE, HIDDEN, FFN, HIDDEN),
                 "fused MLP");
@@ -1602,15 +1577,28 @@ int main(int argc, char **argv) {
                                        full_qkv, q_norm, k_norm, rope_cos,
                                        rope_sin, SEQUENCE, HEADS, HEAD_DIM,
                                        ROPE_HALF, 1e-5f), "full RoPE");
-    require_gpu(&test, h3_gpu_sdpa(test.gpu, full_sdpa, full_q, full_k,
-                                   full_v, SEQUENCE, HEADS, HEAD_DIM,
-                                   1.0f / sqrtf((float)HEAD_DIM)),
-                "full attention");
+    require_gpu(&test, h3_gpu_submit(test.gpu), "submit QKV stream");
+
+    /* K7 inc 32 (Route 1): attention leaves the GPU stream — exact fp64
+     * on the host, written back into the sdpa tensors. */
+    host_attention_bf16(plain_sdpa, plain_q, plain_k, plain_v);
+    host_attention_bf16(full_sdpa, full_q, full_k, full_v);
+
+    require_gpu(&test, h3_gpu_begin(test.gpu), "begin projection stream");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_attn, plain_sdpa,
+                                     out_w, NULL, SEQUENCE, INNER, HIDDEN),
+                "plain attention output");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_fc1, attn_in, fc1_w,
+                                     NULL, SEQUENCE, HIDDEN, FFN * 2),
+                "plain MLP input");
+    require_gpu(&test, h3_gpu_swiglu(test.gpu, plain_swiglu, plain_fc1,
+                                     SEQUENCE, FFN), "plain SwiGLU");
+    require_gpu(&test, h3_gpu_linear(test.gpu, plain_mlp, plain_swiglu,
+                                     fc2_w, NULL, SEQUENCE, FFN, HIDDEN),
+                "plain MLP output");
     require_gpu(&test, h3_gpu_linear(test.gpu, full_attn, full_sdpa,
                                      out_w, NULL, SEQUENCE, INNER, HIDDEN),
                 "full attention output");
-    require_gpu(&test, h3_gpu_continue(test.gpu),
-                "continue split command stream");
     require_gpu(&test, h3_gpu_gate(test.gpu, after_attn, h_in, full_attn,
                                    modulation, gpu_rows, SEQUENCE, HIDDEN,
                                    MODULATION_SLOTS, 2), "attention gate");
@@ -1712,28 +1700,20 @@ int main(int argc, char **argv) {
     require(fused_mlp_rel < 1e-2,
             "fused BF16 MLP exceeds MLX error bound");
     require(block_rel < 1e-2, "BF16 block exceeds MLX error bound");
-    printf("BF16 dispatches: %llu MMA linear, %llu MPS linear, %llu MPS "
-           "SDPA, %llu direct; %.2f MiB allocated\n",
+    printf("BF16 dispatches: %llu MMA linear, %llu direct; %.2f MiB allocated\n",
            (unsigned long long)stats.mma_linear_dispatches,
-           (unsigned long long)stats.mps_linear_dispatches,
-           (unsigned long long)stats.mps_sdpa_dispatches,
            (unsigned long long)stats.direct_dispatches,
            (double)stats.allocated_bytes / (1024.0 * 1024.0));
-    // K7 increment 10: MPSGraph is gone from every linear function, so
-    // no MPS linear dispatch may occur on any family (delta from the
-    // block test's baseline). On family 7-9 eight of the nine
-    // standalone linears plus the fused MLP's two split FCs ride the
-    // MMA tiles (+10); the AdaLN projection (rows = T_ROWS = 2) sits
-    // below the measured small-shape floor (rows < 32) and rides the
-    // naive 16x16 kernel. Below family 7 the gate declines every
-    // dtype and all linears ride the naive kernel, so the MMA counter
-    // must not advance either. (Delta, not absolute: the run's
-    // earlier tests dispatch their own kernels.)
+    // K7 inc 32: MPSGraph is retired; the counters that watched it are
+    // gone. On family 7-9 eight of the nine standalone linears plus the
+    // fused MLP's two split FCs ride the MMA tiles (+10); the AdaLN
+    // projection (rows = T_ROWS = 2) sits below the measured small-shape
+    // floor (rows < 32) and rides the naive 16x16 kernel. Below family 7
+    // the gate declines every dtype and all linears ride the naive
+    // kernel, so the MMA counter must not advance either. (Delta, not
+    // absolute: the run's earlier tests dispatch their own kernels.)
     h3_gpu_caps caps;
     h3_gpu_get_caps(test.gpu, &caps);
-    require(stats.mps_linear_dispatches ==
-                setup_stats.mps_linear_dispatches,
-            "MPSGraph linear dispatches must not occur (K7 inc 10)");
     if (caps.apple7 && !caps.apple10) {
         require(stats.mma_linear_dispatches ==
                     setup_stats.mma_linear_dispatches + 10,
@@ -1743,7 +1723,6 @@ int main(int argc, char **argv) {
                     setup_stats.mma_linear_dispatches,
                 "below family 7 every linear must ride the naive kernel");
     }
-    require(stats.mps_sdpa_dispatches == 2, "BF16 SDPA counter mismatch");
     require(stats.submissions == setup_stats.submissions + 2,
             "split block did not use two command submissions");
     cleanup(&test);
