@@ -933,9 +933,15 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 inc 27: native f32 dense conv1d tap-outer tiles (the
             // audio VAE residual / encoder-dilated surface; m128n64 for
             // c_out >= 64, m256n32 for c_out <= 32). See
-            // h3_gpu_conv1d_dense_f32.
+            // h3_gpu_conv1d_dense_f32. K7 inc 30 adds the stage-5 c16
+            // surface: the tap-pair m256n16 (routed) and the
+            // single-tap ci-masked m256n16 (library waypoint, measured
+            // 0.73-0.89x vs the graph at inc 30).
             [names addObject:@"h3_conv1d_tapouter_m128n64_f32"];
             [names addObject:@"h3_conv1d_tapouter_m256n32_f32"];
+            [names addObject:@"h3_conv1d_tappair_m256n16_f32"];
+            [names addObject:@"h3_conv1d_tappair_m128n16_f32"];
+            [names addObject:@"h3_conv1d_tapouter_m256n16_masked_f32"];
         }
         if (gpu.caps.apple7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -4325,14 +4331,16 @@ int h3_gpu_conv1d_thin_f32(
             (uint64_t)dilation * (kernel - 1) + 1)
         return 0;
     /* The inc-23 tails are dilation-1 shapes; the inc-29 small-c tail
-     * adds dilated shapes (the stage 5/6 residual convs ride dilation
+     * adds dilated shapes (the stage 6 residual convs ride dilation
      * 1/3/5), bounded by the tile's static halo capacity. c_in == 16
-     * (stage 5) is PINNED on the graph: the TM=1/TM=2 scalar tiles
-     * measured 0.37-0.84x there (tests/conv1d_smallc_ab.c) — at 2816
-     * FMAs + ~2816 weight loads per position the scalar kernel cannot
-     * beat the graph's MMA instruction density (512 FMAs per MMA
-     * instruction), and both kernel generations plateau at ~graph
-     * parity. The h3_conv1d_smallc16_f32 kernel stays in the library
+     * (stage 5) is not admitted here: the TM=1/TM=2 scalar tiles
+     * measured 0.37-0.84x against the graph (tests/conv1d_smallc_ab.c)
+     * — at 2816 FMAs + ~2816 weight loads per position the scalar
+     * kernel cannot beat the graph's MMA instruction density (512 FMAs
+     * per MMA instruction), and both kernel generations plateau at
+     * ~graph parity. Stage 5 left the graph at inc 30 on the tap-pair
+     * MMA tile (the dense flag in h3_audio_vae.c routes it past this
+     * entry); the h3_conv1d_smallc16_f32 kernel stays in the library
      * unrouted (the inc-23 cin1 pattern) as the measured waypoint. */
     const int cin_tail = dilation == 1 &&
         (input_channels == 1 && (output_channels % 4) == 0);
@@ -4437,8 +4445,18 @@ int h3_gpu_conv1d_dense_strided_f32(
     if (!batch || !length || !input_channels || !output_channels ||
         !kernel || !stride || !dilation ||
         (uint64_t)length + 2 * (uint64_t)padding <
-            (uint64_t)dilation * (kernel - 1) + 1 ||
-        (input_channels % 32))
+            (uint64_t)dilation * (kernel - 1) + 1)
+        return 0;
+    /* K7 inc 30: the c16 route — the decoder stage 5 residual convs
+     * (c_in == c_out == 16, stride 1) ride the tap-pair tile below
+     * (two taps per 32-k-slot MMA block, 3D grid over batch). This
+     * gate must match the load-time dense flag in h3_audio_vae.c
+     * exactly — a packed weight has no graph fallback. The pair
+     * algebra is exact for c_in == 16 (contiguous taps at the pack
+     * layout, lane split at fm 4); the gate admits c_in = 16 only. */
+    const int masked_ci = input_channels == 16 && output_channels == 16 &&
+                          stride == 1;
+    if (input_channels % 32 && !masked_ci)
         return 0;
     if (!gpu.caps.apple7) return 0;
     uint32_t output_length = (uint32_t)(((uint64_t)length +
@@ -4468,32 +4486,50 @@ int h3_gpu_conv1d_dense_strided_f32(
         return 0;
     const char *tile_name;
     uint32_t tile_m, tile_n;
-    if (output_channels <= 32) {
+    MTLSize grid;
+    if (masked_ci) {
+        /* K7 inc 30: tap-pair tile — the stage-5 c_in = c_out = 16
+         * residual convs. 3D grid (position tiles, batch): N = 16
+         * fills one threadgroup's columns exactly and the row base
+         * needs no div/mod. See h3_conv1d_tile_tappair_f32. */
+        tile_name = "h3_conv1d_tappair_m256n16_f32";
+        tile_m = 256; tile_n = 16;
+        grid = MTLSizeMake((output_length + tile_m - 1) / tile_m, batch, 1);
+    } else if (output_channels <= 32) {
         tile_name = "h3_conv1d_tapouter_m256n32_f32";
         tile_m = 256; tile_n = 32;
+        grid = MTLSizeMake((uint32_t)((rows + tile_m - 1) / tile_m),
+                           (output_channels + tile_n - 1) / tile_n, 1);
     } else {
         tile_name = "h3_conv1d_tapouter_m128n64_f32";
         tile_m = 128; tile_n = 64;
+        grid = MTLSizeMake((uint32_t)((rows + tile_m - 1) / tile_m),
+                           (output_channels + tile_n - 1) / tile_n, 1);
     }
     NSString *tile = [NSString stringWithUTF8String:tile_name];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
     if (!pipeline) return 0;
     // Threadgroup size = 32 * rowgroups * SGN, mirroring the shader's
     // simdgroup decomposition: FM = TileM<32 ? TileM/8 : 4, rowgroups =
-    // TileM/(FM*8), SGN = TileN/32. Both tiles land on 256 threads
-    // (8 simdgroups).
+    // TileM/(FM*8), FN = TileN >= 32 ? 4 : 2 (the inc-30 c16 tiles),
+    // SGN = TileN/(FN*8). The tap-outer tiles land on 256 threads (8
+    // simdgroups); the tap-pair m256 on 256, its m128 variant on 128.
     const uint32_t fm = tile_m < 32 ? tile_m / 8 : 4;
     const uint32_t rowgroups = tile_m / (fm * 8);
-    const uint32_t sgn = tile_n / 32;
+    const uint32_t fn = tile_n >= 32 ? 4 : 2;
+    const uint32_t sgn = tile_n / (fn * 8);
     const uint32_t threads = 32 * rowgroups * sgn;
+    // The dispatch is only valid up to the pipeline's threadgroup cap
+    // (register-file bound — the c16 tiles' instantiation fits 14
+    // simdgroups = 448 threads on family 7, and an over-cap dispatch is
+    // silently dropped by the driver rather than erroring the buffer).
+    if (pipeline.maxTotalThreadsPerThreadgroup < threads) return 0;
     conv1d_dense_args args = {
         batch, length, output_length, input_channels, output_channels,
         kernel, stride, padding, dilation, bias ? 1u : 0u
     };
     const h3_gpu_tensor *bias_tensor = bias ? bias : output;
-    return h3_gpu_dispatch_threadgroups(gpu, tile,
-        MTLSizeMake((uint32_t)((rows + tile_m - 1) / tile_m),
-                    (output_channels + tile_n - 1) / tile_n, 1),
+    return h3_gpu_dispatch_threadgroups(gpu, tile, grid,
         MTLSizeMake(threads, 1, 1),
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];

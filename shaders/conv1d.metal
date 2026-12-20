@@ -305,10 +305,11 @@ kernel void h3_conv1d_cout1_f32(
  * static tile is sized for the entry's (k-1)*dilation <= 64 halo bound.
  * Gates (entry): stride 1, c_in == c_out == 8 (routed at inc 29),
  * (k-1)*dilation <= 64; the 16-channel instantiation stays in the
- * library unrouted — stage 5 (c = 16) is pinned on the graph there
- * (the scalar tiles measured 0.37-0.84x, plateauing at graph parity;
- * see the entry's pin note). The kernel itself is family-agnostic
- * like the rest of the thin family. */
+ * library unrouted — stage 5 left the graph at inc 30: the scalar
+ * tiles measured 0.37-0.84x there and plateaued at graph parity (the
+ * graph's MMA executes 512 FMAs per instruction); the tap-pair
+ * MMA tile below took stage 5 over at inc 30. The kernel
+ * itself is family-agnostic like the rest of the thin family. */
 template <ushort Cin, ushort Cout>
 inline void h3_conv1d_smallc_tile_f32(device const float *input,
                                       device const float *weight,
@@ -467,7 +468,7 @@ inline void h3_conv1d_mma_block(thread float2 (&acc)[FNv][FMv],
     }
 }
 
-template <ushort TileM, ushort TileN>
+template <ushort TileM, ushort TileN, bool MaskCi>
 inline void h3_conv1d_tile_tapouter_f32(device const float *input,
                                         device const float *weight,
                                         device const float *bias,
@@ -480,7 +481,13 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
     const uint kvol = args.ksize;
 
     constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
-    constexpr uint FN = 4;
+    // FN = 4 for TileN >= 32; the inc-30 masked TileN = 16 tile runs
+    // FN = 2 (one simdgroup per 16-column N). Each 8x8 MMA fragment's
+    // thread-element mapping is hardware-fixed and independent of FN,
+    // so the store's row0(fn)/col0(fm) indexing still tiles
+    // TileM x TileN exactly once (the per-lane fn strata cover the
+    // rows, the fm strata the columns, for any FN).
+    constexpr uint FN = TileN >= 32 ? 4 : 2;
     constexpr uint SGN = TileN / (FN * 8);
     static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
     const h3_mma_lane l = h3_mma_lane_map(lane);
@@ -519,13 +526,14 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
 
     // Tap-invariant weight row bases ([c_out][tap][ci] pack). N tail:
     // weight rows at or past N clamp to the last valid row; what they
-    // feed only reaches outputs the store guard drops (n >= N).
+    // feed only reaches outputs the store guard drops (n >= N). The
+    // per-lane ci offset (4*fn, or the inc-30 clamped ci_w) is added
+    // in the ci loop below, not baked in here.
     device const float *wbase[FN];
 #pragma unroll
     for (uint i = 0; i < FN; ++i) {
         const uint wrow = col0 + 8 * i;
-        wbase[i] = weight + (wrow < N ? wrow : N - 1) * (kvol * c_in) +
-                   4 * fn;
+        wbase[i] = weight + (wrow < N ? wrow : N - 1) * (kvol * c_in);
     }
 
     for (uint t = 0; t < kvol; ++t) {
@@ -545,6 +553,27 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
             }
         const uint wtap = t * c_in;
         for (uint ci0 = 0; ci0 < c_in; ci0 += 32) {
+            /* MaskCi (K7 inc 30): the 32-ci MMA block may straddle
+             * c_in (the stage-5 c_in = 16 residual convs ride a
+             * masked TileN=16 instantiation). The input lane's ci
+             * span is clamped so the float4 load stays in the row
+             * and whole spans at or past c_in are zeroed; the
+             * weight lane's span is clamped to the last in-row
+             * float4 pair. Exactness: the MMA pairs weight ci
+             * (4*fn + s) with input ci (4*fm + s) per k slot, so a
+             * zeroed input lane kills exactly the k slots at or
+             * past c_in — and the clamped weight lanes (whole
+             * spans >= c_in, which requires c_in % 8 == 0; the
+             * entry admits c_in = 16 only) feed only those dead
+             * slots. MaskCi = false constant-folds every clamp and
+             * mask away (the shipped c_in % 32 == 0 instantiations
+             * are bit-identical code). */
+            const uint ci_in = MaskCi ? min(ci0 + 4 * fm, c_in - 4)
+                                      : ci0 + 4 * fm;
+            const float cimask =
+                MaskCi ? float(ci0 + 4 * fm < c_in) : 1.0f;
+            const uint ci_w = MaskCi ? min(ci0 + 4 * fn, c_in - 8)
+                                     : ci0 + 4 * fn;
             float4 xv[FM][2];
             float4 wv[FN][2];
 #pragma unroll
@@ -553,14 +582,14 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
                 for (uint e = 0; e < 2; ++e)
                     xv[j][e] =
                         *reinterpret_cast<device const float4 *>(
-                            input + basel[j][e] + ci0 + 4 * fm) *
-                        rowok[j][e];
+                            input + basel[j][e] + ci_in) *
+                        rowok[j][e] * cimask;
 #pragma unroll
             for (uint i = 0; i < FN; ++i) {
                 wv[i][0] = *reinterpret_cast<device const float4 *>(
-                    wbase[i] + wtap + ci0);
+                    wbase[i] + wtap + ci_w);
                 wv[i][1] = *reinterpret_cast<device const float4 *>(
-                    wbase[i] + wtap + ci0 + 4);
+                    wbase[i] + wtap + ci_w + 4);
             }
             h3_conv1d_mma_block<FN, FM>(acc, xv, wv);
         }
@@ -583,7 +612,7 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
     }
 }
 
-#define H3_CONV1D_TAPOUTER_KERNEL_F32(name, tile_m, tile_n)                           \
+#define H3_CONV1D_TAPOUTER_KERNEL_F32(name, tile_m, tile_n, mask)                      \
     kernel void name(device const float *input [[buffer(0)]],                          \
                      device const float *weight [[buffer(1)]],                         \
                      device const float *bias [[buffer(2)]],                           \
@@ -592,16 +621,233 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
                      uint2 tg [[threadgroup_position_in_grid]],                        \
                      uint sg [[simdgroup_index_in_threadgroup]],                       \
                      uint lane [[thread_index_in_simdgroup]]) {                        \
-        h3_conv1d_tile_tapouter_f32<tile_m, tile_n>(input, weight, bias, output,       \
-                                                    args, tg, sg, lane);               \
+        h3_conv1d_tile_tapouter_f32<tile_m, tile_n, mask>(input, weight, bias, output, \
+                                                          args, tg, sg, lane);         \
     }
 
 // m128n64 for c_out >= 64 (fills N exactly at 64, fewer B re-stream
 // passes above); m256n32 for c_out <= 32 (the n64 tile would waste
-// >=75% of the MMA work there). Both land on 256 threads (8
-// simdgroups).
-H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m128n64_f32, 128, 64)
-H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m256n32_f32, 256, 32)
+// >=75% of the MMA work there). The inc-30 masked m256n16 (MaskCi
+// zeroes the block's ci >= 16 half — ~2x ci waste against the ~8.59
+// TF pipe) is the stage-5 c16 surface's first attempt; it measured
+// 0.73-0.89x vs the graph's warm JIT (interleaved A/B) and stays in
+// the library unrouted — the tap-pair kernel below took the route.
+// All land on 256 threads (8 simdgroups): the n16 tile runs FN = 2
+// (one simdgroup per 16-column N).
+H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m128n64_f32, 128, 64, false)
+H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m256n32_f32, 256, 32, false)
+H3_CONV1D_TAPOUTER_KERNEL_F32(h3_conv1d_tapouter_m256n16_masked_f32, 128, 16, true)
+
+/* K7 inc 30: tap-pair masked tile — the stage-5 c_in = c_out = 16
+ * residual convs (kernels {3,7,11}, stride 1). Two levers on the
+ * ci-masked tile above, both aimed at its measured loss (0.73-0.89x
+ * vs the graph's warm JIT in the interleaved A/B,
+ * tests/conv1d_c16mma_il.c: the block's 32-ci MMA wastes its ci >= 16
+ * half, and the row decomposition pays an emulated div/mod per lane;
+ * native time fit fixed-0.31ms + 0.05ms/tap):
+ *
+ * 1. Tap pairs: at c_in = 16 the packed weight rows are contiguous
+ *    across taps ([c_out][tap][ci] — tap t's ci q sits at t*16+q,
+ *    tap t+1's ci q-16 at t*16+q), so one 32-k-slot MMA block packs
+ *    two taps: k-slot k = fm carries ci = 4*fm+s at s-step s, so
+ *    k-slots 0-3 are the pair's first tap (ci = 4k+s) and k-slots
+ *    4-7 its second (ci = 4(k-4)+s). The weight side loads unmasked
+ *    at wtap = t*16 + 4*fn — the fn strata {0,2,4,6} cover all 32
+ *    linear slots (fn 0/2 the first tap, fn 4/6 the second), in range
+ *    for the last pair because t+1 <= kvol-1. The input side splits
+ *    lanes at fm 4: fm < 4 gathers the first tap at ci 4*(fm&3)+s,
+ *    fm >= 4 the second — the lane's effective tap folds into the
+ *    per-block base (tap_dil + (fm >= 4)*dilation), so the base loop
+ *    stays one li per row exactly like the single-tap form. Block
+ *    count halves and the ci waste vanishes; only the odd-k tail
+ *    block (kernels {3,7,11} are all odd) keeps the masked
+ *    single-tap form above (input lanes at or past c_in zeroed,
+ *    weight lanes clamped in-row).
+ * 2. 3D grid: grid.y = batch, so the row base is tg.y*length*c_in
+ *    with no div/mod; the M tail clamps + drops within the batch.
+ *
+ * N = 16 fills exactly (FN = 2, SGN = 1). The gate admits c_in =
+ * c_out = 16 stride 1 only — it matches the load-time dense flag, so
+ * this kernel is the entire masked surface; the single-tap masked
+ * instantiation above stays in the library unrouted (the measured
+ * waypoint). */
+template <ushort TileM>
+inline void h3_conv1d_tile_tappair_f32(device const float *input,
+                                        device const float *weight,
+                                        device const float *bias,
+                                        device float *output,
+                                        constant conv1d_dense_args &args,
+                                        uint3 tg, uint sg, uint lane) {
+    const uint N = args.c_out;
+    const uint c_in = args.c_in;
+    const uint kvol = args.ksize;
+    const uint out_length = args.out_length;
+
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 2;
+    constexpr uint SGN = 1;
+    static_assert(TileM % (FM * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = (sg % SGN) * FN * 8 + fm;
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    // 3D grid: tg.y is the batch — the row base is tg.y*length*c_in,
+    // no div/mod. The M tail clamps within the batch (loads stay in
+    // the row; the store guard drops p >= out_length).
+    const uint row_base = tg.y * args.length * c_in;
+    int pos_pad[FM][2];
+#pragma unroll
+    for (uint j = 0; j < FM; ++j)
+#pragma unroll
+        for (uint e = 0; e < 2; ++e) {
+            uint p = row0 + 8 * j + e;
+            if (p >= out_length) p = out_length - 1;
+            pos_pad[j][e] = (int)p * (int)args.stride - (int)args.padding;
+        }
+
+    // Tap-invariant weight row bases ([c_out][tap][ci] pack). The N
+    // tail clamps to the last valid row (c_out = 16 fills the tile
+    // exactly — the guard is defensive).
+    device const float *wbase[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint wrow = col0 + 8 * i;
+        wbase[i] = weight + (wrow < N ? wrow : N - 1) * (kvol * c_in);
+    }
+
+    // The lane's tap-pair split: k-slot k = fm carries ci = 4*fm+s,
+    // so fm < 4 reads the pair's first tap and fm >= 4 its second,
+    // both at ci 4*(fm&3)+s within the tap.
+    const uint lane_ci = 4 * (fm & 3);
+    const int lane_tap_dil = (fm >= 4) ? (int)args.dilation : 0;
+
+    for (uint t = 0; t + 1 < kvol; t += 2) {
+        const int tap_dil = (int)t * (int)args.dilation + lane_tap_dil;
+        uint basel[FM][2];
+        float rowok[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const int li = pos_pad[j][e] + tap_dil;
+                const bool ok = li >= 0 && li < (int)args.length;
+                rowok[j][e] = ok ? 1.0f : 0.0f;
+                basel[j][e] = row_base + (ok ? (uint)li * c_in : 0u);
+            }
+        // The pair's 32 linear weight slots at wtap = t*c_in —
+        // unmasked and in range: the block reads [wtap, wtap+32) and
+        // t+1 <= kvol-1 keeps it inside the row.
+        const uint wtap = t * c_in;
+        float4 xv[FM][2];
+        float4 wv[FN][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                xv[j][e] =
+                    *reinterpret_cast<device const float4 *>(
+                        input + basel[j][e] + lane_ci) *
+                    rowok[j][e];
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            wv[i][0] = *reinterpret_cast<device const float4 *>(
+                wbase[i] + wtap + 4 * fn);
+            wv[i][1] = *reinterpret_cast<device const float4 *>(
+                wbase[i] + wtap + 4 * fn + 4);
+        }
+        h3_conv1d_mma_block<FN, FM>(acc, xv, wv);
+    }
+
+    // Odd-k tail (kernels {3,7,11} all odd): the last tap alone on
+    // the masked single-tap block — the input lanes at or past c_in
+    // zero out (their k-slots), the weight lanes clamp in-row and
+    // feed only those dead slots.
+    if (kvol & 1) {
+        const uint t = kvol - 1;
+        const int tap_dil = (int)t * (int)args.dilation;
+        uint basel[FM][2];
+        float rowok[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const int li = pos_pad[j][e] + tap_dil;
+                const bool ok = li >= 0 && li < (int)args.length;
+                rowok[j][e] = ok ? 1.0f : 0.0f;
+                basel[j][e] = row_base + (ok ? (uint)li * c_in : 0u);
+            }
+        const uint wtap = t * c_in;
+        const uint ci_in = min(4 * fm, c_in - 4);
+        const float cimask = float(4 * fm < c_in);
+        const uint ci_w = min(4 * fn, c_in - 8);
+        float4 xv[FM][2];
+        float4 wv[FN][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                xv[j][e] =
+                    *reinterpret_cast<device const float4 *>(
+                        input + basel[j][e] + ci_in) *
+                    rowok[j][e] * cimask;
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            wv[i][0] = *reinterpret_cast<device const float4 *>(
+                wbase[i] + wtap + ci_w);
+            wv[i][1] = *reinterpret_cast<device const float4 *>(
+                wbase[i] + wtap + ci_w + 4);
+        }
+        h3_conv1d_mma_block<FN, FM>(acc, xv, wv);
+    }
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail (defensive at c_out = 16)
+        const float b = args.has_bias ? bias[n] : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint p = row0 + 8 * j + e;
+                if (p >= out_length) continue;  // M tail
+                const ulong o = ((ulong)tg.y * out_length + p) * N + n;
+                output[o] = acc[i][j][e] + b;
+            }
+    }
+}
+
+#define H3_CONV1D_TAPPAIR_KERNEL_F32(name, tile_m)                                       \
+    kernel void name(device const float *input [[buffer(0)]],                            \
+                     device const float *weight [[buffer(1)]],                           \
+                     device const float *bias [[buffer(2)]],                             \
+                     device float *output [[buffer(3)]],                                 \
+                     constant conv1d_dense_args &args [[buffer(4)]],                     \
+                     uint3 tg [[threadgroup_position_in_grid]],                          \
+                     uint sg [[simdgroup_index_in_threadgroup]],                         \
+                     uint lane [[thread_index_in_simdgroup]]) {                          \
+        h3_conv1d_tile_tappair_f32<tile_m>(input, weight, bias, output,                  \
+                                           args, tg, sg, lane);                          \
+    }
+
+// Both TileM land on the same thread math as the masked tile (FN = 2,
+// SGN = 1): m256 -> 256 threads (8 simdgroups), m128 -> 128 (4).
+// TileM cannot grow past 448 threads (14 simdgroups): the register file
+// bound on the kernel's register usage (a TileM=512 instantiation
+// measured maxTotalThreadsPerThreadgroup = 448 on family 7 — the
+// driver silently drops the over-cap dispatch, which the host entry now
+// rejects up front).
+H3_CONV1D_TAPPAIR_KERNEL_F32(h3_conv1d_tappair_m256n16_f32, 256)
+H3_CONV1D_TAPPAIR_KERNEL_F32(h3_conv1d_tappair_m128n16_f32, 128)
 #endif /* H3_GPU_FAMILY >= 7 (conv1d dense MMA) */
 
 struct conv1d_pack_gemm_args {

@@ -47,12 +47,14 @@ typedef struct {
      * [k][c_in][c_out] at normalize time); everything else stays on
      * the MPSGraph path with the IOK weight. */
     int native;
-    /* K7 inc 27: stride-1 dense convs (kernel > 1, c_in % 32 == 0) on
-     * families 7-9 run natively on the tap-outer MMA tile (weight
-     * packed [c_out][k][c_in] at normalize time). Mutually exclusive
-     * with `native` (transpose vs not); when set the weight is packed
-     * and the call site must use h3_gpu_conv1d_dense_f32 — the graph
-     * cannot read the packed layout, so there is no graph fallback. */
+    /* K7 inc 27: stride-1 dense convs (kernel > 1, c_in % 32 == 0;
+     * inc 30 adds the c_in == c_out == 16 stride-1 stage-5 residual
+     * convs on the tap-pair tile) run natively on the tap-outer MMA
+     * tile (weight packed [c_out][k][c_in] at normalize time).
+     * Mutually exclusive with `native` (transpose vs not); when set
+     * the weight is packed and the call site must use
+     * h3_gpu_conv1d_dense_f32 — the graph cannot read the packed
+     * layout, so there is no graph fallback. */
     int dense;
 } audio_conv;
 
@@ -199,11 +201,17 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
      * h3_gpu_conv1d_dense_strided_f32. The stride-1 dispatchers
      * (run_stride1_conv1d / run_conv) still assume stride == 1; the
      * downsamples are the only stride > 1 site and never route through
-     * them. The static gate here matches the dense entry's; the
-     * dispatch-only runtime gates (rows >= 32, element counts <
-     * UINT32_MAX) are far from binding on every production audio shape. */
-    conv->dense = !transpose && kernel > 1 &&
-        (input_channels % 32) == 0 && caps.apple7;
+     * them. K7 inc 30: the decoder stage 5 residual convs
+     * (c_in == c_out == 16, stride 1) join on the tap-pair
+     * tile — the second disjunct below; its weight packs like any
+     * other dense conv and the masked entry's gate matches this one
+     * exactly (no graph fallback behind a packed weight). The static
+     * gate here matches the dense entry's; the dispatch-only runtime
+     * gates (rows >= 32, element counts < UINT32_MAX) are far from
+     * binding on every production audio shape. */
+    conv->dense = !transpose && kernel > 1 && caps.apple7 &&
+        ((input_channels % 32) == 0 ||
+         (input_channels == 16 && output_channels == 16 && stride == 1));
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);
     if (!conv->vector) return 0;
@@ -591,10 +599,12 @@ static int run_conv(audio_context *audio, h3_gpu_tensor *output,
                 conv->kernel, conv->stride, conv->padding);
     else if (conv->dense) {
         /* K7 inc 27: stride-1 dense convs (decoder residual convs,
-         * c_in % 32 == 0) ride the tap-outer MMA tile; the weight was
-         * packed [c_out][k][c_in] at normalize time. The graph cannot
-         * read the packed layout and dense_f32's static gates match
-         * the dense flag, so there is no graph fallback here — every
+         * c_in % 32 == 0; inc 30 adds the c_in == c_out == 16
+         * stage-5 residual convs on the tap-pair TileN=16 tile)
+         * ride the tap-outer MMA tile; the weight was packed
+         * [c_out][k][c_in] at normalize time. The graph cannot read
+         * the packed layout and dense_f32's static gates match the
+         * dense flag, so there is no graph fallback here — every
          * production shape is accepted (measured 0.93x vs the graph,
          * parity; the graph rides the f32 linear ceiling). */
         ok = h3_gpu_conv1d_dense_f32(
@@ -608,11 +618,11 @@ static int run_conv(audio_context *audio, h3_gpu_tensor *output,
          * stage 6 residual convs (c_in = c_out = 8, kernels {3,7,11},
          * dilations {1,3,5}) join it on the thin entry's small-c tail
          * (measured >= parity on all three geometries, 1.08-1.76x on
-         * the graph's worst shape). The stage 5 convs (c = 16) stay
-         * on the graph — the scalar small-c tiles measured 0.37-0.84x
-         * there and plateau at graph parity (the graph's MMA executes
-         * 512 FMAs per instruction; pinned with data at inc 29). The
-         * encoder's 1->64 initial conv does not go through run_conv
+         * the graph's worst shape). The stage 5 convs (c = 16) left
+         * the graph at inc 30 on the tap-pair MMA tile (they take the
+         * dense branch above; the scalar small-c tiles measured
+         * 0.37-0.84x there and pinned at inc 29). The encoder's 1->64
+         * initial conv does not go through run_conv
          * and stays on the graph on purpose (the thin c_in==1 kernel
          * loses to the graph's warm JIT, 0.84-0.90x; pinned at inc 23,
          * re-confirmed at the inc-28 revisit). */

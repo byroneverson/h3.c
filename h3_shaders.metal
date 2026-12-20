@@ -79,5 +79,8 @@ using namespace mpp::tensor_ops;
 // K7 caps: family ceilings removed from the MMA/conv guards (cache-bust 5).
 // K7 inc 29: conv1d small-c tiles landed (cache-bust 6); TM=2 position
 // blocking rework (cache-bust 7 — same-function body change, stale
-// MTLCompilerService entries must not survive).
-#define H3_K1_THIN_RIPPED 12
+// MTLCompilerService entries must not survive). K7 inc 30: busts 13-18
+// across the stage-5 iteration (ci-masked tile, tap-pair tile, the
+// TileM=512 exploration that hit the 448-thread register-file ceiling);
+// the shipped tap-pair m256/m128 bodies are unchanged since bust 18.
+#define H3_K1_THIN_RIPPED 18
