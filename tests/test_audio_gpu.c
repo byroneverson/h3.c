@@ -9,8 +9,10 @@
  * eight tensors (four per shape x two shapes) on top of the 27 the
  * suite already owned. K7 inc 30: 48 -> 64 — the tap-pair regression's
  * four shapes register twenty (five per shape, the decline case
- * included). */
-enum { MAX_TENSORS = 64 };
+ * included). K7 inc 31: 64 -> 96 — the cin1k7 regression's six shapes
+ * register twenty-three (five per accepting shape with bias, four
+ * without, three per decline case; 81 total). */
+enum { MAX_TENSORS = 96 };
 
 typedef struct {
     h3_gpu *gpu;
@@ -709,6 +711,169 @@ int main(void) {
             free(mk_bias);
             free(mk_expected);
             free(mk_got);
+        }
+    }
+
+    /* K7 inc 31: encoder_in cin1k7 regression (the encoder's initial
+     * 1->64 k7 pad-3 conv — the last conv1d surface to leave
+     * MPSGraph) — pack_cin1 + conv1d_cin1k7 against the stride-1 CPU
+     * reference (the reference reads the OIK weight; the entry reads
+     * the tap-major pack, so the pair is tested together, exactly as
+     * load_normalized_conv / normalize_conv wire them). batch=2
+     * exercises the per-batch threadgroup axis; shape 1's length
+     * straddles the 8-position chunk boundary (the M tail drops past
+     * the output end); shape 0 also asserts the pack's permutation
+     * directly. The decline cases assert the entry's exact gates
+     * (padding == 3 baked in the kernel, c_out % 4, length % 4). */
+    {
+        static const struct {
+            int cout, pad, length, batch;
+            int has_bias;
+            int expect_decline;
+        } ck_shapes[6] = {
+            /* production proportions (encoder.block.0): 1->64, k7,
+             * pad 3, length a multiple of HOP_LENGTH. */
+            {64, 3, 800, 2, 1, 0},
+            /* M tail: length % 8 != 0 but % 4 == 0 — the last
+             * position tile drops past the output end. */
+            {64, 3, 1004, 2, 0, 0},
+            /* small c_out (o_blocks = 2). */
+            {8, 3, 16, 1, 1, 0},
+            /* c_out % 4 != 0 declines. */
+            {66, 3, 800, 1, 1, 1},
+            /* length % 4 != 0 declines (batch row base unaligned). */
+            {64, 3, 801, 1, 1, 1},
+            /* padding != 3 declines (the kernel bakes the pad-3
+             * window offset). */
+            {64, 1, 800, 1, 1, 1},
+        };
+        for (int s = 0; s < 6; s++) {
+            const int ck_cout = ck_shapes[s].cout;
+            const int ck_pad = ck_shapes[s].pad;
+            const int ck_length = ck_shapes[s].length;
+            const int ck_batch = ck_shapes[s].batch;
+            const int ck_out_length = ck_length + 2 * ck_pad - 6;
+            const int ck_in_count = ck_batch * ck_length;
+            const int ck_weight_count = ck_cout * 7;
+            const int ck_out_count = ck_batch * ck_out_length * ck_cout;
+
+            float *ck_input = calloc(ck_in_count, sizeof(float));
+            for (int i = 0; i < ck_in_count; i++)
+                ck_input[i] = (float)((i * 37) % 201 - 100) / 200.0f;
+
+            float *ck_weight_oik = calloc(ck_weight_count, sizeof(float));
+            for (int n = 0; n < ck_cout; n++)
+                for (int k = 0; k < 7; k++)
+                    ck_weight_oik[n * 7 + k] =
+                        (float)((n * 53 + k * 7) % 201 - 100) / 400.0f;
+
+            float *ck_bias = calloc(ck_cout, sizeof(float));
+            /* calloc zeroes it; the no-bias shape keeps the zeros so
+             * the reference (which reads bias[out] unconditionally)
+             * matches the GPU's has_bias=0 init. */
+            if (ck_shapes[s].has_bias)
+                for (int n = 0; n < ck_cout; n++)
+                    ck_bias[n] = (float)((n * 11) % 61 - 30) / 100.0f;
+
+            h3_gpu_tensor *ck_input_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, ck_input, ck_in_count,
+                                          H3_GPU_F32));
+            h3_gpu_tensor *ck_weight_gpu = own(
+                &test, h3_gpu_tensor_load(test.gpu, ck_weight_oik,
+                                          ck_weight_count, H3_GPU_F32));
+            h3_gpu_tensor *ck_output = own(
+                &test, h3_gpu_tensor_new(test.gpu, ck_out_count, H3_GPU_F32));
+
+            if (ck_shapes[s].expect_decline) {
+                gpu_ok(&test, h3_gpu_begin(test.gpu), "begin cin1k7");
+                int ok = h3_gpu_conv1d_cin1k7_f32(
+                    test.gpu, ck_output, ck_input_gpu, ck_weight_gpu, NULL,
+                    ck_batch, ck_length, ck_cout, ck_pad);
+                if (ok) {
+                    fprintf(stderr, "FAIL tests/test_audio_gpu.c: conv1d "
+                            "cin1k7 shape %d: c_out=%d pad=%d length=%d must "
+                            "decline\n", s, ck_cout, ck_pad, ck_length);
+                    exit(1);
+                }
+                gpu_ok(&test, h3_gpu_submit(test.gpu), "submit cin1k7 decline");
+                free(ck_input); free(ck_weight_oik); free(ck_bias);
+                continue;
+            }
+
+            h3_gpu_tensor *ck_weight_packed = own(
+                &test, h3_gpu_tensor_new(test.gpu, ck_weight_count,
+                                         H3_GPU_F32));
+            h3_gpu_tensor *ck_bias_gpu = ck_shapes[s].has_bias
+                ? own(&test, h3_gpu_tensor_load(test.gpu, ck_bias, ck_cout,
+                                                H3_GPU_F32))
+                : NULL;
+
+            gpu_ok(&test, h3_gpu_begin(test.gpu), "begin cin1k7 pack");
+            gpu_ok(&test,
+                   h3_gpu_conv1d_pack_cin1_f32(test.gpu, ck_weight_packed,
+                                               ck_weight_gpu, ck_cout, 7),
+                   "conv1d pack cin1 weight");
+            gpu_ok(&test,
+                   h3_gpu_conv1d_cin1k7_f32(
+                       test.gpu, ck_output, ck_input_gpu, ck_weight_packed,
+                       ck_bias_gpu, ck_batch, ck_length, ck_cout, ck_pad),
+                   "conv1d cin1k7 f32");
+            gpu_ok(&test, h3_gpu_submit(test.gpu), "submit cin1k7");
+
+            /* The pack's permutation, directly (shape 0): packed
+             * [k][c_out] element (t, n) == OIK [c_out][1][k] element
+             * (n, t). Exact — the pack is a pure permute. */
+            if (s == 0) {
+                float *ck_packed = calloc(ck_weight_count, sizeof(float));
+                if (!ck_packed ||
+                    !h3_gpu_tensor_read(ck_weight_packed, ck_packed,
+                                        ck_weight_count))
+                    die("cin1k7 pack readback");
+                for (int n = 0; n < ck_cout; n++)
+                    for (int k = 0; k < 7; k++) {
+                        if (ck_packed[k * ck_cout + n] !=
+                            ck_weight_oik[n * 7 + k]) {
+                            fprintf(stderr,
+                                    "FAIL tests/test_audio_gpu.c: cin1k7 "
+                                    "pack: [k=%d][n=%d] expected %.6f got "
+                                    "%.6f\n", k, n,
+                                    ck_weight_oik[n * 7 + k],
+                                    ck_packed[k * ck_cout + n]);
+                            exit(1);
+                        }
+                    }
+                free(ck_packed);
+            }
+
+            float *ck_expected = calloc(ck_out_count, sizeof(float));
+            for (int b = 0; b < ck_batch; b++)
+                conv_reference(ck_expected +
+                                   (size_t)b * ck_out_length * ck_cout,
+                               ck_input + (size_t)b * ck_length,
+                               ck_weight_oik, ck_bias, ck_length, 1, ck_cout,
+                               7, ck_pad, 1);
+
+            float *ck_got = calloc(ck_out_count, sizeof(float));
+            if (!ck_got ||
+                !h3_gpu_tensor_read(ck_output, ck_got, ck_out_count))
+                die("cin1k7 readback");
+            for (int i = 0; i < ck_out_count; i++) {
+                float diff = fabsf(ck_got[i] - ck_expected[i]);
+                if (diff > 2e-5f) {
+                    fprintf(stderr,
+                            "FAIL tests/test_audio_gpu.c: conv1d cin1k7 "
+                            "shape %d: index %d expected %.6f got %.6f "
+                            "(diff %.6e)\n",
+                            s, i, ck_expected[i], ck_got[i], diff);
+                    exit(1);
+                }
+            }
+
+            free(ck_input);
+            free(ck_weight_oik);
+            free(ck_bias);
+            free(ck_expected);
+            free(ck_got);
         }
     }
 

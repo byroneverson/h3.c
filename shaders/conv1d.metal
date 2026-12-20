@@ -280,6 +280,131 @@ kernel void h3_conv1d_cout1_f32(
     }
 }
 
+/* K7 inc 31: the encoder_in specialization — c_in = 1, k = 7,
+ * dilation 1, stride 1 (the audio VAE encoder's initial 1->64 conv,
+ * the last pinned conv1d surface). The inc-23 cin1 tile above reads
+ * 28 OIK weight scalars (stride 7 within each 4-channel row) + 28
+ * clamped scalar input loads per 16 outputs and decomposes its 1D gid
+ * with two divisions — issue-bound at ~12.5 instructions/output
+ * (measured 0.78-0.82x vs the graph's warm JIT in the interleaved A/B,
+ * tests/conv1d_encin_il.c; the graph rides 232 GB/s against a ~400
+ * GB/s store floor, ~166 MB/render). This tile attacks the instruction
+ * count on three fronts:
+ *
+ * 1. The weight is packed tap-major [k][c_out] at load (448 floats at
+ *    production): the 7 taps become 7 aligned float4 loads instead of
+ *    28 stride-7 scalars, amortized over NC positions.
+ * 2. NC = 8 consecutive positions x V = 4 channels per thread: the
+ *    14-value window in[l0-3 .. l0+10] loads as 4 aligned float4s on
+ *    the interior fast path (no clamp/mask at all); the tap gather
+ *    becomes constant-indexed register reads ww[(n+t+1)/4][(n+t+1)%4]
+ *    under the full unroll. The first/last position tile per batch
+ *    takes the scalar clamped+masked path (2 of ~40000 tiles).
+ * 3. A 3D grid (threadgroups over 16-position tiles x batch, threads
+ *    (c_out/4, 16, 1)): no div/mod prologue, and consecutive lanes
+ *    walk o-blocks so the float4 stores stay 256 B coalesced.
+ *
+ * ~224 FMAs + 12 vector loads + 8 stores per 32 outputs (~7.9
+ * instructions/output vs ~12.5). Gates (entry): c_in == 1, k = 7,
+ * dilation 1, stride 1, padding == 3 (the kernel bakes the pad-3
+ * window offset — m = n+t+1 over the l0-4-aligned base; args.padding
+ * is not read), c_out % 4 == 0, length % 4 == 0 (16 B batch row-base
+ * alignment; production pads to HOP_LENGTH = 800). The OIK cin1 tile
+ * above keeps the other c_in = 1 shapes. Family-agnostic like the
+ * rest of the thin family; dispatched on families 7+. */
+kernel void h3_conv1d_cin1k7_f32(
+    device const float *input [[buffer(0)]],
+    device const float *weight [[buffer(1)]],  // tap-major [7][c_out]
+    device const float *bias [[buffer(2)]],
+    device float *output [[buffer(3)]],
+    constant conv1d_direct_args &args [[buffer(4)]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]) {
+    const uint NC = 8;
+    const uint o0 = tid.x * 4;
+    const uint l0 = (tgid.x * 16 + tid.y) * NC;
+    const int len = (int)args.length;
+
+    // The 7 tap weights + bias as float4 (tap-major rows are
+    // c_out-strided; o0 is 4-aligned so the loads are aligned).
+    float4 wv[7];
+    #pragma unroll
+    for (uint t = 0; t < 7; t++)
+        wv[t] = *reinterpret_cast<device const float4 *>(
+            weight + (size_t)t * args.c_out + o0);
+    float4 bf = float4(0.0f);
+    if (args.has_bias)
+        bf = *reinterpret_cast<device const float4 *>(bias + o0);
+
+    // Input window: ww[m/4][m%4] = in[l0-4+m], m in [0,16); the conv
+    // needs m = n+t+1 in [1,14] (n in [0,8), t in [0,7)). Interior
+    // fast path: 4 aligned float4 loads, nothing masked. Otherwise
+    // (first/last tile, or a tile past the output end) the scalar
+    // clamped+masked load — branchless, the inc-20 lesson.
+    float4 ww[4];
+    device const float *in_b = input + (size_t)tgid.z * args.length;
+    if (l0 >= 4 && (int)l0 + 12 <= len) {
+        ww[0] = *reinterpret_cast<device const float4 *>(in_b + l0 - 4);
+        ww[1] = *reinterpret_cast<device const float4 *>(in_b + l0);
+        ww[2] = *reinterpret_cast<device const float4 *>(in_b + l0 + 4);
+        ww[3] = *reinterpret_cast<device const float4 *>(in_b + l0 + 8);
+    } else {
+        #pragma unroll
+        for (uint m = 0; m < 16; m++) {
+            const int li = (int)l0 - 4 + (int)m;
+            const int safe = min(max(li, 0), len - 1);
+            const float x = in_b[safe] * (float)((li >= 0) & (li < len));
+            ww[m / 4][m % 4] = x;
+        }
+    }
+
+    // Position-pair interleave (the inc-31 schedule experiment, v2):
+    // the tap-major form ends every warp with a synchronized 8-store
+    // burst (230 GB/s pipelined with the FMAs present; 401 ablated;
+    // the graph's kernel overlaps at 373); the position-major form
+    // smooths the stores but leaves only 4 FMA dependency chains per
+    // position (7 sequential FMAs each) — issue stalls. Pairs give 8
+    // chains and spread the stores as 2-element bursts across the
+    // FMA stream. Same math, same instruction count.
+    device float4 *out4 = reinterpret_cast<device float4 *>(output);
+    const uint row4 = args.c_out / 4;
+    device float4 *ob = out4 + (size_t)tgid.z * args.out_length * row4;
+    #pragma unroll
+    for (uint np = 0; np < NC; np += 2) {
+        float4 a0 = bf, a1 = bf;
+        #pragma unroll
+        for (uint t = 0; t < 7; t++)
+            #pragma unroll
+            for (uint j = 0; j < 4; j++) {
+                a0[j] = fma(ww[(np + t + 1) / 4][(np + t + 1) % 4],
+                            wv[t][j], a0[j]);
+                a1[j] = fma(ww[(np + t + 2) / 4][(np + t + 2) % 4],
+                            wv[t][j], a1[j]);
+            }
+        const uint li = l0 + np;
+        if (li < args.out_length)  // M tail (past the output end)
+            ob[(size_t)li * row4 + tid.x] = a0;
+        if (li + 1 < args.out_length)
+            ob[(size_t)(li + 1) * row4 + tid.x] = a1;
+    }
+}
+
+/* K7 inc 31: load-time permute of the encoder_in weight (c_in = 1)
+ * from the normalized OIK layout [c_out][1][k] into the tap-major
+ * [k][c_out] layout h3_conv1d_cin1k7_f32 reads (the float4 weight
+ * loads run along c_out). Scalar, one thread per output element —
+ * this runs once per weight at load (448 floats at production). */
+kernel void h3_conv1d_pack_cin1_f32(
+    device const float *input [[buffer(0)]],
+    device float *output [[buffer(1)]],
+    constant conv_transpose1d_pack_args &args [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]) {
+    if (gid >= args.total) return;
+    const uint n = gid % args.c_out;
+    const uint t = gid / args.c_out;
+    output[gid] = input[(size_t)n * args.ksize + t];
+}
+
 /* K7 inc 29: native f32 conv1d for the audio VAE decoder's high-stage
  * residual convs — stage 5/6 (square c_in = c_out in {8, 16}, kernels
  * {3,7,11}, dilations {1,3,5}, stride 1). These were the last MPSGraph

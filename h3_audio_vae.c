@@ -56,6 +56,16 @@ typedef struct {
      * h3_gpu_conv1d_dense_f32 — the graph cannot read the packed
      * layout, so there is no graph fallback. */
     int dense;
+    /* K7 inc 31: the encoder's initial 1->64 conv (c_in == 1, k = 7,
+     * pad 3, dilation 1, stride 1) runs natively on the tap-major
+     * pair-interleave tile (weight packed [k][c_out] at normalize
+     * time; measured 1.08-1.31x vs the graph's warm JIT, parity
+     * exact). Mutually exclusive with `dense` (c_in == 1 fails the
+     * dense gate), so no graph fallback behind the packed weight —
+     * the entry's gates match this flag exactly and HOP_LENGTH = 800
+     * guarantees the length % 4 == 0 alignment on every production
+     * shape. */
+    int cin1k7;
 } audio_conv;
 
 typedef struct {
@@ -212,6 +222,13 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
     conv->dense = !transpose && kernel > 1 && caps.apple7 &&
         ((input_channels % 32) == 0 ||
          (input_channels == 16 && output_channels == 16 && stride == 1));
+    /* K7 inc 31: the encoder_in shape (c_in == 1, k = 7, pad 3, dil 1,
+     * stride 1) joins the native side on the cin1k7 tile — the gates
+     * match h3_gpu_conv1d_cin1k7_f32 exactly (padding == 3 baked in
+     * the kernel; c_out % 4 for the float4 stores). */
+    conv->cin1k7 = !transpose && input_channels == 1 && kernel == 7 &&
+        padding == 3 && dilation == 1 && stride == 1 && caps.apple7 &&
+        (output_channels % 4) == 0;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);
     if (!conv->vector) return 0;
@@ -288,6 +305,29 @@ static int normalize_conv(audio_context *audio, audio_conv *conv,
             audio->gpu, packed, conv->weight, conv->input_channels,
             conv->output_channels, conv->kernel), error, error_size,
             "audio_vae pack dense conv weight")) {
+            h3_gpu_tensor_free(packed);
+            return 0;
+        }
+        h3_gpu_tensor_free(conv->weight);
+        conv->weight = packed;
+    }
+    if (conv->cin1k7) {
+        /* K7 inc 31: permute the OIK weight [c_out][1][k] into the
+         * tap-major [k][c_out] layout the pair-interleave tile reads.
+         * Runs once per weight, at load (448 floats at production). */
+        size_t elements = (size_t)outer * inner;
+        h3_gpu_tensor *packed = h3_gpu_tensor_new(
+            audio->gpu, elements, H3_GPU_F32);
+        if (!packed) {
+            fail(error, error_size,
+                 "cannot allocate packed audio_vae weight: %s",
+                 h3_gpu_error(audio->gpu));
+            return 0;
+        }
+        if (!gpu_op(audio, h3_gpu_conv1d_pack_cin1_f32(
+            audio->gpu, packed, conv->weight, conv->output_channels,
+            conv->kernel), error, error_size,
+            "audio_vae pack encoder_in weight")) {
             h3_gpu_tensor_free(packed);
             return 0;
         }
@@ -622,10 +662,11 @@ static int run_conv(audio_context *audio, h3_gpu_tensor *output,
          * the graph at inc 30 on the tap-pair MMA tile (they take the
          * dense branch above; the scalar small-c tiles measured
          * 0.37-0.84x there and pinned at inc 29). The encoder's 1->64
-         * initial conv does not go through run_conv
-         * and stays on the graph on purpose (the thin c_in==1 kernel
-         * loses to the graph's warm JIT, 0.84-0.90x; pinned at inc 23,
-         * re-confirmed at the inc-28 revisit). */
+         * initial conv does not go through run_conv; at inc 31 it
+         * left the graph on the cin1k7 tap-major pair-interleave
+         * tile (1.08-1.31x vs the graph's warm JIT, parity exact —
+         * the thin c_in==1 kernel it replaces here pinned at inc 23
+         * and was re-confirmed at the inc-28 revisit). */
         ok = h3_gpu_conv1d_thin_f32(
             audio->gpu, output, input, conv->weight, conv->bias, STEREO,
             length, conv->input_channels, conv->output_channels,
@@ -912,15 +953,27 @@ static int encoder_initial(audio_context *audio, const float *pcm, int samples,
     if (!ok && error && error_size && !error[0])
         fail(error, error_size, "cannot allocate audio_vae encoder input: %s",
              h3_gpu_error(audio->gpu));
-    if (ok) ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
-                        "audio_vae encoder input begin") &&
-        normalize_conv(audio, &conv, error, error_size) &&
-        gpu_op(audio, h3_gpu_conv1d(
-            audio->gpu, hidden, input, conv.weight, conv.bias, STEREO, padded,
-            1, ENCODER_DIM, 7, 3, 1), error, error_size,
-            "audio_vae encoder input convolution") &&
-        gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
-               "audio_vae encoder input submit");
+    if (ok) {
+        /* K7 inc 31: the cin1k7 flag's gates match the entry's exactly
+         * (dense convention: the weight is packed tap-major and the
+         * graph cannot read that layout, so no fallback), and
+         * padded is a multiple of HOP_LENGTH = 800 — length % 4 == 0
+         * always holds on the production path. */
+        int conv_ok = conv.cin1k7
+            ? h3_gpu_conv1d_cin1k7_f32(
+                audio->gpu, hidden, input, conv.weight, conv.bias, STEREO,
+                padded, ENCODER_DIM, 3)
+            : h3_gpu_conv1d(
+                audio->gpu, hidden, input, conv.weight, conv.bias, STEREO,
+                padded, 1, ENCODER_DIM, 7, 3, 1);
+        ok = gpu_op(audio, h3_gpu_begin(audio->gpu), error, error_size,
+                    "audio_vae encoder input begin") &&
+            normalize_conv(audio, &conv, error, error_size) &&
+            gpu_op(audio, conv_ok, error, error_size,
+                   "audio_vae encoder input convolution") &&
+            gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
+                   "audio_vae encoder input submit");
+    }
     if (ok) {
         audio->hidden = hidden;
         audio->length = padded;

@@ -83,4 +83,10 @@ using namespace mpp::tensor_ops;
 // across the stage-5 iteration (ci-masked tile, tap-pair tile, the
 // TileM=512 exploration that hit the 448-thread register-file ceiling);
 // the shipped tap-pair m256/m128 bodies are unchanged since bust 18.
-#define H3_K1_THIN_RIPPED 18
+// K7 inc 31: cin1k7 encoder_in tile + tap-major pack kernel landed.
+// Busts 19-23 were the schedule experiments (tap-major tile, NOFMA
+// ablation, position-major, position-pair interleave); 24 is the final
+// body — new kernel name (the pack) in the library, the compiler
+// service serves stale libraries across processes even for fresh
+// names, so every distinct body gets a fresh bust value.
+#define H3_K1_THIN_RIPPED 24

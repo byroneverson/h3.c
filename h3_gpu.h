@@ -412,6 +412,33 @@ int h3_gpu_conv1d_thin_f32(
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t padding, uint32_t dilation);
 
+// K7 inc 31: native f32 conv1d specialized for encoder_in — c_in = 1,
+// kernel = 7, dilation 1, stride 1 (the audio VAE encoder's initial
+// 1->64 conv, pad 3 at production). The weight must be packed
+// tap-major [kernel][c_out] (the PyTorch OIK weight transposed once at
+// load; 448 floats at production) — the packed layout is what buys the
+// kernel's float4 weight loads. Gates: output_channels % 4 == 0,
+// length % 4 == 0 (16 B batch row-base alignment; production pads to
+// HOP_LENGTH = 800), length + 2*padding >= 7, c_out <= 256; anything
+// else declines so the caller falls back (h3_gpu_conv1d_thin_f32 keeps
+// the other c_in = 1 shapes on the OIK-read cin1 tile).
+int h3_gpu_conv1d_cin1k7_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t output_channels,
+                      uint32_t padding);
+
+// K7 inc 31: load-time permute of the encoder_in weight (c_in = 1,
+// normalized OIK [c_out][1][k]) into the tap-major [kernel][c_out]
+// layout h3_gpu_conv1d_cin1k7_f32 reads. f32; runs once per weight at
+// load (448 floats at production).
+int h3_gpu_conv1d_pack_cin1_f32(h3_gpu *gpu, h3_gpu_tensor *output,
+                                const h3_gpu_tensor *weight,
+                                uint32_t output_channels,
+                                uint32_t kernel);
+
 // K7 inc 28: native f32 dense conv1d at any stride (kernel > 1) — the
 // tap-outer MMA tile (inc-27) generalized to the audio VAE encoder's 5
 // strided downsamples. Same contract as h3_gpu_conv1d_dense_f32 except
