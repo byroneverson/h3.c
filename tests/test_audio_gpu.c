@@ -67,6 +67,33 @@ static void conv_reference(float *output, const float *input,
     }
 }
 
+/* K7 inc 28: strided forward conv1d reference (cross-correlation, same
+ * padding). Output length is the strided formula the native tile and the
+ * graph both use: (length + 2*padding - dilation*(kernel-1) - 1)/stride + 1.
+ * Weight is OIK [c_out][c_in][k], matching conv_reference. */
+static void conv_strided_reference(float *output, const float *input,
+                                   const float *weight, const float *bias,
+                                   int length, int input_channels,
+                                   int output_channels, int kernel, int stride,
+                                   int padding, int dilation) {
+    int output_length = (length + 2 * padding - dilation * (kernel - 1) - 1) /
+                        stride + 1;
+    for (int time = 0; time < output_length; time++) {
+        for (int out = 0; out < output_channels; out++) {
+            float sum = bias[out];
+            for (int k = 0; k < kernel; k++) {
+                int source = time * stride + k * dilation - padding;
+                if (source < 0 || source >= length) continue;
+                for (int in = 0; in < input_channels; in++) {
+                    sum += input[source * input_channels + in] *
+                           weight[(out * input_channels + in) * kernel + k];
+                }
+            }
+            output[time * output_channels + out] = sum;
+        }
+    }
+}
+
 static void transpose_reference(float *output, const float *input,
                                 const float *weight, const float *bias,
                                 int length, int input_channels,
@@ -333,6 +360,91 @@ int main(void) {
         free(dense_bias);
         free(dense_expected);
         free(dense_got);
+    }
+
+    /* K7 inc 28: strided dense conv1d regression (stride > 1, kernel > 1,
+     * c_in >= 32) — the encoder downsample surface. Exercises pack_gemm +
+     * dense_strided_f32 against the strided CPU reference. Shape mirrors
+     * down1 proportions small: batch=1, length=66, c_in=32, c_out=64,
+     * k=4, stride=2, pad=1, dil=1 -> output_length 33 (rows 33 >= 32).
+     * Weight OIK [c_out][c_in][k] packed to OKI [c_out][k][c_in] (the
+     * pack is stride-independent), then the strided kernel reads it. */
+    {
+        const int s_batch = 1, s_length = 66, s_cin = 32;
+        const int s_cout = 64, s_kernel = 4, s_stride = 2, s_pad = 1;
+        const int s_dil = 1;
+        const int s_out_length = (s_length + 2 * s_pad -
+                                  s_dil * (s_kernel - 1) - 1) / s_stride + 1;
+        const int s_in_count = s_batch * s_length * s_cin;
+        const int s_weight_count = s_cout * s_cin * s_kernel;
+        const int s_out_count = s_batch * s_out_length * s_cout;
+
+        float *s_input = calloc(s_in_count, sizeof(float));
+        for (int i = 0; i < s_in_count; i++)
+            s_input[i] = (float)((i * 13) % 101 - 50) / 100.0f;
+
+        float *s_weight_oik = calloc(s_weight_count, sizeof(float));
+        for (int n = 0; n < s_cout; n++)
+            for (int c = 0; c < s_cin; c++)
+                for (int k = 0; k < s_kernel; k++)
+                    s_weight_oik[(n * s_cin + c) * s_kernel + k] =
+                        (float)((n * 17 + c * 7 + k * 3) % 101 - 50) / 200.0f;
+
+        float *s_bias = calloc(s_cout, sizeof(float));
+        for (int n = 0; n < s_cout; n++)
+            s_bias[n] = (float)((n * 5) % 11 - 5) / 50.0f;
+
+        float *s_expected = calloc(s_out_count, sizeof(float));
+        conv_strided_reference(s_expected, s_input, s_weight_oik, s_bias,
+                               s_length, s_cin, s_cout, s_kernel, s_stride,
+                               s_pad, s_dil);
+
+        h3_gpu_tensor *s_input_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, s_input, s_in_count,
+                                      H3_GPU_F32));
+        h3_gpu_tensor *s_weight_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, s_weight_oik,
+                                      s_weight_count, H3_GPU_F32));
+        h3_gpu_tensor *s_bias_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, s_bias, s_cout, H3_GPU_F32));
+        h3_gpu_tensor *s_output = own(
+            &test, h3_gpu_tensor_new(test.gpu, s_out_count, H3_GPU_F32));
+        h3_gpu_tensor *s_weight_packed = own(
+            &test, h3_gpu_tensor_new(test.gpu, s_weight_count, H3_GPU_F32));
+
+        gpu_ok(&test, h3_gpu_begin(test.gpu), "begin strided");
+        gpu_ok(&test,
+               h3_gpu_conv1d_pack_gemm_f32(test.gpu, s_weight_packed,
+                                           s_weight_gpu, s_cin, s_cout,
+                                           s_kernel),
+               "conv1d pack gemm weight (strided)");
+        gpu_ok(&test,
+               h3_gpu_conv1d_dense_strided_f32(
+                   test.gpu, s_output, s_input_gpu, s_weight_packed,
+                   s_bias_gpu, s_batch, s_length, s_cin, s_cout, s_kernel,
+                   s_stride, s_pad, s_dil),
+               "conv1d dense strided f32");
+        gpu_ok(&test, h3_gpu_submit(test.gpu), "submit strided");
+
+        float *s_got = calloc(s_out_count, sizeof(float));
+        if (!s_got || !h3_gpu_tensor_read(s_output, s_got, s_out_count))
+            die("conv1d strided readback");
+        for (int i = 0; i < s_out_count; i++) {
+            float diff = fabsf(s_got[i] - s_expected[i]);
+            if (diff > 2e-5f) {
+                fprintf(stderr,
+                        "FAIL tests/test_audio_gpu.c: conv1d strided: index %d "
+                        "expected %.6f got %.6f (diff %.6e)\n",
+                        i, s_expected[i], s_got[i], diff);
+                exit(1);
+            }
+        }
+
+        free(s_input);
+        free(s_weight_oik);
+        free(s_bias);
+        free(s_expected);
+        free(s_got);
     }
 
     h3_gpu_stats stats;

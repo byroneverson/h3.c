@@ -312,6 +312,7 @@ struct conv1d_dense_args {
     uint c_in;
     uint c_out;
     uint ksize;
+    uint stride;
     uint padding;
     uint dilation;
     uint has_bias;
@@ -381,7 +382,12 @@ inline void h3_conv1d_tile_tapouter_f32(device const float *input,
             if (m >= M) m = M - 1;
             pos[j][e] = m % args.out_length;
             row_base[j][e] = (m / args.out_length) * args.length * c_in;
-            pos_pad[j][e] = (int)pos[j][e] - (int)args.padding;
+            // Input position of this output row at tap 0: stride scales
+            // the output position to the input axis (stride 1 is the
+            // identity). Tap-invariant — the tap loop below only adds
+            // t*dilation, so the hot loop is stride-agnostic.
+            pos_pad[j][e] = (int)pos[j][e] * (int)args.stride -
+                            (int)args.padding;
         }
 
     // Tap-invariant weight row bases ([c_out][tap][ci] pack). N tail:

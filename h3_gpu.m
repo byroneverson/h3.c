@@ -1646,7 +1646,7 @@ typedef struct {
         dilation, has_bias, total;
 } conv1d_direct_args;
 typedef struct {
-    uint32_t batch, length, out_length, c_in, c_out, ksize, padding,
+    uint32_t batch, length, out_length, c_in, c_out, ksize, stride, padding,
         dilation, has_bias;
 } conv1d_dense_args;
 typedef struct { uint32_t c_in, ksize, total; } conv1d_pack_gemm_args;
@@ -4376,34 +4376,38 @@ int h3_gpu_conv1d_thin_f32(
         });
 }
 
-// K7 inc 27: native f32 dense conv1d (stride 1, kernel > 1) — the
-// audio VAE residual / encoder-dilated surface. The weight must be
-// packed [c_out][kernel][c_in] by h3_gpu_conv1d_pack_gemm_f32 (the
-// caller permutes once at load). Routes to the tap-outer MMA tile:
-// m256n32 for c_out <= 32 (the n64 tile wastes >=75% of the MMA work
-// there), m128n64 otherwise (fills N exactly at 64, fewer B re-stream
-// passes above). Declines families below 7, c_in % 32 != 0, and
-// rows < 32 (dispatch-bound tiny shapes) so the caller falls back to
-// the graph.
-int h3_gpu_conv1d_dense_f32(
+// K7 inc 28: native f32 dense conv1d at any stride (kernel > 1) — the
+// tap-outer MMA tile generalized from inc-27's stride-1 surface to the
+// audio VAE encoder's 5 strided downsamples. The weight must be packed
+// [c_out][kernel][c_in] by h3_gpu_conv1d_pack_gemm_f32 (the caller
+// permutes once at load; the pack is stride-independent). Routes to the
+// tap-outer MMA tile: m256n32 for c_out <= 32 (the n64 tile wastes
+// >=75% of the MMA work there), m128n64 otherwise (fills N exactly at
+// 64, fewer B re-stream passes above). Declines families below 7,
+// c_in % 32 != 0, and rows < 32 (dispatch-bound tiny shapes) so the
+// caller falls back to the graph.
+int h3_gpu_conv1d_dense_strided_f32(
                       h3_gpu *opaque, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
                       const h3_gpu_tensor *weight,
                       const h3_gpu_tensor *bias, uint32_t batch,
                       uint32_t length, uint32_t input_channels,
                       uint32_t output_channels, uint32_t kernel,
-                      uint32_t padding, uint32_t dilation) {
+                      uint32_t stride, uint32_t padding,
+                      uint32_t dilation) {
     H3GPU *gpu = GPU(opaque);
     if (!batch || !length || !input_channels || !output_channels ||
-        !kernel || !dilation ||
+        !kernel || !stride || !dilation ||
         (uint64_t)length + 2 * (uint64_t)padding <
             (uint64_t)dilation * (kernel - 1) + 1 ||
         (input_channels % 32))
         return 0;
     if (!gpu.caps.apple7) return 0;
-    uint32_t output_length = (uint32_t)((uint64_t)length +
-                                        2 * (uint64_t)padding -
-                                        (uint64_t)dilation * (kernel - 1));
+    uint32_t output_length = (uint32_t)(((uint64_t)length +
+                                         2 * (uint64_t)padding -
+                                         (uint64_t)dilation * (kernel - 1) -
+                                         1) /
+                                        stride + 1);
     const uint64_t rows = (uint64_t)batch * output_length;
     if (rows < 32) return 0;
     // The kernel's gather/store bases are uint (the 64-bit path cost
@@ -4446,7 +4450,7 @@ int h3_gpu_conv1d_dense_f32(
     const uint32_t threads = 32 * rowgroups * sgn;
     conv1d_dense_args args = {
         batch, length, output_length, input_channels, output_channels,
-        kernel, padding, dilation, bias ? 1u : 0u
+        kernel, stride, padding, dilation, bias ? 1u : 0u
     };
     const h3_gpu_tensor *bias_tensor = bias ? bias : output;
     return h3_gpu_dispatch_threadgroups(gpu, tile,
@@ -4460,6 +4464,21 @@ int h3_gpu_conv1d_dense_f32(
             [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
             [encoder setBytes:&args length:sizeof(args) atIndex:4];
         });
+}
+
+// K7 inc 27: stride-1 dense conv1d — the strided kernel above with
+// stride fixed to 1 (the audio VAE residual / encoder-dilated surface).
+int h3_gpu_conv1d_dense_f32(
+                      h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t padding, uint32_t dilation) {
+    return h3_gpu_conv1d_dense_strided_f32(
+        opaque, output, input, weight, bias, batch, length,
+        input_channels, output_channels, kernel, 1, padding, dilation);
 }
 
 // K7 inc 27: load-time permute of a Conv1d weight from the PyTorch OIK
