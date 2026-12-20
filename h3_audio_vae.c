@@ -190,14 +190,19 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
      * newer families run the same native conv kernels as apple7. */
     conv->native = transpose && caps.apple7 &&
         (input_channels % 4) == 0 && (output_channels % 8) == 0;
-    /* K7 inc 27: stride-1 dense convs (kernel > 1 — the k=1 pointwise
-     * convs ride h3_gpu_linear; strided downsamples stay on the graph
-     * until their own route lands) whose c_in is a clean multiple of
-     * 32 run natively on the tap-outer MMA tile. The static gate here
-     * matches h3_gpu_conv1d_dense_f32's; the dispatch-only runtime
-     * gates (rows >= 32, element counts < UINT32_MAX) are far from
-     * binding on every production audio shape. */
-    conv->dense = !transpose && stride == 1 && kernel > 1 &&
+    /* K7 inc 27/28: dense convs (kernel > 1 — the k=1 pointwise convs
+     * ride h3_gpu_linear) whose c_in is a clean multiple of 32 run
+     * natively on the tap-outer MMA tile. Inc 27 was stride-1 only;
+     * inc 28 generalizes the tile to any stride (measured 0.98x vs the
+     * graph across the 5 downsamples, parity), so the strided
+     * downsamples join — dispatched via encoder_downsample ->
+     * h3_gpu_conv1d_dense_strided_f32. The stride-1 dispatchers
+     * (run_stride1_conv1d / run_conv) still assume stride == 1; the
+     * downsamples are the only stride > 1 site and never route through
+     * them. The static gate here matches the dense entry's; the
+     * dispatch-only runtime gates (rows >= 32, element counts <
+     * UINT32_MAX) are far from binding on every production audio shape. */
+    conv->dense = !transpose && kernel > 1 &&
         (input_channels % 32) == 0 && caps.apple7;
     snprintf(name, sizeof(name), "%s.weight_v", prefix);
     conv->vector = load(audio, name, error, error_size);
@@ -1022,9 +1027,24 @@ static int encoder_downsample(audio_context *audio, int stage,
             audio->gpu, activated, audio->hidden, alpha, STEREO,
             audio->length, channels), error, error_size,
             "audio_vae encoder downsample snake1d") &&
-        gpu_op(audio, h3_gpu_conv1d_stride(
-            audio->gpu, down, activated, conv.weight, conv.bias, STEREO,
-            audio->length, channels, channels * 2, kernel, stride, padding, 1),
+        /* K7 inc 28: the strided downsamples ride the native strided
+         * tap-outer MMA tile when the conv is dense-eligible (weight
+         * packed [c_out][k][c_in] by normalize_conv); otherwise the
+         * graph reads the unpacked PyTorch weight. The two legs are
+         * mutually exclusive on conv.dense, so each reads the layout
+         * normalize_conv produced. Measured 0.98x aggregate vs the
+         * graph (parity, inc-27 precedent); the dense tile's static
+         * gates match the dense flag, so the graph leg is a defensive
+         * fallback only. */
+        gpu_op(audio, conv.dense
+            ? h3_gpu_conv1d_dense_strided_f32(
+                audio->gpu, down, activated, conv.weight, conv.bias, STEREO,
+                audio->length, channels, channels * 2, kernel, stride,
+                padding, 1)
+            : h3_gpu_conv1d_stride(
+                audio->gpu, down, activated, conv.weight, conv.bias, STEREO,
+                audio->length, channels, channels * 2, kernel, stride,
+                padding, 1),
             error, error_size, "audio_vae encoder downsample conv") &&
         gpu_op(audio, h3_gpu_submit(audio->gpu), error, error_size,
                "audio_vae encoder downsample submit");

@@ -412,13 +412,31 @@ int h3_gpu_conv1d_thin_f32(
                       uint32_t output_channels, uint32_t kernel,
                       uint32_t padding, uint32_t dilation);
 
+// K7 inc 28: native f32 dense conv1d at any stride (kernel > 1) — the
+// tap-outer MMA tile (inc-27) generalized to the audio VAE encoder's 5
+// strided downsamples. Same contract as h3_gpu_conv1d_dense_f32 except
+// the output length is the strided formula
+// (length + 2*padding - dilation*(kernel-1) - 1) / stride + 1; the
+// weight pack and input_channels % 32 == 0 requirement are unchanged
+// (the pack is stride-independent). Families below 7 and rows < 32
+// decline so the caller falls back to the graph.
+int h3_gpu_conv1d_dense_strided_f32(
+                      h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t length, uint32_t input_channels,
+                      uint32_t output_channels, uint32_t kernel,
+                      uint32_t stride, uint32_t padding,
+                      uint32_t dilation);
+
 // K7 inc 27: native f32 dense conv1d (stride 1, kernel > 1) — the
 // audio VAE's residual / encoder-dilated surface. Same contract as
 // h3_gpu_conv1d (output length length + 2*padding - dilation*(kernel-1),
 // cross-correlation taps, bias optional), except the weight must be
 // packed [c_out][kernel][c_in] (the PyTorch OIK weight permuted once at
 // load by h3_gpu_conv1d_pack_gemm_f32) and input_channels % 32 == 0.
-// Families outside 7-9 and rows < 32 decline so the caller falls back.
+// Since inc 28 this is h3_gpu_conv1d_dense_strided_f32 with stride 1.
 // Measured 0.93x aggregate vs MPSGraph across the 19 production shapes
 // (6.3-7.0 TF; the graph rides the f32 linear ceiling ~7.1 TF, so this
 // is parity — see docs/kernel-rewrite-plan.md §7 incs 25-27).
