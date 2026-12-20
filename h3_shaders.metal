@@ -77,4 +77,7 @@ using namespace mpp::tensor_ops;
 // K1 research: unroll-2 cache-bust 3
 // K7 inc 27: dense conv1d tap-outer kernels landed (cache-bust 4).
 // K7 caps: family ceilings removed from the MMA/conv guards (cache-bust 5).
-#define H3_K1_THIN_RIPPED 10
+// K7 inc 29: conv1d small-c tiles landed (cache-bust 6); TM=2 position
+// blocking rework (cache-bust 7 — same-function body change, stale
+// MTLCompilerService entries must not survive).
+#define H3_K1_THIN_RIPPED 12
