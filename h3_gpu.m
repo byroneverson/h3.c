@@ -4400,8 +4400,7 @@ int h3_gpu_conv1d_dense_f32(
             (uint64_t)dilation * (kernel - 1) + 1 ||
         (input_channels % 32))
         return 0;
-    const int family = gpu.gpuFamily;
-    if (family < 7 || family > 9) return 0;
+    if (!gpu.caps.apple7) return 0;
     uint32_t output_length = (uint32_t)((uint64_t)length +
                                         2 * (uint64_t)padding -
                                         (uint64_t)dilation * (kernel - 1));
