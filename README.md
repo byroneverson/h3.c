@@ -172,7 +172,7 @@ If you are migrating from the old flag-based CLI, the mapping is:
 | `--preview-frames N` / `--preview-mode M` | `"preview-frames"` / `"preview-mode"` |
 | `--use-text-encoder S` | `"text-enc-size": "32b"/"8b"/"4b"` |
 | `--use-f16-dit` | `"use-f16-dit": true` |
-| `--token-reduction`, `--ssd-streaming`, `--use-int8-row-fc2`, `--use-reference-rope`, all `--use-slower-*` | same-named boolean keys |
+| `--token-reduction`, `--ssd-streaming`, `--use-int8-row-fc2`, `--use-reference-rope` | same-named boolean keys |
 | `--lup-enabled/--lup-scale/--lup-steps` | `"lup-enabled"` / `"lup-scale"` / `"lup-steps"` (plus `"lup-denoise"`, `"lup-shift"`, `"lup-start-offset"`) |
 | `--profile` / `--info` | `"profile": true` / `"info": true` |
 
@@ -1001,72 +1001,72 @@ Q/K/V tiles directly in head-major attention layout before the existing Q/K
 normalization and RoPE kernel. In a fixed 50-layer, 19-transition 512x512
 render this reduced denoising again, from 25.80 to 19.32 seconds. Sampled
 beginning, middle, and final frames remained a coherent detailed fox walking
-through snow; quantized attention can change framing and fine detail. Use
-`"use-slower-bf16-qkv": true` for the close-reference BF16 projection. Normal int8
+through snow; quantized attention can change framing and fine detail. Set
+`"use-int8-qkv": false` for the close-reference BF16 projection. Normal int8
 loading releases the redundant BF16 QKV weights after quantization.
 
 The following attention-output projection is int8 as well on the default M5
 path. Crossed same-model tests improve a complete forward by another 4.5-5.5%
 at 512 and 864. A decoded fox render remained clean and closely matched the
 int8-QKV-only composition; its thermally hot denoise measured 19.18 seconds.
-Use `"use-slower-bf16-attention-output": true` to retain that projection in BF16.
+Set `"use-int8-attention-out": false` to retain that projection in BF16.
 
 On that int8 path, SDPA now leaves its result in native
 `[head,row,dimension]` order. A specialized 256-thread kernel gathers and
 quantizes each H3 row directly into the projection's row-major int8 buffer,
 eliminating the intervening full-width BF16 transpose without changing any
 output byte. Thermally controlled crossed runs improve complete 512 and 864
-forwards by roughly 0.2-1.2%. Use
-`"use-slower-row-major-attention-output": true` to restore the explicit BF16
+forwards by roughly 0.2-1.2%. Set
+`"use-int8-head-major-attention-out": false` to restore the explicit BF16
 row-major SDPA output and ordinary quantizer.
 
 The M5 path also folds QKV and MLP activation quantization into the preceding
 gated AdaLN kernel. This removes 99 standalone quantizer dispatches per
 50-layer forward while preserving the previous output bytes, improving crossed
-512/864 measurements by about 0.3-0.6%. Use
-`"use-slower-unfused-int8-inputs": true` to restore the standalone quantizers.
+512/864 measurements by about 0.3-0.6%. Set
+`"use-int8-fused-inputs": false` to restore the standalone quantizers.
 
 The fused gated-AdaLN path loads its full 5,376-wide H3 rows as BF16x4 vectors
 and writes int8x4. It stages the rounded values locally before computing the
 original per-thread RMS sequence, so the reduction tree and every output byte
 remain unchanged. Crossed measurements save roughly another 0.1-0.5%. The
-existing `"use-slower-unfused-int8-inputs": true` option retains the portable scalar
+existing `"use-int8-fused-inputs": false` option retains the portable scalar
 and standalone-quantizer fallback.
 
 Q/K RMS normalization and RoPE are performed inside the int8 QKV projection
 tile as well. The fused epilogue is byte-identical and improves complete
 forwards by 2.1-3.2% at 512 and 1.0-1.8% at 864 in crossed M5 measurements.
-Use `"use-slower-unfused-qkv-rope": true` to restore the separate Q/K kernel.
+Set `"use-int8-fused-qkv-rope": false` to restore the separate Q/K kernel.
 
 That epilogue processes four adjacent Q/K dimensions per work item with
 BF16x4 loads and stores. The per-element arithmetic and BF16 rounding order are
 unchanged, while crossed cool-state measurements improve complete forwards by
 about 0.4-1.0% at both 512 and 864. The same
-`"use-slower-unfused-qkv-rope": true` option restores the scalar standalone path.
+`"use-int8-fused-qkv-rope": false` option restores the scalar standalone path.
 
 At up to 2,048 rows, the exact RMS loop uses BF16x4 loads followed by four
 explicit ordered FMAs. This preserves every output bit and improves 512-class
 forwards by another 0.5-0.6%; larger shapes retain scalar loads because the two
-forms tie there. Use `"use-slower-scalar-qkv-rms": true` to force scalar loads.
+forms tie there. Set `"use-int8-vector-qkv-rms": false` to force scalar loads.
 
 The int8 attention-output projection caches its 128 row and column scales in
 1 KiB of threadgroup memory instead of rereading them for every cooperative
 fragment element. Above 2,048 rows the fused QKV kernel uses the same idea and
 then recycles that storage for inverse RMS values; smaller QKV shapes retain
 direct loads because the two forms tie there. Both are byte-identical and
-improve complete forwards by about 0.2-0.7% where selected. Use
-`"use-slower-uncached-int8-scales": true` to restore direct device-scale loads.
+improve complete forwards by about 0.2-0.7% where selected. Set
+`"use-int8-cached-scales": false` to restore direct device-scale loads.
 
 For sequences of at most 2,048 rows, the H3 attention-output projection also
 compiles its 7,168-by-5,376 shape into the TensorOps kernel. The result remains
 byte-identical while saving about 0.2-0.8% in crossed complete 512-forward
 measurements. Larger sequences retain the dynamic-shape kernel because the
-specialization regresses there. `"use-slower-uncached-int8-scales": true` restores
+specialization regresses there. `"use-int8-cached-scales": false` restores
 the general dynamic, direct-scale-load implementation.
 
 FC1 also uses an H3-specialized, compile-time 5,376-wide TensorOps loop. It is
 byte-identical to the generic loop and saves about 0.1-0.4% in crossed complete
-forwards. Use `"use-slower-dynamic-fc1-k": true` to restore the runtime-bound loop.
+forwards. Set `"use-int8-fc1-known-k": false` to restore the runtime-bound loop.
 
 ```json
 {
@@ -1081,7 +1081,7 @@ forwards. Use `"use-slower-dynamic-fc1-k": true` to restore the runtime-bound lo
 }
 ```
 
-Use `"use-slower-bf16-mlp": true` to force the portable close-reference MPS/BF16 MLP
+Set `"use-int8-mlp": false` to force the portable close-reference MPS/BF16 MLP
 path for numerical comparison. Older Metal hardware selects that path
 automatically when the required native TensorOps kernels are unavailable.
 For FC2 activation quantization, sequences of at most 2,048 rows use an exact
@@ -1089,7 +1089,7 @@ For FC2 activation quantization, sequences of at most 2,048 rows use an exact
 computing the group maximum, avoiding a second device-memory read when it emits
 the int8 values; crossed M5 measurements improved complete 512 forwards by
 about 0.2-0.8% without changing any output byte. Larger sequences retain the
-measured 256-thread kernel. `"use-slower-grouped-quantizer": true` forces the latter
+measured 256-thread kernel. `"use-int8-128t-quantizer": false` forces the latter
 at every size for A/B comparison.
 
 The native baseline targets the original `FL2VA/` and `Ref2VA/` checkpoint

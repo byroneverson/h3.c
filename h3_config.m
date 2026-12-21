@@ -92,18 +92,9 @@ h3_config *h3_config_load(const char *filepath) {
             @"dev-conv3d-mma-tile", @"dev-token-reduction-scale", @"dev-int8-activation-clip",
             @"dev-token-reduction-blocks", @"dev-token-reduction-early", @"dev-dit-layer-policy",
             @"dev-flash-bf16-mode", @"dev-flash-f16-mode", @"dev-int8-mlp-stage",
-            @"dev-int8-group-quant-128-cache", @"dev-reuse-mps-command", @"dev-veda-mpp",
+            @"dev-int8-group-quant-128-cache", @"dev-veda-mpp",
             @"dev-ffmpeg", @"dev-ffprobe",
 
-            // Deprecated inverted aliases of the use-int8-* keys above;
-            // honored when the new key is absent (see the parse block).
-            @"use-slower-bf16-mlp", @"use-slower-bf16-qkv",
-            @"use-slower-bf16-attention-output",
-            @"use-slower-unfused-int8-inputs",
-            @"use-slower-uncached-int8-scales", @"use-slower-dynamic-fc1-k",
-            @"use-slower-grouped-quantizer",
-            @"use-slower-row-major-attention-output",
-            @"use-slower-unfused-qkv-rope", @"use-slower-scalar-qkv-rms",
             @"profile", @"info", nil];
 
         for (NSString *key in dict.allKeys) {
@@ -139,25 +130,6 @@ h3_config *h3_config_load(const char *filepath) {
             if (dict[keyStr]) { \
                 if (!h3_validate_type(dict[keyStr], [NSNumber class], keyStr)) hasError = YES; \
                 else targetField = [dict[keyStr] boolValue]; \
-            }
-
-        /* Deprecated inverted aliases: the old use-slower-* int8 keys were
-         * replaced by use-int8-* keys with the logic reversed (the new keys
-         * default true: use the int8 route wherever the hardware allows,
-         * apple10). An old key is honored only when its new counterpart is
-         * absent; a warning is printed when the old value was true, since
-         * that now inverts the route to its slower variant. */
-        #define PARSE_DEPRECATED_BOOL_ALIAS(oldKey, newKey, targetField) \
-            if (dict[oldKey]) { \
-                if (!h3_validate_type(dict[oldKey], [NSNumber class], oldKey)) hasError = YES; \
-                else { \
-                    BOOL oldValue = [dict[oldKey] boolValue]; \
-                    if (!dict[newKey]) targetField = !oldValue; \
-                    if (oldValue) \
-                        fprintf(stderr, "Config Warning: '%s' is deprecated; " \
-                                "use '%s' instead (int8 routes now default on).\n", \
-                                [oldKey UTF8String], [newKey UTF8String]); \
-                } \
             }
 
         PARSE_INT(@"width", config->width);
@@ -488,19 +460,9 @@ h3_config *h3_config_load(const char *filepath) {
                 hasError = YES;
             }
         }
-        // int8 route tuning: new use-int8-* keys are canonical (default
-        // true); the old use-slower-* keys survive as deprecated inverted
-        // aliases so existing config files and studio keep working.
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-bf16-mlp", @"use-int8-mlp", config->use_int8_mlp);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-bf16-qkv", @"use-int8-qkv", config->use_int8_qkv);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-bf16-attention-output", @"use-int8-attention-out", config->use_int8_attention_out);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-unfused-int8-inputs", @"use-int8-fused-inputs", config->use_int8_fused_inputs);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-uncached-int8-scales", @"use-int8-cached-scales", config->use_int8_cached_scales);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-dynamic-fc1-k", @"use-int8-fc1-known-k", config->use_int8_fc1_known_k);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-grouped-quantizer", @"use-int8-128t-quantizer", config->use_int8_128t_quantizer);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-row-major-attention-output", @"use-int8-head-major-attention-out", config->use_int8_head_major_attention_out);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-unfused-qkv-rope", @"use-int8-fused-qkv-rope", config->use_int8_fused_qkv_rope);
-        PARSE_DEPRECATED_BOOL_ALIAS(@"use-slower-scalar-qkv-rms", @"use-int8-vector-qkv-rms", config->use_int8_vector_qkv_rms);
+        // int8 route tuning: the use-int8-* keys are canonical (default
+        // true); the old use-slower-* inverted aliases are retired —
+        // an old key now hits the unknown-key warning below.
 
         // --- Development flags (dev-*): the env-to-config phase 3
         // conversion. All default to the old env-unset behavior.
@@ -593,7 +555,6 @@ h3_config *h3_config_load(const char *filepath) {
         #undef PARSE_INT
         #undef PARSE_FLOAT
         #undef PARSE_BOOL
-        #undef PARSE_DEPRECATED_BOOL_ALIAS
 
         if (hasError) {
             fprintf(stderr, "Error: Configuration validation failed.\n");
