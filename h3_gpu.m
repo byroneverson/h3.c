@@ -868,6 +868,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_conv1d_tappair_m256n16_f32"];
             [names addObject:@"h3_conv1d_tappair_m128n16_f32"];
             [names addObject:@"h3_conv1d_tapouter_m256n16_masked_f32"];
+            // K7 n8 research: quad-tap tile for the stage-6 c_in = c_out
+            // = 8 residual surface (zero-padded OKI weight pack,
+            // ksize_pad taps); the A/B against the scalar c8 tile
+            // decides whether stage 6 routes here.
+            [names addObject:@"h3_conv1d_tappair_n8_m256_f32"];
         }
         if (gpu.caps.apple7) {
             // K7 increment 4: register-MMA flash attention for the DiT
@@ -1580,9 +1585,9 @@ typedef struct {
 } conv1d_direct_args;
 typedef struct {
     uint32_t batch, length, out_length, c_in, c_out, ksize, stride, padding,
-        dilation, has_bias;
+        dilation, has_bias, ksize_pad;
 } conv1d_dense_args;
-typedef struct { uint32_t c_in, ksize, total; } conv1d_pack_gemm_args;
+typedef struct { uint32_t c_in, ksize, ksize_pad, total; } conv1d_pack_gemm_args;
 typedef struct { uint32_t elements; float minimum, maximum; } clip_args;
 typedef struct {
     uint32_t batch, depth, height, width, channels, depth_front;
@@ -4089,7 +4094,12 @@ int h3_gpu_conv1d_dense_strided_f32(
      * layout, lane split at fm 4); the gate admits c_in = 16 only. */
     const int masked_ci = input_channels == 16 && output_channels == 16 &&
                           stride == 1;
-    if (input_channels % 32 && !masked_ci)
+    // K7 n8 research: the stage-6 c_in = c_out = 8 stride-1 residuals
+    // join on the quad-tap n8 tile; the weight pack is zero-padded to
+    // align4(kernel) taps and the tile loops ksize_pad in quads.
+    const int c8_ci = input_channels == 8 && output_channels == 8 &&
+                      stride == 1;
+    if (input_channels % 32 && !masked_ci && !c8_ci)
         return 0;
     if (!gpu.caps.apple7) return 0;
     uint32_t output_length = (uint32_t)(((uint64_t)length +
@@ -4106,7 +4116,10 @@ int h3_gpu_conv1d_dense_strided_f32(
         rows * output_channels >= UINT32_MAX)
         return 0;
     size_t input_count = (size_t)batch * length * input_channels;
-    size_t weight_count = (size_t)input_channels * output_channels * kernel;
+    // K7 n8 research: the c8 tile reads a zero-padded pack (align4
+    // taps), so its weight contract is the padded element count.
+    size_t weight_count = (size_t)input_channels * output_channels *
+                          (c8_ci ? ((kernel + 3) & ~3u) : kernel);
     size_t output_count = (size_t)batch * output_length * output_channels;
     if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_F32,
                               @"conv1d dense input") ||
@@ -4128,6 +4141,15 @@ int h3_gpu_conv1d_dense_strided_f32(
         tile_name = "h3_conv1d_tappair_m256n16_f32";
         tile_m = 256; tile_n = 16;
         grid = MTLSizeMake((output_length + tile_m - 1) / tile_m, batch, 1);
+    } else if (c8_ci) {
+        /* K7 n8 research: quad-tap n8 tile — the stage-6 c_in = c_out
+         * = 8 residuals. Same 3D grid shape; N = 8 fills the single
+         * FN = 1 column band exactly. The weight pack is zero-padded
+         * to align4(kernel) taps (ksize_pad). See
+         * h3_conv1d_tile_tappair_n8_f32. */
+        tile_name = "h3_conv1d_tappair_n8_m256_f32";
+        tile_m = 256; tile_n = 8;
+        grid = MTLSizeMake((output_length + tile_m - 1) / tile_m, batch, 1);
     } else if (output_channels <= 32) {
         tile_name = "h3_conv1d_tapouter_m256n32_f32";
         tile_m = 256; tile_n = 32;
@@ -4144,12 +4166,14 @@ int h3_gpu_conv1d_dense_strided_f32(
     if (!pipeline) return 0;
     // Threadgroup size = 32 * rowgroups * SGN, mirroring the shader's
     // simdgroup decomposition: FM = TileM<32 ? TileM/8 : 4, rowgroups =
-    // TileM/(FM*8), FN = TileN >= 32 ? 4 : 2 (the inc-30 c16 tiles),
+    // TileM/(FM*8), FN = TileN >= 32 ? 4 : (TileN >= 16 ? 2 : 1) (the
+    // inc-30 c16 tiles run FN = 2; the n8 research tile FN = 1),
     // SGN = TileN/(FN*8). The tap-outer tiles land on 256 threads (8
-    // simdgroups); the tap-pair m256 on 256, its m128 variant on 128.
+    // simdgroups); the tap-pair m256 on 256, its m128 variant on 128;
+    // the n8 m256 on 256 (one FN = 1 column band, SGN = 1).
     const uint32_t fm = tile_m < 32 ? tile_m / 8 : 4;
     const uint32_t rowgroups = tile_m / (fm * 8);
-    const uint32_t fn = tile_n >= 32 ? 4 : 2;
+    const uint32_t fn = tile_n >= 32 ? 4 : (tile_n >= 16 ? 2 : 1);
     const uint32_t sgn = tile_n / (fn * 8);
     const uint32_t threads = 32 * rowgroups * sgn;
     // The dispatch is only valid up to the pipeline's threadgroup cap
@@ -4159,7 +4183,8 @@ int h3_gpu_conv1d_dense_strided_f32(
     if (pipeline.maxTotalThreadsPerThreadgroup < threads) return 0;
     conv1d_dense_args args = {
         batch, length, output_length, input_channels, output_channels,
-        kernel, stride, padding, dilation, bias ? 1u : 0u
+        kernel, stride, padding, dilation, bias ? 1u : 0u,
+        c8_ci ? ((kernel + 3) & ~3u) : kernel
     };
     const h3_gpu_tensor *bias_tensor = bias ? bias : output;
     return h3_gpu_dispatch_threadgroups(gpu, tile, grid,
@@ -4197,19 +4222,24 @@ int h3_gpu_conv1d_pack_gemm_f32(h3_gpu *opaque, h3_gpu_tensor *output,
                                 const h3_gpu_tensor *weight,
                                 uint32_t input_channels,
                                 uint32_t output_channels,
-                                uint32_t kernel) {
+                                uint32_t kernel, uint32_t ksize_pad) {
     H3GPU *gpu = GPU(opaque);
     if (!input_channels || !output_channels || !kernel) return 0;
-    size_t count = (size_t)input_channels * output_channels * kernel;
-    if (count > UINT32_MAX) return 0;
-    if (!h3_gpu_require_dtype(gpu, weight, count, H3_GPU_F32,
+    if (ksize_pad < kernel) return 0;
+    /* K7 n8 route: the source OIK weight carries `kernel` taps; the
+     * packed output carries ksize_pad (align4 of kernel for the c8 n8
+     * tile, else kernel — no padding, byte-for-byte the old pack). */
+    size_t weight_count = (size_t)input_channels * output_channels * kernel;
+    size_t packed_count = (size_t)input_channels * output_channels * ksize_pad;
+    if (packed_count > UINT32_MAX) return 0;
+    if (!h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_F32,
                               @"conv1d pack gemm weight") ||
-        !h3_gpu_require_dtype(gpu, output, count, H3_GPU_F32,
+        !h3_gpu_require_dtype(gpu, output, packed_count, H3_GPU_F32,
                               @"conv1d pack gemm output"))
         return 0;
-    conv1d_pack_gemm_args args = {input_channels, kernel,
-                                  (uint32_t)count};
-    uint32_t group_count = (uint32_t)((count + 255) / 256);
+    conv1d_pack_gemm_args args = {input_channels, kernel, ksize_pad,
+                                  (uint32_t)packed_count};
+    uint32_t group_count = (uint32_t)((packed_count + 255) / 256);
     return h3_gpu_dispatch_threadgroups(gpu,
         @"h3_conv1d_pack_gemm_f32",
         MTLSizeMake(group_count, 1, 1), MTLSizeMake(256, 1, 1),

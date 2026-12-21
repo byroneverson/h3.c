@@ -443,12 +443,15 @@ int h3_gpu_conv1d_dense_f32(
 // K7 inc 27: load-time permute of a Conv1d weight from the PyTorch OIK
 // layout [c_out][c_in][k] into the GEMM B-operand layout
 // [c_out][k][c_in] (ci fastest) that h3_gpu_conv1d_dense_f32 reads.
+// K7 n8 route: ksize_pad > kernel zero-pads the pack to align4(kernel)
+// taps ([c_out][ksize_pad][c_in]) for the quad-tap n8 tile; pass
+// ksize_pad == kernel for no padding (every other dense conv).
 // f32; runs once per weight.
 int h3_gpu_conv1d_pack_gemm_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                                 const h3_gpu_tensor *weight,
                                 uint32_t input_channels,
                                 uint32_t output_channels,
-                                uint32_t kernel);
+                                uint32_t kernel, uint32_t ksize_pad);
 
 int h3_gpu_weight_norm(h3_gpu *gpu, h3_gpu_tensor *output,
                        const h3_gpu_tensor *vector,

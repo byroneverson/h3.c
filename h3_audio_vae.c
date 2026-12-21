@@ -219,10 +219,16 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
      * exactly (no graph fallback behind a packed weight). The static
      * gate here matches the dense entry's; the dispatch-only runtime
      * gates (rows >= 32, element counts < UINT32_MAX) are far from
-     * binding on every production audio shape. */
+     * binding on every production audio shape.
+     * K7 n8 route: the decoder stage-6 residual convs
+     * (c_in == c_out == 8, stride 1) join on the quad-tap n8 tile —
+     * the third disjunct below; its weight packs zero-padded to
+     * align4(kernel) taps (see normalize_conv) and the dense entry's
+     * c8 gate matches this one exactly. */
     conv->dense = !transpose && kernel > 1 && caps.apple7 &&
         ((input_channels % 32) == 0 ||
-         (input_channels == 16 && output_channels == 16 && stride == 1));
+         (input_channels == 16 && output_channels == 16 && stride == 1) ||
+         (input_channels == 8 && output_channels == 8 && stride == 1));
     /* K7 inc 31: the encoder_in shape (c_in == 1, k = 7, pad 3, dil 1,
      * stride 1) joins the native side on the cin1k7 tile — the gates
      * match h3_gpu_conv1d_cin1k7_f32 exactly (padding == 3 baked in
@@ -292,8 +298,17 @@ static int normalize_conv(audio_context *audio, audio_conv *conv,
     if (conv->dense) {
         /* K7 inc 27: permute the OIK weight [c_out][c_in][k] into the
          * packed [c_out][k][c_in] (ci fastest) GEMM B-operand layout
-         * the tap-outer tile reads. Runs once per weight, at load. */
-        size_t elements = (size_t)outer * inner;
+         * the tap-outer tile reads. Runs once per weight, at load.
+         * K7 n8 route: the stage-6 c8 convs (c_in == c_out == 8,
+         * stride 1) ride the quad-tap n8 tile, which reads a pack
+         * zero-padded to align4(kernel) taps — their ksize_pad is the
+         * padded count; every other dense conv packs tight
+         * (ksize_pad == kernel, byte-for-byte the old layout). */
+        const int c8_pad = conv->input_channels == 8 &&
+                           conv->output_channels == 8 && conv->stride == 1;
+        const uint32_t ksize_pad =
+            c8_pad ? ((conv->kernel + 3) & ~3u) : conv->kernel;
+        size_t elements = (size_t)outer * inner_channels * ksize_pad;
         h3_gpu_tensor *packed = h3_gpu_tensor_new(
             audio->gpu, elements, H3_GPU_F32);
         if (!packed) {
@@ -304,8 +319,8 @@ static int normalize_conv(audio_context *audio, audio_conv *conv,
         }
         if (!gpu_op(audio, h3_gpu_conv1d_pack_gemm_f32(
             audio->gpu, packed, conv->weight, conv->input_channels,
-            conv->output_channels, conv->kernel), error, error_size,
-            "audio_vae pack dense conv weight")) {
+            conv->output_channels, conv->kernel, ksize_pad), error,
+            error_size, "audio_vae pack dense conv weight")) {
             h3_gpu_tensor_free(packed);
             return 0;
         }

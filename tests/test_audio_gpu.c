@@ -283,7 +283,8 @@ int main(void) {
         gpu_ok(&test,
                h3_gpu_conv1d_pack_gemm_f32(test.gpu, dense_weight_packed,
                                            dense_weight_gpu, dense_cin,
-                                           dense_cout, dense_kernel),
+                                           dense_cout, dense_kernel,
+                                           dense_kernel),
                "conv1d pack gemm weight");
         gpu_ok(&test,
                h3_gpu_conv1d_dense_f32(
@@ -371,7 +372,7 @@ int main(void) {
         gpu_ok(&test,
                h3_gpu_conv1d_pack_gemm_f32(test.gpu, s_weight_packed,
                                            s_weight_gpu, s_cin, s_cout,
-                                           s_kernel),
+                                           s_kernel, s_kernel),
                "conv1d pack gemm weight (strided)");
         gpu_ok(&test,
                h3_gpu_conv1d_dense_strided_f32(
@@ -537,13 +538,17 @@ int main(void) {
      * lengths straddle 256-row M tiles (tail rows clamp + drop). Shape
      * 2 drops the bias (has_bias=0 init). Shape 3 asserts the entry
      * declines c_out != 16 at c_in = 16 (the masked gate is exact:
-     * c_in == 16 && c_out == 16 && stride == 1). */
+     * c_in == 16 && c_out == 16 && stride == 1).
+     * K7 n8 route: shapes 4-6 are the stage-6 c_in == c_out == 8
+     * residuals on the quad-tap n8 tile — the pack zero-pads to
+     * align4(kernel) taps (ksize_pad) and the dense entry's c8 gate
+     * routes them; the CPU reference reads the tight OIK weight. */
     {
         static const struct {
             int cin, cout, kernel, pad, dil, length, batch;
             int has_bias;
             int expect_decline;
-        } mk_shapes[4] = {
+        } mk_shapes[7] = {
             /* stage 5 proportions, k=3 dil=1 — the minimal pair case
              * (1 pair block + 1 masked tail block); length 300 ->
              * output 300, rows 600 (per batch: 256 + 44-row tail). */
@@ -557,8 +562,16 @@ int main(void) {
             /* c_in = 16 with c_out = 32: the masked gate declines
              * (c_in % 32 != 0 and not the masked shape). */
             {16, 32, 3, 1, 1, 300, 1, 1, 1},
+            /* K7 n8 route: stage 6 proportions, c_in = c_out = 8 —
+             * the quad-tap n8 tile, zero-padded pack. k=3 dil=1
+             * (pads to 4 taps). */
+            {8, 8, 3, 1, 1, 300, 2, 1, 0},
+            /* stage 6, k=7 dil=3 (pads to 8 taps). */
+            {8, 8, 7, 9, 3, 300, 2, 0, 0},
+            /* stage 6, k=11 dil=5 (pads to 12 taps). */
+            {8, 8, 11, 25, 5, 290, 2, 1, 0},
         };
-        for (int s = 0; s < 4; s++) {
+        for (int s = 0; s < 7; s++) {
             const int mk_length = mk_shapes[s].length;
             const int mk_cin = mk_shapes[s].cin;
             const int mk_cout = mk_shapes[s].cout;
@@ -569,14 +582,20 @@ int main(void) {
             const int mk_out_length =
                 mk_length + 2 * mk_pad - mk_dil * (mk_kernel - 1);
             const int mk_in_count = mk_batch * mk_length * mk_cin;
-            const int mk_weight_count = mk_cout * mk_cin * mk_kernel;
+            /* K7 n8 route: the c8 shapes pack zero-padded to
+             * align4(kernel) taps; every other shape packs tight. */
+            const int mk_pad_taps = (mk_cin == 8 && mk_cout == 8)
+                                        ? ((mk_kernel + 3) & ~3)
+                                        : mk_kernel;
+            const int mk_oik_count = mk_cout * mk_cin * mk_kernel;
+            const int mk_packed_count = mk_cout * mk_cin * mk_pad_taps;
             const int mk_out_count = mk_batch * mk_out_length * mk_cout;
 
             float *mk_input = calloc(mk_in_count, sizeof(float));
             for (int i = 0; i < mk_in_count; i++)
                 mk_input[i] = (float)((i * 13) % 101 - 50) / 100.0f;
 
-            float *mk_weight_oik = calloc(mk_weight_count, sizeof(float));
+            float *mk_weight_oik = calloc(mk_oik_count, sizeof(float));
             for (int n = 0; n < mk_cout; n++)
                 for (int c = 0; c < mk_cin; c++)
                     for (int k = 0; k < mk_kernel; k++)
@@ -594,21 +613,22 @@ int main(void) {
                                           H3_GPU_F32));
             h3_gpu_tensor *mk_weight_gpu = own(
                 &test, h3_gpu_tensor_load(test.gpu, mk_weight_oik,
-                                          mk_weight_count, H3_GPU_F32));
+                                          mk_oik_count, H3_GPU_F32));
             h3_gpu_tensor *mk_bias_gpu = own(
                 &test, h3_gpu_tensor_load(test.gpu, mk_bias, mk_cout,
                                           H3_GPU_F32));
             h3_gpu_tensor *mk_output = own(
                 &test, h3_gpu_tensor_new(test.gpu, mk_out_count, H3_GPU_F32));
             h3_gpu_tensor *mk_weight_packed = own(
-                &test, h3_gpu_tensor_new(test.gpu, mk_weight_count,
+                &test, h3_gpu_tensor_new(test.gpu, mk_packed_count,
                                          H3_GPU_F32));
 
             gpu_ok(&test, h3_gpu_begin(test.gpu), "begin masked");
             gpu_ok(&test,
                    h3_gpu_conv1d_pack_gemm_f32(test.gpu, mk_weight_packed,
                                                mk_weight_gpu, mk_cin,
-                                               mk_cout, mk_kernel),
+                                               mk_cout, mk_kernel,
+                                               mk_pad_taps),
                    "conv1d pack gemm weight (masked)");
             int ok = h3_gpu_conv1d_dense_f32(
                 test.gpu, mk_output, mk_input_gpu, mk_weight_packed,

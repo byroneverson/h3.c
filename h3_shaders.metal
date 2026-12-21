@@ -90,4 +90,8 @@ using namespace mpp::tensor_ops;
 // (h3_conv1d_c{8,16}_f32) — new kernel names in the library, the
 // compiler service serves stale libraries across processes even for
 // fresh names, so every distinct body gets a fresh bust value.
-#define H3_K1_THIN_RIPPED 25
+// 26: the quad-tap n8 research tile landed (h3_conv1d_tappair_n8_m256,
+// new kernel + the trailing ksize_pad field in conv1d_dense_args).
+// 27: the n8 route — pack_gemm gained a ksize_pad zero-fill (the c8
+// pack is now align4-tap padded), conv->dense grew the c8 disjunct.
+#define H3_K1_THIN_RIPPED 27
