@@ -98,4 +98,38 @@ using namespace mpp::tensor_ops;
 // _bf16 / _bf16_emu, new kernel names + linear_swiglu_args).
 // 29: K4a-2 — the fused FC1+SwiGLU f16 scale-256 tile landed
 // (h3_linear_swiglu_scale256_m32n256_f16, new kernel name).
-#define H3_K1_THIN_RIPPED 29
+// 30: K4b — the fused QKV+norm+RoPE tile landed
+// (h3_qkv_rope_fused_m32n256_bf16 / _bf16_emu, new kernel names +
+// qkv_rope_fused_args).
+// 31: K4b perf diagnosis — temporary, experimental fused-emu bodies
+// (job-loop gutted / epilogue removed / signature reduced). NOTE: the
+// library cache is keyed by this top-level manifest string and does NOT
+// re-hash the included shaders, so every distinct body edited under one
+// bust collides — each experiment below actually re-ran the FIRST bust-31
+// body. Superseded by 32.
+// 32: K4b — restored the original fused emu/native bodies (byte-exact)
+// after the diagnosis above; fresh compile of the real epilogue.
+// 33: K4b perf diagnosis — fused emu epilogue removed behind a
+// never-taken dead-store guard. Invalid: the compiler sank the whole
+// K loop into the guard's branch, so the "K-loop-only" run measured
+// 5.75 ms (prologue only). Lesson: a gutted experiment must keep the
+// gutted computation's result unconditionally live.
+// 34: K4b — restored the verified byte-exact fused bodies (bust 32)
+// after the diagnosis. A valid K-loop-only probe (unconditional store
+// of every accumulator) measured 59.1 gpu ms vs the linear tile's
+// 58.5: no K-loop regression — the fused epilogue is the cost.
+// 35: K4b geometry redesign — fused emu twin rewritten warp-local:
+// FM=1/FN=16, 4 row-groups x 2 col-groups so each simdgroup owns one
+// full 128-dim section (simdgroup-local RMS, simdgroup_barrier only,
+// lane-parallel chains). Same m32n256 tile; host/gate/memory unchanged.
+// Native twin still the old geometry until the emu measurement lands.
+// 36: K4b redesign diagnosis — warp-local epilogue gutted (K-loop-only,
+// unconditional accumulator store): 125.85 gpu ms vs the old geometry's
+// 59.13 (linear 58.45). The epilogue is free; FM=1/FN=16 costs 2.15x
+// the K-loop (4x less weight reuse). Redesign rejected by measurement.
+// 37: K4b pinned — verified fused bodies restored (byte-identical to
+// bust 32). Warp-local sections and efficient MMA reuse are mutually
+// exclusive in m32n256, and the fusion ceiling was <=1.3% regardless,
+// so dev_disable_fused_qkv_rope now defaults true: production keeps
+// the 2-dispatch split; the fused kernel stays reachable by knob.
+#define H3_K1_THIN_RIPPED 37

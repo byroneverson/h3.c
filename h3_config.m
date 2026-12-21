@@ -495,6 +495,7 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-disable-nax-linear-morton4", config->dev_disable_nax_linear_morton4);
         PARSE_BOOL(@"dev-disable-coop-qkv", config->dev_disable_coop_qkv);
         PARSE_BOOL(@"dev-disable-cached-qkv", config->dev_disable_cached_qkv);
+        PARSE_BOOL(@"dev-disable-fused-qkv-rope", config->dev_disable_fused_qkv_rope);
         PARSE_BOOL(@"dev-disable-split-nax-qkv", config->dev_disable_split_nax_qkv);
         PARSE_BOOL(@"dev-disable-head-major-sdpa", config->dev_disable_head_major_sdpa);
         PARSE_BOOL(@"dev-disable-sdpa-flash", config->dev_disable_sdpa_flash);

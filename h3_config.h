@@ -221,6 +221,7 @@ typedef struct {
     bool dev_disable_nax_linear_morton4;
     bool dev_disable_coop_qkv;
     bool dev_disable_cached_qkv;
+    bool dev_disable_fused_qkv_rope;
     bool dev_disable_split_nax_qkv;
     bool dev_disable_head_major_sdpa;
     bool dev_disable_sdpa_flash;
@@ -358,6 +359,7 @@ typedef struct {
     .dev_disable_nax_linear_morton4 = false, \
     .dev_disable_coop_qkv = false, \
     .dev_disable_cached_qkv = false, \
+    .dev_disable_fused_qkv_rope = true, \
     .dev_disable_split_nax_qkv = false, \
     .dev_disable_head_major_sdpa = false, \
     .dev_disable_sdpa_flash = false, \

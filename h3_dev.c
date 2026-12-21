@@ -55,6 +55,7 @@ static const dev_field s_fields[] = {
     DEV_FIELD(dev_disable_nax_linear_morton4),
     DEV_FIELD(dev_disable_coop_qkv),
     DEV_FIELD(dev_disable_cached_qkv),
+    DEV_FIELD(dev_disable_fused_qkv_rope),
     DEV_FIELD(dev_disable_split_nax_qkv),
     DEV_FIELD(dev_disable_head_major_sdpa),
     DEV_FIELD(dev_disable_sdpa_flash),
@@ -135,6 +136,7 @@ void h3_dev_apply(const h3_config *config) {
     s_dev.dev_disable_nax_linear_morton4 = config->dev_disable_nax_linear_morton4;
     s_dev.dev_disable_coop_qkv = config->dev_disable_coop_qkv;
     s_dev.dev_disable_cached_qkv = config->dev_disable_cached_qkv;
+    s_dev.dev_disable_fused_qkv_rope = config->dev_disable_fused_qkv_rope;
     s_dev.dev_disable_split_nax_qkv = config->dev_disable_split_nax_qkv;
     s_dev.dev_disable_head_major_sdpa = config->dev_disable_head_major_sdpa;
     s_dev.dev_disable_sdpa_flash = config->dev_disable_sdpa_flash;

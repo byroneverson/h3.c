@@ -839,6 +839,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // production FC1 always lands on; see
             // h3_gpu_mlp_swiglu_fused_bf16).
             [names addObject:@"h3_linear_swiglu_m32n256_bf16_emu"];
+            // K4b: fused QKV+norm+RoPE tile (emu twin; m32n256 only —
+            // see h3_gpu_qkv_rope_fused_bf16).
+            [names addObject:@"h3_qkv_rope_fused_m32n256_bf16_emu"];
         }
         if (gpu.caps.apple9) {
             // Native bfloat tiles — clones of the f16 register-stream
@@ -855,6 +858,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_linear_m64n128_bf16"];
             // K4a: fused FC1+SwiGLU tile — native bf16 twin.
             [names addObject:@"h3_linear_swiglu_m32n256_bf16"];
+            // K4b: fused QKV+norm+RoPE tile — native bf16 twin.
+            [names addObject:@"h3_qkv_rope_fused_m32n256_bf16"];
         }
         if (gpu.caps.apple7) {
             // K7 increment 9: f32 twin of the tiles above (same lane
@@ -1577,6 +1582,13 @@ typedef struct {
     uint32_t sequence, heads, head_dim, rope_half, grouped;
     float epsilon;
 } qkv_args;
+// K4b: fused QKV+norm+RoPE tile (mirrors qkv_rope_fused_args in
+// shaders/args.metal; grouped layout and head_dim == 128 are kernel
+// gates, not args).
+typedef struct {
+    uint32_t rows, input_dim, heads, head_dim, rope_half;
+    float epsilon;
+} qkv_rope_fused_args;
 typedef struct { uint32_t outer, inner; } weight_norm_args;
 typedef struct { uint32_t elements; float left_scale, right_scale; }
     add_scaled_args;
@@ -2396,6 +2408,163 @@ int h3_gpu_grouped_qkv_rope(h3_gpu *opaque, h3_gpu_tensor *query,
         sequence, heads, head_dim, rope_half, 1, epsilon);
 }
 
+// K4b: fused QKV projection + per-head RMSNorm + RoPE + scatter tile
+// (bf16, MMA territory). One dispatch replaces the split's two —
+// h3_gpu_linear's m32n256 tile (which writes the grouped
+// [rows][heads*3*head_dim] qkv intermediate) plus the cooperative
+// h3_qkv_rope kernel (norm + RoPE + scatter) — and never writes the
+// qkv intermediate at all (it is write-only before SDPA overwrites
+// it: run_sdpa_flash's output buffer). The fused epilogue stages the
+// RNE-rounded accumulator to threadgroup memory and runs the coop
+// kernel's body per (section, row) job, so the output is byte-exact
+// with the split (the coop kernel's serial sum chain is the contract;
+// the non-coop h3_qkv_rope kernel has the identical algebra, so no
+// dev-disable-coop-qkv decline is needed either).
+// Declines silently (to the NAX candidate / split below) on: any
+// non-bf16 tensor (the f16 route keeps the split; an f16 twin is a
+// follow-up, K4a-2 precedent), head_dim != 128, rope_half * 2 >
+// head_dim, the MMA gate's declines (rows < 32, K % 32, N < 256,
+// dev-disable-mma-linear), any tile other than m32n256 (the epilogue
+// is that shape only), and the tensor-ops surface (apple10+ owns QKV
+// there via the nax candidate in the entry).
+static int h3_gpu_qkv_rope_fused_bf16(h3_gpu *opaque,
+                                      h3_gpu_tensor *query,
+                                      h3_gpu_tensor *key,
+                                      h3_gpu_tensor *value,
+                                      const h3_gpu_tensor *input,
+                                      const h3_gpu_tensor *weight,
+                                      const h3_gpu_tensor *q_norm,
+                                      const h3_gpu_tensor *k_norm,
+                                      const h3_gpu_tensor *rope_cos,
+                                      const h3_gpu_tensor *rope_sin,
+                                      uint32_t rows, uint32_t input_dim,
+                                      uint32_t heads, uint32_t head_dim,
+                                      uint32_t rope_half, float epsilon) {
+    if (TENSOR(query).dtype != H3_GPU_BF16 ||
+        TENSOR(key).dtype != H3_GPU_BF16 ||
+        TENSOR(value).dtype != H3_GPU_BF16 ||
+        TENSOR(input).dtype != H3_GPU_BF16 ||
+        TENSOR(weight).dtype != H3_GPU_BF16 ||
+        TENSOR(q_norm).dtype != H3_GPU_BF16 ||
+        TENSOR(k_norm).dtype != H3_GPU_BF16 ||
+        TENSOR(rope_cos).dtype != H3_GPU_BF16 ||
+        TENSOR(rope_sin).dtype != H3_GPU_BF16) return 0;
+    if (head_dim != 128 || rope_half * 2 > head_dim) return 0;
+    H3GPU *gpu = GPU(opaque);
+    const uint32_t inner = heads * head_dim;
+    // The shared MMA gate decides "MMA territory" (and honors
+    // dev-disable-mma-linear); the fused kernel exists only for the
+    // m32n256 tile — production QKV (K = 5376 >= 4096, N = 3*INNER
+    // % 256 == 0) always lands there, anything else declines to the
+    // split. n is the qkv weight's full row count (3*inner).
+    const char *tile_name = NULL;
+    uint32_t tile_m = 0, tile_n = 0, threads = 0;
+    if (!h3_gpu_mma_linear_tile(gpu, H3_GPU_BF16, rows, input_dim,
+                                inner * 3, &tile_name, &tile_m,
+                                &tile_n, &threads)) return 0;
+    if (tile_n != 256) return 0;
+    // The tensor-ops surface owns QKV on apple10+ (the nax split
+    // candidate in the entry); the fused tile is the non-tensor-ops
+    // (MMA-territory) route only.
+    if (gpu.tensorOpsEnabled) return 0;
+    NSString *fused = [NSString stringWithUTF8String:
+        gpu.caps.apple9 ? "h3_qkv_rope_fused_m32n256_bf16"
+                        : "h3_qkv_rope_fused_m32n256_bf16_emu"];
+    if (!h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, fused);
+    if (!pipeline) return 0;
+    // rope_half == 0 (the refiner's dummy-table case) requires zero
+    // rope elements; the kernel never reads the tables then.
+    size_t rope_count = (size_t)rows * rope_half;
+    if (!h3_gpu_require_dtype(gpu, input, (size_t)rows * input_dim,
+                              H3_GPU_BF16, @"fused QKV input") ||
+        !h3_gpu_require_dtype(gpu, weight,
+                              (size_t)inner * 3 * input_dim, H3_GPU_BF16,
+                              @"fused QKV weight") ||
+        !h3_gpu_require_dtype(gpu, q_norm, head_dim, H3_GPU_BF16,
+                              @"fused Q norm") ||
+        !h3_gpu_require_dtype(gpu, k_norm, head_dim, H3_GPU_BF16,
+                              @"fused K norm") ||
+        !h3_gpu_require_dtype(gpu, rope_cos, rope_count, H3_GPU_BF16,
+                              @"fused RoPE cosine") ||
+        !h3_gpu_require_dtype(gpu, rope_sin, rope_count, H3_GPU_BF16,
+                              @"fused RoPE sine") ||
+        !h3_gpu_require_dtype(gpu, query, (size_t)rows * inner,
+                              H3_GPU_BF16, @"fused query") ||
+        !h3_gpu_require_dtype(gpu, key, (size_t)rows * inner,
+                              H3_GPU_BF16, @"fused key") ||
+        !h3_gpu_require_dtype(gpu, value, (size_t)rows * inner,
+                              H3_GPU_BF16, @"fused value")) return 0;
+    // Row-tail capacity, exactly as h3_gpu_linear's tile dispatch and
+    // the K4a fused MLP: the kernel reads input rows up to align64
+    // (rows); the store guards keep writes inside the exact sizes.
+    // Same pad cache and key, so a shape's split linear and this
+    // share one pad buffer.
+    const uint64_t padded_elements =
+        h3_gpu_mma_padded_elements(rows, input_dim);
+    const h3_gpu_tensor *mma_input = input;
+    if (TENSOR(input).elements < padded_elements) {
+        NSString *padKey = [NSString stringWithFormat:@"pad:%@:%u:%u",
+            gpu_dtypes[H3_GPU_BF16].str, rows, input_dim];
+        H3Tensor *pad = gpu.mmaInputPadCache[padKey];
+        if (!pad) {
+            // +1 retained handle; the dictionary takes ownership.
+            pad = CFBridgingRelease(h3_gpu_tensor_new(
+                opaque, (size_t)padded_elements, H3_GPU_BF16));
+            if (!pad) {
+                h3_gpu_set_error(gpu,
+                                 @"cannot allocate MMA row-pad scratch");
+                return 0;
+            }
+            gpu.mmaInputPadCache[padKey] = pad;
+        }
+        @autoreleasepool {
+            id<MTLBlitCommandEncoder> encoder =
+                [gpu.command blitCommandEncoder];
+            [encoder copyFromBuffer:TENSOR(input).buffer
+                        sourceOffset:0
+                            toBuffer:pad.buffer
+                    destinationOffset:0
+                                size:(size_t)rows * input_dim *
+                                         gpu_dtypes[H3_GPU_BF16].size];
+            [encoder endEncoding];
+        }
+        mma_input = (h3_gpu_tensor *)(__bridge void *)pad;
+    }
+    qkv_rope_fused_args args = {rows, input_dim, heads, head_dim,
+                                rope_half, epsilon};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:TENSOR(mma_input).buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+        [encoder setBuffer:TENSOR(q_norm).buffer offset:0 atIndex:2];
+        [encoder setBuffer:TENSOR(k_norm).buffer offset:0 atIndex:3];
+        [encoder setBuffer:TENSOR(rope_cos).buffer offset:0 atIndex:4];
+        [encoder setBuffer:TENSOR(rope_sin).buffer offset:0 atIndex:5];
+        [encoder setBuffer:TENSOR(query).buffer offset:0 atIndex:6];
+        [encoder setBuffer:TENSOR(key).buffer offset:0 atIndex:7];
+        [encoder setBuffer:TENSOR(value).buffer offset:0 atIndex:8];
+        [encoder setBytes:&args length:sizeof(args) atIndex:9];
+        // Grid: the tile's own row axis x the grouped projection's
+        // column tiles (N = 3*inner is % tile_n == 0 by the gate).
+        // Each 256-col tile covers exactly two whole head sections.
+        [encoder dispatchThreadgroups:
+                MTLSizeMake((rows + tile_m - 1) / tile_m,
+                            (inner * 3) / tile_n, 1)
+                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    // The fused dispatch replaces the split's linear-tile mma+1 and
+    // coop direct+1 with a single MMA-territory dispatch (K4a's
+    // fused-tile counting precedent).
+    stats.mma_linear_dispatches++;
+    gpu.stats = stats;
+    return 1;
+}
+
 int h3_gpu_grouped_qkv_linear_rope(h3_gpu *opaque,
                                     h3_gpu_tensor *query,
                                     h3_gpu_tensor *key,
@@ -2414,6 +2583,19 @@ int h3_gpu_grouped_qkv_linear_rope(h3_gpu *opaque,
     H3GPU *gpu = GPU(opaque);
     gpu.headMajorSDPAInputs = NO;
     uint32_t inner = heads * head_dim;
+    // K4b: the fused QKV+norm+RoPE tile (bf16, MMA territory,
+    // non-tensor-ops) replaces the linear tile + coop epilogue with
+    // one dispatch and never writes the qkv intermediate. Declines
+    // silently to the NAX candidate / split below (the f16 route
+    // keeps the split; see h3_gpu_qkv_rope_fused_bf16).
+    if (dtype == H3_GPU_BF16 &&
+        !h3_dev_get()->dev_disable_fused_qkv_rope &&
+        h3_gpu_qkv_rope_fused_bf16(opaque, query, key, value, input,
+                                   weight, q_norm, k_norm, rope_cos,
+                                   rope_sin, rows, input_dim, heads,
+                                   head_dim, rope_half, epsilon)) {
+        return 1;
+    }
     if (!gpu.tensorOpsEnabled || dtype != H3_GPU_BF16) goto skip_tensor_ops;
     BOOL candidate = rows >= 64 && rows <= 2048 &&
         input_dim == 5376 && heads == 56 && head_dim == 128 &&
