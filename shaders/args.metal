@@ -5,6 +5,15 @@ struct linear_args {
     uint has_bias;
 };
 
+// K4a: FC1+SwiGLU fused epilogue (linear_tile.metal). output_dim is
+// the SwiGLU output width (FFN); the fc1 weight carries 2*output_dim
+// rows (gate half + up half) and the kernel writes rows*output_dim.
+struct linear_swiglu_args {
+    uint rows;
+    uint input_dim;
+    uint output_dim;
+};
+
 struct int8_quant_args {
     uint rows;
     uint columns;
