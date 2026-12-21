@@ -569,6 +569,11 @@ struct conv1d_dense_args {
     uint padding;
     uint dilation;
     uint has_bias;
+    // K7 n8 research: padded tap count (align4 of ksize) for the
+    // quad-tap n8 tile's zero-padded weight pack; every other dense
+    // kernel reads ksize only and ignores this field (appended last —
+    // no existing field offset moves).
+    uint ksize_pad;
 };
 
 // Consume one 32-ci fragment block into the accumulator: 4 s steps
@@ -951,6 +956,142 @@ inline void h3_conv1d_tile_tappair_f32(device const float *input,
     }
 }
 
+// K7 n8 research: quad-tap twin of the tap-pair tile above, for the
+// stage-6 c_in = c_out = 8 residual surface (kernels {3,7,11},
+// dilations {1,3,5}, stride 1). The tap-pair won stage 5 (c=16) at
+// inc 30 on MMA density over the scalar small-c tile; this is the
+// same architecture at n = 8. The window is 4 taps x 8 ci = 32 slots
+// — the same 32-slot window the c16 pair block consumes — so the
+// verified lane algebra is unchanged: per s step the MMA's k axis c
+// maps to window slot 4c+s; the A operand (weight, offset 4*fn,
+// elements s / s+4) carries slots 4fn+s and 4(fn+1)+s; the B operand
+// (input) must land lane fm on slot 4fm+s. With the window laid out
+// [tap][ci] (8 ci per tap), slot 4fm+s decomposes to tap offset
+// fm>>1 and ci 4*(fm&1)+s — the two constants below are the entire
+// mapping change from the c16 pair tile (lane_ci 4*(fm&3), tap bit
+// fm>=4). The weight pack must be zero-padded to align4(kernel) taps
+// (ksize_pad): kernels {3,7,11} are 3 mod 4, and a quad loop over
+// the padded tap count needs no tail — the padding taps carry zero
+// weights and their range-guarded input reads contribute nothing.
+// c_out = 8 fills the single FN = 1 column band exactly; the N-tail
+// guard stays defensive.
+template <ushort TileM>
+inline void h3_conv1d_tile_tappair_n8_f32(device const float *input,
+                                        device const float *weight,
+                                        device const float *bias,
+                                        device float *output,
+                                        constant conv1d_dense_args &args,
+                                        uint3 tg, uint sg, uint lane) {
+    const uint N = args.c_out;
+    const uint c_in = args.c_in;
+    const uint kvol = args.ksize_pad;  // padded tap count (% 4 == 0)
+    const uint out_length = args.out_length;
+
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 1;
+    constexpr uint SGN = 1;
+    static_assert(TileM % (FM * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = (sg % SGN) * FN * 8 + fm;
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    // 3D grid: tg.y is the batch — the row base is tg.y*length*c_in,
+    // no div/mod. The M tail clamps within the batch (loads stay in
+    // the row; the store guard drops p >= out_length).
+    const uint row_base = tg.y * args.length * c_in;
+    int pos_pad[FM][2];
+#pragma unroll
+    for (uint j = 0; j < FM; ++j)
+#pragma unroll
+        for (uint e = 0; e < 2; ++e) {
+            uint p = row0 + 8 * j + e;
+            if (p >= out_length) p = out_length - 1;
+            pos_pad[j][e] = (int)p * (int)args.stride - (int)args.padding;
+        }
+
+    // Tap-invariant weight row bases ([c_out][tap][ci] pack, zero-
+    // padded to ksize_pad taps). The N tail clamps to the last valid
+    // row (c_out = 8 fills the tile exactly — the guard is defensive).
+    device const float *wbase[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint wrow = col0 + 8 * i;
+        wbase[i] = weight + (wrow < N ? wrow : N - 1) * (kvol * c_in);
+    }
+
+    // The lane's quad-tap split: window slot = 4*fm+s decomposes to
+    // tap offset fm>>1 and ci 4*(fm&1)+s within the 8-ci tap.
+    const uint lane_ci = 4 * (fm & 1);
+    const int lane_tap_dil = (int)(fm >> 1) * (int)args.dilation;
+
+    for (uint t = 0; t < kvol; t += 4) {
+        const int tap_dil = (int)t * (int)args.dilation + lane_tap_dil;
+        uint basel[FM][2];
+        float rowok[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const int li = pos_pad[j][e] + tap_dil;
+                const bool ok = li >= 0 && li < (int)args.length;
+                rowok[j][e] = ok ? 1.0f : 0.0f;
+                basel[j][e] = row_base + (ok ? (uint)li * c_in : 0u);
+            }
+        // The quad's 32 linear weight slots at wtap = t*c_in — unmasked
+        // and in range: the block reads [wtap, wtap+32) and the pack is
+        // zero-padded to ksize_pad taps, so the last quad's window ends
+        // exactly at the row end.
+        const uint wtap = t * c_in;
+        float4 xv[FM][2];
+        float4 wv[FN][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                xv[j][e] =
+                    *reinterpret_cast<device const float4 *>(
+                        input + basel[j][e] + lane_ci) *
+                    rowok[j][e];
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            wv[i][0] = *reinterpret_cast<device const float4 *>(
+                wbase[i] + wtap + 4 * fn);
+            wv[i][1] = *reinterpret_cast<device const float4 *>(
+                wbase[i] + wtap + 4 * fn + 4);
+        }
+        h3_conv1d_mma_block<FN, FM>(acc, xv, wv);
+    }
+
+    // No odd-k tail: the host pads the weight pack to align4(kernel)
+    // taps (ksize_pad), so kvol % 4 == 0 and the quad loop covers
+    // every tap; padding taps carry zero weights.
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail (defensive at c_out = 8)
+        const float b = args.has_bias ? bias[n] : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint p = row0 + 8 * j + e;
+                if (p >= out_length) continue;  // M tail
+                const ulong o = ((ulong)tg.y * out_length + p) * N + n;
+                output[o] = acc[i][j][e] + b;
+            }
+    }
+}
+
 #define H3_CONV1D_TAPPAIR_KERNEL_F32(name, tile_m)                                       \
     kernel void name(device const float *input [[buffer(0)]],                            \
                      device const float *weight [[buffer(1)]],                           \
@@ -973,17 +1114,40 @@ inline void h3_conv1d_tile_tappair_f32(device const float *input,
 // rejects up front).
 H3_CONV1D_TAPPAIR_KERNEL_F32(h3_conv1d_tappair_m256n16_f32, 256)
 H3_CONV1D_TAPPAIR_KERNEL_F32(h3_conv1d_tappair_m128n16_f32, 128)
+
+#define H3_CONV1D_TAPPAIR_N8_KERNEL_F32(name, tile_m)                                     \
+    kernel void name(device const float *input [[buffer(0)]],                            \
+                     device const float *weight [[buffer(1)]],                           \
+                     device const float *bias [[buffer(2)]],                             \
+                     device float *output [[buffer(3)]],                                 \
+                     constant conv1d_dense_args &args [[buffer(4)]],                     \
+                     uint3 tg [[threadgroup_position_in_grid]],                          \
+                     uint sg [[simdgroup_index_in_threadgroup]],                         \
+                     uint lane [[thread_index_in_simdgroup]]) {                          \
+        h3_conv1d_tile_tappair_n8_f32<tile_m>(input, weight, bias, output,               \
+                                           args, tg, sg, lane);                          \
+    }
+
+H3_CONV1D_TAPPAIR_N8_KERNEL_F32(h3_conv1d_tappair_n8_m256_f32, 256)
 #endif /* H3_GPU_FAMILY >= 7 (conv1d dense MMA) */
 
 struct conv1d_pack_gemm_args {
     uint c_in;
     uint ksize;
+    // K7 n8 route: padded tap count (align4 of ksize) for the c8 n8
+    // tile's zero-padded pack. Every other dense conv packs with
+    // ksize_pad == ksize, so the zero-fill branch below never fires
+    // and the output is byte-for-byte the old tight [c_out][k][c_in].
+    uint ksize_pad;
     uint total;
 };
 
 /* K7 inc 27: load-time permute of a Conv1d weight from the PyTorch
  * OIK layout [c_out][c_in][k] into the GEMM B-operand layout
  * [c_out][k][c_in] (ci fastest) that h3_gpu_conv1d_dense_f32 reads.
+ * K7 n8 route: when ksize_pad > ksize the pack is zero-padded to
+ * align4(kernel) taps ([c_out][ksize_pad][c_in]) for the quad-tap n8
+ * tile; the real taps read the OIK source, the pad taps zero-fill.
  * Scalar, one thread per element, load time only. */
 kernel void h3_conv1d_pack_gemm_f32(
     device const float *input [[buffer(0)]],
@@ -991,10 +1155,12 @@ kernel void h3_conv1d_pack_gemm_f32(
     constant conv1d_pack_gemm_args &args [[buffer(2)]],
     uint gid [[thread_position_in_grid]]) {
     if (gid >= args.total) return;
-    const uint o = gid / (args.ksize * args.c_in);
-    const uint rest = gid % (args.ksize * args.c_in);
+    const uint o = gid / (args.ksize_pad * args.c_in);
+    const uint rest = gid % (args.ksize_pad * args.c_in);
     const uint t = rest / args.c_in;
     const uint i = rest % args.c_in;
-    output[gid] = input[((size_t)o * args.c_in + i) * args.ksize + t];
+    output[gid] = (t < args.ksize)
+        ? input[((size_t)o * args.c_in + i) * args.ksize + t]
+        : 0.0f;
 }
 
