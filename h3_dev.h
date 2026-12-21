@@ -63,6 +63,7 @@ typedef struct {
     bool dev_disable_nax_linear_morton4;    /* was H3_DISABLE_NAX_LINEAR_MORTON4 */
     bool dev_disable_coop_qkv;              /* was H3_DISABLE_COOP_QKV */
     bool dev_disable_cached_qkv;            /* was H3_DISABLE_CACHED_QKV */
+    bool dev_disable_fused_qkv_rope;        /* K4b: fused QKV+norm+RoPE tile A/B */
     bool dev_disable_split_nax_qkv;         /* was H3_DISABLE_SPLIT_NAX_QKV */
     bool dev_disable_head_major_sdpa;       /* was H3_DISABLE_HEAD_MAJOR_SDPA */
     bool dev_disable_sdpa_flash;            /* was H3_DISABLE_SDPA_FLASH */

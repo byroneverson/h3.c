@@ -14,6 +14,20 @@ struct linear_swiglu_args {
     uint output_dim;
 };
 
+// K4b: fused QKV+norm+RoPE tile (linear_tile.metal). The linear tile's
+// dimensions (rows, input_dim) plus the coop kernel's epilogue fields
+// (heads, head_dim, rope_half, epsilon). The grouped [q|k|v] head-slot
+// layout and head_dim == 128 are kernel gates, not args; N is
+// heads*head_dim*3.
+struct qkv_rope_fused_args {
+    uint rows;
+    uint input_dim;
+    uint heads;
+    uint head_dim;
+    uint rope_half;
+    float epsilon;
+};
+
 struct int8_quant_args {
     uint rows;
     uint columns;
