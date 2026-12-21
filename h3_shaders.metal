@@ -94,4 +94,6 @@ using namespace mpp::tensor_ops;
 // new kernel + the trailing ksize_pad field in conv1d_dense_args).
 // 27: the n8 route — pack_gemm gained a ksize_pad zero-fill (the c8
 // pack is now align4-tap padded), conv->dense grew the c8 disjunct.
-#define H3_K1_THIN_RIPPED 27
+// 28: K4a — the fused FC1+SwiGLU tiles landed (h3_linear_swiglu_m32n256
+// _bf16 / _bf16_emu, new kernel names + linear_swiglu_args).
+#define H3_K1_THIN_RIPPED 28
