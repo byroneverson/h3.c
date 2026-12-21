@@ -818,6 +818,11 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // to match bf16 — the kernels are family-agnostic.
             [names addObject:@"h3_linear_m32n256_f16"];
             [names addObject:@"h3_linear_m64n128_f16"];
+            // K4a-2: fused FC1+SwiGLU tile, f16 scale-256 twin (the
+            // f16 DiT route's MLP; see h3_gpu_mlp_swiglu_fused_f16).
+            // f16 MMAs are the family 7+ register floor — unlike the
+            // bf16 twins there is no emu variant.
+            [names addObject:@"h3_linear_swiglu_scale256_m32n256_f16"];
         }
         if (gpu.caps.apple7 && !gpu.caps.apple9) {
             // bf16-emu twin of the f16 tiles (gate in
@@ -6426,6 +6431,56 @@ int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     return 1;
 }
 
+// f16 scale-256 MLP scratch accessor (K4a-2). input (the bf16->f16
+// cast target, padded to align64 rows so both the split's FC1 MMA and
+// the fused tile's row-tail reads stay inside the buffer), act (the
+// SwiGLU output, padded likewise for FC2's MMA input — splash's
+// paddedRows contract), and fc2 (rows*output_dim) serve both routes;
+// fc1 (rows*2FFN) only for the split — the fused FC1+SwiGLU tile
+// writes act directly, so fc1 is allocated lazily on first split use.
+// Keyed per shape for the GPU lifetime, released with the cache at
+// teardown; shares H3MLPSplit with the bf16 route under its own
+// dtype-prefixed keys.
+static H3MLPSplit *h3_gpu_mlp_f16_scratch(h3_gpu *opaque, uint32_t rows,
+                                 uint32_t input_dim, uint32_t hidden_dim,
+                                 uint32_t output_dim, int need_fc1) {
+    H3GPU *gpu = GPU(opaque);
+    NSString *key = [NSString stringWithFormat:@"f16:%u:%u:%u:%u", rows,
+                     input_dim, hidden_dim, output_dim];
+    H3MLPSplit *scratch = gpu.mlpSplitCache[key];
+    if (scratch && (!need_fc1 || scratch.fc1)) return scratch;
+    if (!scratch) scratch = [[H3MLPSplit alloc] init];
+    if (!scratch.input) {
+        // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
+        // strong properties (one owner, released with the cache).
+        scratch.input = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque,
+                              (size_t)h3_gpu_mma_padded_elements(rows, input_dim),
+                              H3_GPU_F16));
+        scratch.act = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque,
+                              (size_t)h3_gpu_mma_padded_elements(rows, hidden_dim),
+                              H3_GPU_F16));
+        scratch.fc2 = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * output_dim, H3_GPU_F16));
+        if (!scratch.input || !scratch.act || !scratch.fc2) {
+            h3_gpu_set_error(gpu, @"cannot allocate un-fused MLP scratch");
+            return 0;
+        }
+    }
+    if (need_fc1 && !scratch.fc1) {
+        scratch.fc1 = CFBridgingRelease(
+            h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim * 2,
+                              H3_GPU_F16));
+        if (!scratch.fc1) {
+            h3_gpu_set_error(gpu, @"cannot allocate un-fused MLP scratch");
+            return 0;
+        }
+    }
+    gpu.mlpSplitCache[key] = scratch;
+    return scratch;
+}
+
 // Un-fused f16 MLP: the same rounding boundaries the retired fused
 // scale-256 graph had, but FC1 / SwiGLU / FC2 are separate dispatches
 // so the two matmuls ride h3_gpu_linear (and therefore the MMA-linear
@@ -6434,7 +6489,8 @@ int h3_gpu_linear_scale_64_f16(h3_gpu *opaque, h3_gpu_tensor *output,
 // shape for the GPU lifetime. Numerics: bf16 input cast to f16, FC1 in
 // f16 with fp32 accumulation, SwiGLU in fp32 with the graph's 1/256
 // range guard rounded back to f16, FC2 likewise, output multiplied by
-// 256 in fp32 and cast to bf16.
+// 256 in fp32 and cast to bf16. This is the split leg of the K4a-2 A/B
+// and the fallback for every fused-decline shape.
 static int h3_gpu_mlp_split_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                                     const h3_gpu_tensor *input,
                                     const h3_gpu_tensor *fc1,
@@ -6442,34 +6498,9 @@ static int h3_gpu_mlp_split_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                                     uint32_t input_dim, uint32_t hidden_dim,
                                     uint32_t output_dim) {
     H3GPU *gpu = GPU(opaque);
-    NSString *key = [NSString stringWithFormat:@"f16:%u:%u:%u:%u", rows,
-                     input_dim, hidden_dim, output_dim];
-    H3MLPSplit *scratch = gpu.mlpSplitCache[key];
-    if (!scratch) {
-        scratch = [[H3MLPSplit alloc] init];
-        // h3_gpu_tensor_new returns a +1 retained handle; hand it to the
-        // strong properties (one owner, released with the cache).
-        // input and act feed the MMA linears (FC1 / FC2): padded to
-        // align64 rows per splash's paddedRows contract so those
-        // dispatches stay copy-free for any rows.
-        scratch.input = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque,
-                              (size_t)h3_gpu_mma_padded_elements(rows, input_dim),
-                              H3_GPU_F16));
-        scratch.fc1 = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque, (size_t)rows * hidden_dim * 2, H3_GPU_F16));
-        scratch.act = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque,
-                              (size_t)h3_gpu_mma_padded_elements(rows, hidden_dim),
-                              H3_GPU_F16));
-        scratch.fc2 = CFBridgingRelease(
-            h3_gpu_tensor_new(opaque, (size_t)rows * output_dim, H3_GPU_F16));
-        if (!scratch.input || !scratch.fc1 || !scratch.act || !scratch.fc2) {
-            h3_gpu_set_error(gpu, @"cannot allocate un-fused MLP scratch");
-            return 0;
-        }
-        gpu.mlpSplitCache[key] = scratch;
-    }
+    H3MLPSplit *scratch = h3_gpu_mlp_f16_scratch(opaque, rows, input_dim,
+                                                 hidden_dim, output_dim, 1);
+    if (!scratch) return 0;
     if (!h3_gpu_require_command(gpu)) return 0;
     // bf16 input -> f16, matching the graph's input cast. The cast
     // kernel takes its element count in constant buffer 2.
@@ -6505,6 +6536,98 @@ static int h3_gpu_mlp_split_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
     return 1;
 }
 
+// K4a-2: FC1+SwiGLU fused f16 scale-256 MLP entry. FC1 rides the
+// m32n256 f16 MMA tile with the scaled-SwiGLU epilogue
+// (linear_tile.metal: the weight rows are remapped in-kernel — the
+// weight keeps its original [2*FFN][K] layout — and the 1/256 range
+// guard is baked in), writing the padded act buffer directly: the
+// rows*2FFN fc1 round-trip (write + read) and the standalone swiglu
+// dispatch disappear (5 dispatches -> 4). The bf16->f16 input cast and
+// the x256->bf16 scale-cast stay separate dispatches — the fused tile
+// keeps the proven f16 K loop (packed-load bit-reinterpreted operands,
+// zero conversion ALU) intact, so the chain stays byte-exact with the
+// split: the epilogue rounds the fp32 accumulator to half in-register
+// before the scaled silu product — the same rounding boundary the
+// split's store (half()) and readback (float()) sit on. Every decline
+// returns 0 before any compute dispatch (the internal pad scratch is
+// the only side effect, and it is idempotent), so the split fallback
+// is safe. f16 never rides the tensor-ops surface (that is bf16-only,
+// see h3_gpu_linear), so there is no tensor-ops decline here.
+static int h3_gpu_mlp_swiglu_fused_f16(h3_gpu *opaque, h3_gpu_tensor *output,
+                                        const h3_gpu_tensor *input,
+                                        const h3_gpu_tensor *fc1,
+                                        const h3_gpu_tensor *fc2, uint32_t rows,
+                                        uint32_t input_dim, uint32_t hidden_dim,
+                                        uint32_t output_dim) {
+    H3GPU *gpu = GPU(opaque);
+    // The shared MMA gate decides "MMA territory" (and honors
+    // dev-disable-mma-linear); the fused kernel exists only for the
+    // m32n256 tile — production FC1 (K >= 4096, N = 2*FFN % 256 == 0)
+    // always lands there, anything else declines to the split. n is
+    // the fc1 weight's full row count (2*FFN).
+    const char *tile_name = NULL;
+    uint32_t tile_m = 0, tile_n = 0, threads = 0;
+    if (!h3_gpu_mma_linear_tile(gpu, H3_GPU_F16, rows, input_dim,
+                                hidden_dim * 2, &tile_name, &tile_m,
+                                &tile_n, &threads)) return 0;
+    if (tile_n != 256) return 0;
+    if (!h3_gpu_require_command(gpu)) return 0;
+    id<MTLComputePipelineState> pipeline =
+        h3_gpu_pipeline(gpu, @"h3_linear_swiglu_scale256_m32n256_f16");
+    if (!pipeline) return 0;
+    H3MLPSplit *scratch = h3_gpu_mlp_f16_scratch(opaque, rows, input_dim,
+                                                 hidden_dim, output_dim, 0);
+    if (!scratch) return 0;
+    // bf16 input -> f16 into the padded cast target — the split's
+    // first dispatch verbatim; the fused tile's row-tail reads (up to
+    // align64(rows)) stay inside the padded buffer, and the store
+    // guard drops the tail rows' outputs.
+    uint32_t input_count = rows * input_dim;
+    if (!h3_gpu_dispatch_1d(gpu, @"h3_cast_bf16_to_f16", input_count,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:scratch.input.buffer offset:0 atIndex:1];
+            [encoder setBytes:&input_count length:sizeof(input_count)
+                       atIndex:2];
+        })) return 0;
+    linear_swiglu_args args = {rows, input_dim, hidden_dim};
+    @autoreleasepool {
+        id<MTLComputeCommandEncoder> encoder =
+            [gpu.command computeCommandEncoder];
+        [encoder setComputePipelineState:pipeline];
+        [encoder setBuffer:scratch.input.buffer offset:0 atIndex:0];
+        [encoder setBuffer:TENSOR(fc1).buffer offset:0 atIndex:1];
+        [encoder setBuffer:scratch.act.buffer offset:0 atIndex:2];
+        [encoder setBytes:&args length:sizeof(args) atIndex:3];
+        // Grid over SwiGLU output columns: the tile's TileN weight
+        // columns are TileN/2 outputs, so ceil(hidden_dim / (tile_n/2))
+        // column tiles; the row axis is the tile's own ceil(rows/tile_m).
+        [encoder dispatchThreadgroups:
+                MTLSizeMake((rows + tile_m - 1) / tile_m,
+                            (hidden_dim + tile_n / 2 - 1) / (tile_n / 2), 1)
+                     threadsPerThreadgroup:MTLSizeMake(threads, 1, 1)];
+        [encoder endEncoding];
+    }
+    h3_gpu_stats stats = gpu.stats;
+    stats.mma_linear_dispatches++;
+    gpu.stats = stats;
+    // FC2 rides h3_gpu_linear on the padded act — the same dispatch the
+    // split's FC2 makes (MMA tile for the production shape) — and the
+    // x256 scale-cast to bf16 is the split's last dispatch.
+    if (!h3_gpu_linear(opaque, (h3_gpu_tensor *)(__bridge void *)scratch.fc2,
+                       (h3_gpu_tensor *)(__bridge void *)scratch.act, fc2,
+                       NULL, rows, hidden_dim, output_dim)) return 0;
+    scale_args cast = {rows * output_dim, 256.0f};
+    if (!h3_gpu_dispatch_1d(gpu, @"h3_scale_cast_f16_to_bf16",
+                            rows * output_dim,
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:scratch.fc2.buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
+            [encoder setBytes:&cast length:sizeof(cast) atIndex:2];
+        })) return 0;
+    return 1;
+}
+
 int h3_gpu_mlp_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
                        const h3_gpu_tensor *input,
                        const h3_gpu_tensor *fc1,
@@ -6518,10 +6641,22 @@ int h3_gpu_mlp_scale_256_f16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, output, (size_t)rows * output_dim,          H3_GPU_BF16, @"MLP output") ||
         !h3_gpu_require_command(gpu)) return 0;
     // K7 increment 10: MPSGraph is gone from every linear function, so
-    // the f16 scale-256 MLP always un-fuses: the two matmuls ride
-    // h3_gpu_linear (MMA tiles where the gate accepts, the naive 16x16
-    // kernel for odd shapes). The rounding boundaries below are the
-    // ones the retired fused graph had.
+    // the f16 scale-256 MLP un-fuses: the two matmuls ride h3_gpu_linear
+    // (MMA tiles where the gate accepts, the naive 16x16 kernel for odd
+    // shapes). The rounding boundaries are the ones the retired fused
+    // graph had. K4a-2: the MLP first tries the fused FC1+SwiGLU tile
+    // (4 dispatches incl. the input cast and the x256 scale-cast;
+    // dev-disable-fused-mlp keeps the 5-dispatch split as the A/B
+    // escape hatch — h3_dit.c gates its inline diagnostic path on the
+    // same knob). Gate declines (rows < 32, K % 32, small N,
+    // dev-disable-mma-linear, tile != m32n256) fall through to the
+    // split.
+    if (!h3_dev_get()->dev_disable_fused_mlp &&
+        h3_gpu_mlp_swiglu_fused_f16(opaque, output, input, fc1, fc2,
+                                    rows, input_dim, hidden_dim,
+                                    output_dim)) {
+        return 1;
+    }
     return h3_gpu_mlp_split_scale_256_f16(opaque, output, input, fc1,
                                           fc2, rows, input_dim,
                                           hidden_dim, output_dim);

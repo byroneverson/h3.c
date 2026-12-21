@@ -127,6 +127,122 @@ inline void h3_linear_tile(device const half *input,
 H3_LINEAR_TILE_KERNEL(h3_linear_m32n256_f16, 32, 256)
 H3_LINEAR_TILE_KERNEL(h3_linear_m64n128_f16, 64, 128)
 
+// K4a-2: FC1+SwiGLU fused epilogue, f16 scale-256 twin (the f16 DiT
+// route's MLP — h3_gpu_mlp_scale_256_f16). Same weight-row remap and
+// fused structure as the bf16 twins below: one SwiGLU output column
+// per weight-row pair (fragment i=0 reads gate row o, i=1 the up row
+// FFN+o, i=2/3 the o+8 pair, o = ob + 8*(i/2)), both halves of a pair
+// in the same lane, the weight keeping its original [2*FFN][K] layout
+// (pure pointer remap, no repack). The epilogue is byte-exact with
+// the un-fused path: the split's FC1 stores its fp32 accumulator as
+// half (RNE) and h3_swiglu_scaled_f16 reads it back (float()), takes
+// the silu product, multiplies by 1/256 in fp32, and stores half
+// again — so the fused epilogue does the same f32->f16->f32 round-trip
+// in-register before the scaled silu product. The 1/256 is baked in
+// (the entry is scale-256-only by contract). f16 MMAs are the family
+// 7+ register floor — unlike the bf16 twins there is no emu variant.
+template <ushort TileM, ushort TileN>
+inline void h3_linear_swiglu_scale256_tile_f16(device const half *input,
+                                 device const half *weight,
+                                 device half *output,
+                                 constant linear_swiglu_args &args,
+                                 uint2 tg, uint sg, uint lane) {
+    const uint K = args.input_dim;
+    const uint FFN = args.output_dim;
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 4;
+    constexpr uint SGN = TileN / (FN * 8);
+    static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    // Output columns: TileN weight columns per threadgroup = TileN/2
+    // SwiGLU outputs; each N-simdgroup covers FN*8/2 = 16 of them.
+    const uint ob = tg.y * (TileN / 2) + (sg % SGN) * (FN * 8 / 2) + fm;
+    device const half *x = input + (ulong)row0 * K + 4 * fm;
+    // N tail: a past-FFN output clamps its weight rows to the last
+    // valid pair; the epilogue's store guard drops those outputs, so
+    // the K loop needs no per-load mask (the linear tile's N-tail
+    // trick, per half).
+    device const half *wip[FN];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint o = ob + (i >> 1) * 8;
+        const uint oc = o < FFN ? o : FFN - 1;
+        const uint wrow = (i & 1) ? (FFN + oc) : oc;
+        wip[i] = weight + (ulong)wrow * K + 4 * fn;
+    }
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    for (uint k = 0; k < K; k += 32) {
+        uint2 xv[FM][2];
+        uint4 wv[FN];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                xv[j][e] = *reinterpret_cast<device const uint2 *>(
+                    x + (ulong)(8 * j + e) * K + k);
+#pragma unroll
+        for (uint i = 0; i < FN; ++i)
+            wv[i] = *reinterpret_cast<device const uint4 *>(wip[i] + k);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            vec<half, 2> b[FM];
+#pragma unroll
+            for (uint j = 0; j < FM; ++j)
+                b[j] = vec<half, 2>(h3_pick2_f16(xv[j][0], s),
+                                    h3_pick2_f16(xv[j][1], s));
+#pragma unroll
+            for (uint i = 0; i < FN; ++i) {
+                const vec<half, 2> a(h3_pick4_f16(wv[i], s),
+                                     h3_pick4_f16(wv[i], s + 4));
+#pragma unroll
+                for (uint j = 0; j < FM; ++j)
+                    h3_mma_acc<half>(acc[i][j], a, b[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint p = 0; p < FN / 2; ++p) {
+        const uint o = ob + p * 8;
+        if (o >= FFN) continue;  // N tail: whole output fragments drop
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint row = row0 + 8 * j + e;
+                if (row >= args.rows) continue;
+                const float gate = float(half(acc[2 * p][j][e]));
+                const float up = float(half(acc[2 * p + 1][j][e]));
+                output[(ulong)row * FFN + o] =
+                    half(gate / (1.0f + exp(-gate)) * up * (1.0f / 256.0f));
+            }
+    }
+}
+
+#define H3_LINEAR_SWIGLU_SCALE256_TILE_KERNEL_F16(name, tile_m, tile_n)                          \
+    kernel void name(device const half *input [[buffer(0)]],                                    \
+                     device const half *weight [[buffer(1)]],                                    \
+                     device half *output [[buffer(2)]],                                          \
+                     constant linear_swiglu_args &args [[buffer(3)]],                            \
+                     uint2 tg [[threadgroup_position_in_grid]],                                   \
+                     uint sg [[simdgroup_index_in_threadgroup]],                                 \
+                     uint lane [[thread_index_in_simdgroup]]) {                                   \
+        h3_linear_swiglu_scale256_tile_f16<tile_m, tile_n>(input, weight, output, args,          \
+                                                           tg, sg, lane);                        \
+    }
+
+H3_LINEAR_SWIGLU_SCALE256_TILE_KERNEL_F16(h3_linear_swiglu_scale256_m32n256_f16, 32, 256)
+
 #endif /* H3_GPU_FAMILY >= 7 (f16 tiles) */
 
 #if defined(H3_GPU_FAMILY) && H3_GPU_FAMILY >= 9

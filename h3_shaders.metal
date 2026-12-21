@@ -96,4 +96,6 @@ using namespace mpp::tensor_ops;
 // pack is now align4-tap padded), conv->dense grew the c8 disjunct.
 // 28: K4a — the fused FC1+SwiGLU tiles landed (h3_linear_swiglu_m32n256
 // _bf16 / _bf16_emu, new kernel names + linear_swiglu_args).
-#define H3_K1_THIN_RIPPED 28
+// 29: K4a-2 — the fused FC1+SwiGLU f16 scale-256 tile landed
+// (h3_linear_swiglu_scale256_m32n256_f16, new kernel name).
+#define H3_K1_THIN_RIPPED 29
