@@ -205,7 +205,12 @@ static int h3_gpu_require_elements(H3GPU *gpu, const h3_gpu_tensor *tensor,
         return 0;
     }
     if (TENSOR(tensor).elements < elements) {
-        h3_gpu_set_error(gpu, @"%@ tensor too small (%@ < %@)", label, TENSOR(tensor).elements, elements);
+        /* %zu, not %@: the counts are size_t primitives — passing them
+         * to object placeholders made CFString dereference the raw
+         * integers as pointers and segfault here, turning every
+         * too-small decline into a crash instead of an error. */
+        h3_gpu_set_error(gpu, @"%@ tensor too small (%zu < %zu)", label,
+                         TENSOR(tensor).elements, elements);
         return 0;
     }
     return 1;
@@ -915,6 +920,9 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             // K7 increment 16: the D=72 (vision encoder) emulated
             // staged kernel — 72 zero-pads to the 64-dim QK block.
             [names addObject:@"h3_sdpa_flash_d72_staged8_emu_bf16"];
+            // K7 inc 36: the D=64 (4b vision encoder) twin — 64 is one
+            // clean QK block, the d72 body minus its tail.
+            [names addObject:@"h3_sdpa_flash_d64_staged8_emu_bf16"];
             [names addObject:@"h3_sdpa_vt_u16"];
             // K7 increment 15: the f32 head_dim-64 twin (video VAE
             // decoder attention), staged structure — no V^T pre-pass.
@@ -2924,6 +2932,12 @@ static int h3_sdpa_flash_bf16_d72(h3_gpu *opaque, h3_gpu_tensor *output,
                                   const h3_gpu_tensor *value,
                                   uint32_t sequence, uint32_t heads,
                                   float scale);
+static int h3_sdpa_flash_bf16_d64(h3_gpu *opaque, h3_gpu_tensor *output,
+                                  const h3_gpu_tensor *query,
+                                  const h3_gpu_tensor *key,
+                                  const h3_gpu_tensor *value,
+                                  uint32_t sequence, uint32_t heads,
+                                  float scale);
 static int h3_sdpa_flash_f32_d256_causal(h3_gpu *opaque,
                                          h3_gpu_tensor *output,
                                          const h3_gpu_tensor *query,
@@ -2986,6 +3000,18 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
         if (h3_sdpa_flash_bf16_d72(opaque, output, query, key, value,
                                    sequence, heads, scale)) return 1;
     }
+    /* K7 inc 36: bf16 non-causal batch-1 ROW-MAJOR head_dim-64 SDPA
+     * (the 4b Qwen vision tower — head_dim 64 where the 8b/32b towers
+     * are 72) rides the D=64 staged8 emu kernel: the d72 clone minus
+     * its tail, since 64 is exactly one QK block (no zero-padded
+     * chunks, no guarded loads, no tail-step skip). Same gate shape
+     * as the d72 entry — row-major only, head-major callers decline. */
+    if (input_dtype == H3_GPU_BF16 && output_dtype == H3_GPU_BF16 &&
+        batch == 1 && !causal && !outputHeadMajor && head_dim == 64 &&
+        !headMajor) {
+        if (h3_sdpa_flash_bf16_d64(opaque, output, query, key, value,
+                                   sequence, heads, scale)) return 1;
+    }
     /* K7 increment 17: f32 CAUSAL head_dim-256 SDPA (the audio VAE
      * encoder — f32, 8 heads, batch 2) rides the device-direct causal
      * flash kernel: the last SDPA graph surface. Batched (grid z) with
@@ -3002,10 +3028,10 @@ static int h3_gpu_sdpa_impl(h3_gpu *opaque,
     }
     /* K7 inc 32: MPSGraph is retired. The flash gates above cover every
      * production SDPA surface (video VAE decoder f32 d64, Qwen vision
-     * bf16 d72, audio VAE encoder f32 d256 causal); a shape outside
-     * them has no route left — a decline is a hard error, the same
-     * precedent the DiT flash entries took when their graph fallback
-     * went. */
+     * bf16 d72, 4b Qwen vision bf16 d64, audio VAE
+     * encoder f32 d256 causal); a shape outside them has no route left
+     * — a decline is a hard error, the same precedent the DiT flash
+     * entries took when their graph fallback went. */
     h3_gpu_set_error(gpu,
         @"SDPA outside the native flash gates (batch %u, sequence %u, "
         @"heads %u, head_dim %u, causal %d, head-major %d)",
@@ -3301,6 +3327,25 @@ static int h3_sdpa_flash_f32_d64(h3_gpu *opaque, h3_gpu_tensor *output,
     return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
                                   1, sequence, heads, 64, scale, 0,
                                   H3_GPU_F32, @"h3_sdpa_flash_staged_f32",
+                                  1, 64, nil, 256);
+}
+
+// K7 inc 36: the bf16 head_dim-64 flash entry (the 4b Qwen vision
+// tower). The D=64 staged8 emu kernel is the d72 clone minus its
+// tail — 64 is exactly one QK block, so there are no zero-padded
+// chunks, no guarded loads, and no tail-step skip. Same one-dispatch
+// staged structure (the V transpose folded into the cooperative
+// load); no mode hatch — the A/B is dev-disable-sdpa-flash.
+static int h3_sdpa_flash_bf16_d64(h3_gpu *opaque, h3_gpu_tensor *output,
+                                  const h3_gpu_tensor *query,
+                                  const h3_gpu_tensor *key,
+                                  const h3_gpu_tensor *value,
+                                  uint32_t sequence, uint32_t heads,
+                                  float scale) {
+    return h3_sdpa_flash_dispatch(opaque, output, query, key, value,
+                                  1, sequence, heads, 64, scale, 0,
+                                  H3_GPU_BF16,
+                                  @"h3_sdpa_flash_d64_staged8_emu_bf16",
                                   1, 64, nil, 256);
 }
 
@@ -5493,8 +5538,14 @@ int h3_gpu_vision_qkv_rope(
                               @"vision RoPE sine") ||
         !h3_gpu_require_dtype(gpu, query, count, dtype, @"vision query") ||
         !h3_gpu_require_dtype(gpu, key, count, dtype, @"vision key") ||
-        !h3_gpu_require_dtype(gpu, value, count, dtype, @"vision value") ||
-        rope_half * 2 != head_dim) return 0;
+        !h3_gpu_require_dtype(gpu, value, count, dtype, @"vision value"))
+        return 0;
+    if (rope_half * 2 != head_dim) {
+        h3_gpu_set_error(gpu, @"vision RoPE half %u does not pair head_dim "
+                              @"%u (needs half = head_dim / 2)",
+                         rope_half, head_dim);
+        return 0;
+    }
     qkv_args args = {sequence, heads, head_dim, rope_half, 0, 0.0f};
     NSString *name = [NSString stringWithFormat:@"h3_vision_qkv_rope_%@",
                                           h3_gpu_dtype_kernel_suffix(gpu, dtype)];

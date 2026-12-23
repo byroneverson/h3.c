@@ -412,16 +412,19 @@ static void run_f32_d64_case(h3_gpu *gpu, uint32_t sequence,
     free(got);
 }
 
-// K7 inc 16: the bf16 head_dim-72 flash kernel through the production
-// h3_gpu_sdpa entry (which routes bf16 non-causal batch-1 row-major
-// D=72 to h3_sdpa_flash_bf16_d72). 72 = 64 + 8 zero-pads to the
-// family's 64-dim QK block inside h3_sdpa_flash_d72_staged8_emu_bf16.
-// Same contract as the f32 d64 case: one direct dispatch, the
-// mps_sdpa counter must not move. The emu route is family 7+ on every
-// generation (the native D=72 twin is a deferred follow-up).
-static void run_bf16_d72_case(h3_gpu *gpu, uint32_t sequence,
-                              uint32_t heads, const char *name) {
-    const uint32_t head_dim = 72;
+// K7 inc 16: the bf16 vision-tower flash kernels through the
+// production h3_gpu_sdpa entry (which routes bf16 non-causal batch-1
+// row-major D=72 to h3_sdpa_flash_bf16_d72, and — K7 inc 36 — D=64 to
+// h3_sdpa_flash_bf16_d64, the d72 clone minus its tail). 72 = 64 + 8
+// zero-pads to the family's 64-dim QK block inside
+// h3_sdpa_flash_d72_staged8_emu_bf16; 64 is exactly one QK block, so
+// the d64 kernel carries no tail. Same contract as the f32 d64 case:
+// one direct dispatch, the mps_sdpa counter must not move. The emu
+// route is family 7+ on every generation (the native D-twins are a
+// deferred follow-up).
+static void run_bf16_vision_case(h3_gpu *gpu, uint32_t sequence,
+                                 uint32_t heads, uint32_t head_dim,
+                                 const char *name) {
     const size_t count = (size_t)sequence * heads * head_dim;
     uint16_t *query = malloc(count * sizeof(*query));
     uint16_t *key = malloc(count * sizeof(*key));
@@ -491,9 +494,10 @@ static void run_bf16_d72_case(h3_gpu *gpu, uint32_t sequence,
                 name);
     require(h3_gpu_submit(gpu), "submit failed");
     require(h3_gpu_get_stats(gpu, &after), "cannot read Metal statistics");
-    // The staged d72 kernel is one direct dispatch (no V^T pre-pass).
+    // The staged vision kernels are one direct dispatch (no V^T
+    // pre-pass).
     require(after.direct_dispatches >= before.direct_dispatches + 1,
-            "bf16 d72 flash dispatches did not advance");
+            "bf16 vision flash dispatches did not advance");
     require(h3_gpu_tensor_read(t_output, got, count), "read failed");
     double worst = 0.0;
     size_t worst_i = 0;
@@ -728,7 +732,9 @@ int main(void) {
         }
     }
     // K7 inc 16: the bf16 D=72 twin (vision encoder) through the
-    // production entry.
+    // production entry; K7 inc 36 adds the bf16 D=64 twin (the 4b
+    // vision tower — head_dim 64, production shape S=1008 at 16 heads
+    // for a 384x672 reference frame).
     if (caps.apple7) {
         static const struct {
             uint32_t sequence;
@@ -746,8 +752,28 @@ int main(void) {
             char name[128];
             snprintf(name, sizeof(name), "sdpa flash bf16 d72 %s",
                      d72_shapes[s].shape);
-            run_bf16_d72_case(gpu, d72_shapes[s].sequence,
-                              d72_shapes[s].heads, name);
+            run_bf16_vision_case(gpu, d72_shapes[s].sequence,
+                                 d72_shapes[s].heads, 72, name);
+        }
+        static const struct {
+            uint32_t sequence;
+            uint32_t heads;
+            const char *shape;
+        } d64_shapes[] = {
+            {33, 2, "tail (S=33)"},
+            {129, 4, "multi-tile (S=129)"},
+            {577, 2, "rescale (S=577)"},
+            {1025, 1, "unaligned (S=1025)"},
+            {65, 16, "vision heads (S=65)"},
+            {1008, 16, "4b production (S=1008)"},
+        };
+        for (size_t s = 0;
+             s < sizeof(d64_shapes) / sizeof(d64_shapes[0]); s++) {
+            char name[128];
+            snprintf(name, sizeof(name), "sdpa flash bf16 d64 %s",
+                     d64_shapes[s].shape);
+            run_bf16_vision_case(gpu, d64_shapes[s].sequence,
+                                 d64_shapes[s].heads, 64, name);
         }
     }
     // K7 inc 17: the f32 D=256 causal twin (audio VAE encoder)
