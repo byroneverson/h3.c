@@ -260,11 +260,18 @@ $(BUILD) $(OBJDIR) $(TOBJDIR) $(TESTDIR):
 # real files beside every executable that loads it: build/ (the h3 CLI)
 # and build/tests/ (the test executables). We copy (never symlink) on every
 # run -- cheap for 31 small files, and it dodges the stale-copy trap.
+# The manifest itself must sit beside the executables too: h3 resolves its
+# default source path ("h3_shaders.metal") against the CWD, and the studio
+# spawns h3 with the binary's directory as CWD -- without a copy there,
+# every studio render died with "cannot compile h3_shaders.metal: no such
+# file" while root-CWD runs kept working.
 shader_links:
 	@rm -rf $(BUILD)/shaders $(TESTDIR)/shaders
 	@mkdir -p $(BUILD)/shaders $(TESTDIR)/shaders
 	@cp shaders/*.metal $(BUILD)/shaders/
 	@cp shaders/*.metal $(TESTDIR)/shaders/
+	@cp h3_shaders.metal $(BUILD)/
+	@cp h3_shaders.metal $(TESTDIR)/
 
 # The tests/ object rule must come first: its target pattern would
 # otherwise also match the library rule with a tests/... stem.
