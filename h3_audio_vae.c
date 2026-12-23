@@ -218,8 +218,12 @@ static int load_normalized_conv(audio_context *audio, audio_conv *conv,
      * other dense conv and the masked entry's gate matches this one
      * exactly (no graph fallback behind a packed weight). The static
      * gate here matches the dense entry's; the dispatch-only runtime
-     * gates (rows >= 32, element counts < UINT32_MAX) are far from
-     * binding on every production audio shape.
+     * gate (element counts < UINT32_MAX) is far from binding on every
+     * production audio shape. K7 inc 34 removed the rows >= 32 floor
+     * it used to share the sentence with: the 5-frame still-image
+     * clip's decoder input pre conv runs at rows = 16 (STEREO x
+     * audio_t = 2 x 8), and every tap tile bounds-checks its M tail,
+     * so tiny shapes are exact on the native route.
      * K7 n8 route: the decoder stage-6 residual convs
      * (c_in == c_out == 8, stride 1) join on the quad-tap n8 tile —
      * the third disjunct below; its weight packs zero-padded to

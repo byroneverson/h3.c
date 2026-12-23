@@ -318,11 +318,108 @@ int main(void) {
         free(dense_got);
     }
 
+    /* K7 inc 34: small-rows dense conv1d regression (rows < 32) — the
+     * 5-frame still-image clip's decoder input pre-conv geometry:
+     * batch=STEREO=2, length=audio_t=8, k=7, pad=3, c_out > 32 (the
+     * m128n64 tile), rows = 16. The rows >= 32 floor was inc-27
+     * graph-fallback routing; the graph retired in inc 32 and every
+     * tap tile bounds-checks its M tail (clamped loads, guarded
+     * stores), so tiny shapes are exact on the native route. Mirrors
+     * the production call except c_in/c_out scale (32/64 vs 2048/1024
+     * — the tile's ci loop and N tiling are scale-independent). */
+    {
+        const int tiny_batch = 2, tiny_length = 8, tiny_cin = 32;
+        const int tiny_cout = 64, tiny_kernel = 7, tiny_pad = 3;
+        const int tiny_dil = 1;
+        const int tiny_in_count = tiny_batch * tiny_length * tiny_cin;
+        const int tiny_weight_count = tiny_cout * tiny_cin * tiny_kernel;
+        const int tiny_out_count = tiny_batch * tiny_length * tiny_cout;
+
+        float *tiny_input = calloc(tiny_in_count, sizeof(float));
+        for (int i = 0; i < tiny_in_count; i++)
+            tiny_input[i] = (float)((i * 29) % 103 - 51) / 100.0f;
+
+        float *tiny_weight_oik = calloc(tiny_weight_count, sizeof(float));
+        for (int n = 0; n < tiny_cout; n++)
+            for (int c = 0; c < tiny_cin; c++)
+                for (int k = 0; k < tiny_kernel; k++)
+                    tiny_weight_oik[(n * tiny_cin + c) * tiny_kernel + k] =
+                        (float)((n * 19 + c * 11 + k * 5) % 103 - 51) / 200.0f;
+
+        float *tiny_bias = calloc(tiny_cout, sizeof(float));
+        for (int n = 0; n < tiny_cout; n++)
+            tiny_bias[n] = (float)((n * 7) % 13 - 6) / 50.0f;
+
+        /* CPU reference per batch slice (conv_reference is
+         * batch-implicit: [length][c_in] in, [length][c_out] out). */
+        float *tiny_expected = calloc(tiny_out_count, sizeof(float));
+        for (int b = 0; b < tiny_batch; b++)
+            conv_reference(tiny_expected + (size_t)b * tiny_length * tiny_cout,
+                           tiny_input + (size_t)b * tiny_length * tiny_cin,
+                           tiny_weight_oik, tiny_bias,
+                           tiny_length, tiny_cin, tiny_cout,
+                           tiny_kernel, tiny_pad, tiny_dil);
+
+        h3_gpu_tensor *tiny_input_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, tiny_input, tiny_in_count,
+                                      H3_GPU_F32));
+        h3_gpu_tensor *tiny_weight_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, tiny_weight_oik,
+                                      tiny_weight_count, H3_GPU_F32));
+        h3_gpu_tensor *tiny_bias_gpu = own(
+            &test, h3_gpu_tensor_load(test.gpu, tiny_bias, tiny_cout,
+                                      H3_GPU_F32));
+        h3_gpu_tensor *tiny_output = own(
+            &test, h3_gpu_tensor_new(test.gpu, tiny_out_count, H3_GPU_F32));
+        h3_gpu_tensor *tiny_weight_packed = own(
+            &test, h3_gpu_tensor_new(test.gpu, tiny_weight_count,
+                                     H3_GPU_F32));
+
+        gpu_ok(&test, h3_gpu_begin(test.gpu), "begin dense small rows");
+        gpu_ok(&test,
+               h3_gpu_conv1d_pack_gemm_f32(test.gpu, tiny_weight_packed,
+                                           tiny_weight_gpu, tiny_cin,
+                                           tiny_cout, tiny_kernel,
+                                           tiny_kernel),
+               "conv1d pack gemm weight (small rows)");
+        gpu_ok(&test,
+               h3_gpu_conv1d_dense_f32(
+                   test.gpu, tiny_output, tiny_input_gpu,
+                   tiny_weight_packed, tiny_bias_gpu, tiny_batch,
+                   tiny_length, tiny_cin, tiny_cout, tiny_kernel,
+                   tiny_pad, tiny_dil),
+               "conv1d dense f32 (small rows)");
+        gpu_ok(&test, h3_gpu_submit(test.gpu), "submit dense small rows");
+
+        float *tiny_got = calloc(tiny_out_count, sizeof(float));
+        if (!tiny_got || !h3_gpu_tensor_read(tiny_output, tiny_got,
+                                             tiny_out_count))
+            die("conv1d dense small rows readback");
+        for (int i = 0; i < tiny_out_count; i++) {
+            float diff = fabsf(tiny_got[i] - tiny_expected[i]);
+            if (diff > 2e-5f) {
+                fprintf(stderr,
+                        "FAIL tests/test_audio_gpu.c: conv1d dense small "
+                        "rows: index %d expected %.6f got %.6f (diff %.6e)\n",
+                        i, tiny_expected[i], tiny_got[i], diff);
+                exit(1);
+            }
+        }
+
+        free(tiny_input);
+        free(tiny_weight_oik);
+        free(tiny_bias);
+        free(tiny_expected);
+        free(tiny_got);
+    }
+
     /* K7 inc 28: strided dense conv1d regression (stride > 1, kernel > 1,
      * c_in >= 32) — the encoder downsample surface. Exercises pack_gemm +
      * dense_strided_f32 against the strided CPU reference. Shape mirrors
      * down1 proportions small: batch=1, length=66, c_in=32, c_out=64,
-     * k=4, stride=2, pad=1, dil=1 -> output_length 33 (rows 33 >= 32).
+     * k=4, stride=2, pad=1, dil=1 -> output_length 33 (rows 33; the
+     * inc-34 removal of the rows floor leaves this shape's coverage
+     * unchanged — it never sat near a bound that mattered).
      * Weight OIK [c_out][c_in][k] packed to OKI [c_out][k][c_in] (the
      * pack is stride-independent), then the strided kernel reads it. */
     {
