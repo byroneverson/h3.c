@@ -289,7 +289,14 @@ static int load_latent_normalization(const char *weight_directory,
     return ok;
 }
 
-static int prepare_input(vae_context *vae, h3_gpu_tensor *input,
+/* K7 inc 35: tile_t is the input tile's real temporal extent. The
+ * resident chunk geometry is CHUNK_LATENT_TIME; a short tile (a
+ * latent_time < CHUNK_LATENT_TIME clip) is edge-padded to the geometry
+ * by repeating its last latent frame, and the source stride follows
+ * tile_t, not the resident vae->latent_t. For a full chunk
+ * tile_t == vae->latent_t == CHUNK_LATENT_TIME and the pad branch is
+ * dead, exactly as before. */
+static int prepare_input(vae_context *vae, h3_gpu_tensor *input, int tile_t,
                          h3_gpu_tensor *mean, h3_gpu_tensor *std,
                          char *error, size_t error_size) {
     size_t patch_elements = (size_t)vae->patches * LATENT_CHANNELS;
@@ -303,11 +310,11 @@ static int prepare_input(vae_context *vae, h3_gpu_tensor *input,
     float *std_buffer = h3_gpu_tensor_buffer(std);
     size_t row = 0;
     for (int time = 0; time < CHUNK_LATENT_TIME; time++) {
-        int source_t = time < vae->latent_t ? time : vae->latent_t - 1;
+        int source_t = time < tile_t ? time : tile_t - 1;
         for (int height = 0; height < vae->latent_h; height++)
             for (int width = 0; width < vae->latent_w; width++)
                 for (int channel = 0; channel < LATENT_CHANNELS; channel++) {
-                    size_t source = (((size_t)channel * (size_t)vae->latent_t +
+                    size_t source = (((size_t)channel * (size_t)tile_t +
                         (size_t)source_t) *
                         (size_t)vae->latent_h + (size_t)height) *
                         (size_t)vae->latent_w + (size_t)width;
@@ -825,24 +832,35 @@ static int decoder_decode_chunk(h3_video_vae_decoder *decoder,
                                 char *error, size_t error_size) {
     if (output) memset(output, 0, sizeof(*output));
     if (error && error_size) error[0] = '\0';
-    if (!decoder || !video_latent || !output || // latent_time < 7 ||
+    if (!decoder || !video_latent || !output || latent_time < 1 ||
         chunk < 0 || // chunk > (latent_time - CHUNK_LATENT_TIME) / 5 ||
         frame_offset < -1 || frame_count < 1 ||
         frame_offset + frame_count > FIRST_CHUNK_FRAMES) {
         fail(error, error_size, "invalid resident video vae chunk range arguments");
         return 0;
     }
+    /* K7 inc 35: a short chunk (latent_time < CHUNK_LATENT_TIME — in
+     * practice only latent_time = 2, the 5-frame still-image clip)
+     * carries fewer than the resident 7 latent frames. prepare_input
+     * edge-pads the tile to the resident geometry; the decodable
+     * frames are those whose patch_t = (frame + FRAME_OFFSET) / 4
+     * lands in the real tile, i.e. frame + FRAME_OFFSET <
+     * 4 * tile_t, so frame_count = 4 * tile_t - FRAME_OFFSET (tile_t
+     * = 2 -> 5 frames on patches 0-1: frame 0 -> patch 0 sub 3,
+     * frames 1-4 -> patch 1 subs 0-3). */
+    int tile_t = CHUNK_LATENT_TIME < latent_time ? CHUNK_LATENT_TIME : latent_time;
+    int short_chunk = latent_time < CHUNK_LATENT_TIME;
     int tile_count = decoder->y_axis.count * decoder->x_axis.count;
     float **tiles = calloc((size_t)tile_count, sizeof(*tiles));
     if (!tiles) {
         fail(error, error_size, "out of memory retaining video vae tiles");
         return 0;
     }
-    frame_count = frame_offset >= 0 ? frame_count : FIRST_CHUNK_FRAMES;
+    frame_count = frame_offset >= 0 ? frame_count :
+        (short_chunk ? 4 * tile_t - FRAME_OFFSET : FIRST_CHUNK_FRAMES);
     int ok = 1;
     for (int tile_y = 0; tile_y < decoder->y_axis.count && ok; tile_y++)
         for (int tile_x = 0; tile_x < decoder->x_axis.count && ok; tile_x++) {
-            int tile_t = CHUNK_LATENT_TIME < latent_time ? CHUNK_LATENT_TIME : latent_time;
             h3_gpu_tensor *input = extract_latent_tile(
                 decoder, video_latent,
                 latent_time, decoder->latent_h, decoder->latent_w,
@@ -856,7 +874,7 @@ static int decoder_decode_chunk(h3_video_vae_decoder *decoder,
                 break;
             }
             free_tensor(&decoder->vae.latent);
-            ok = prepare_input(&decoder->vae, input,
+            ok = prepare_input(&decoder->vae, input, tile_t,
                                decoder->mean, decoder->std,
                                error, error_size) &&
                  run_resident_tile(&decoder->vae, error, error_size);
@@ -864,15 +882,13 @@ static int decoder_decode_chunk(h3_video_vae_decoder *decoder,
             if (!ok) break;
             h3_video_frames tile;
             memset(&tile, 0, sizeof(tile));
-            ok = frame_offset >= 0 ?
-                    unpack_frame_range(&decoder->vae,
-                                       frame_offset, frame_count,
-                                       &tile,
-                                       error, error_size) :
-                    unpack_frame_range(&decoder->vae,
-                                       0, decoder->vae.output_frames,
-                                       &tile,
-                                       error, error_size);
+            /* K7 inc 35: one unpack call — the resolved frame_count is
+             * FIRST_CHUNK_FRAMES for a full chunk at offset -1, so the
+             * old two-branch form collapses to this. */
+            ok = unpack_frame_range(&decoder->vae,
+                                    frame_offset >= 0 ? frame_offset : 0,
+                                    frame_count, &tile,
+                                    error, error_size);
             if (ok) {
                 int index = tile_y * decoder->x_axis.count + tile_x;
                 tiles[index] = tile.rgb;
@@ -984,8 +1000,8 @@ int h3_video_vae_decoder_decode(h3_video_vae_decoder *decoder,
                         char *error, size_t error_size) {
     if (output) memset(output, 0, sizeof(*output));
     if (error && error_size) error[0] = '\0';
-    if (!decoder || !video_latent || !output ||
-        /*latent_time < CHUNK_LATENT_TIME ||*/ (latent_time - 2) % 5) {
+    if (!decoder || !video_latent || !output || latent_time < 2 ||
+        (latent_time - 2) % 5) {
         fail(error, error_size, "invalid resident video vae decode arguments");
         return 0;
     }
@@ -1006,6 +1022,13 @@ int h3_video_vae_decoder_decode(h3_video_vae_decoder *decoder,
     }
     h3_gpu_tensor_transfer(decoder->vae.gpu, video_latent);
     int ok = 1;
+    /* K7 inc 35: latent_time = 2 (the 5-frame still-image clip) is a
+     * single short chunk — the decoded frames all go to the output,
+     * with no 17/5 split and no temporal-overlap blend. The convention
+     * (edge-padded tile, 7-position RoPE, frames 0-4 on patches 0-1)
+     * is the one the retired non-resident "two-token diagnostic" path
+     * used; see prepare_input. */
+    int short_chunk = latent_time < CHUNK_LATENT_TIME;
     chunks = chunks ? chunks : 1;
     for (int chunk = 0; chunk < chunks && ok; chunk++) {
         h3_video_frames decoded;
@@ -1020,15 +1043,23 @@ int h3_video_vae_decoder_decode(h3_video_vae_decoder *decoder,
                 decoded.rgb[base + index] = temporal_overlap[base + index] *
                     (1.0f - alpha) + decoded.rgb[base + index] * alpha;
         }
-        memcpy(final_rgb + (size_t)chunk * 17 * frame_elements,
-               decoded.rgb, 17 * frame_elements * sizeof(*final_rgb));
-        memcpy(temporal_overlap, decoded.rgb + 17 * frame_elements,
-               5 * frame_elements * sizeof(*temporal_overlap));
+        if (short_chunk) {
+            memcpy(final_rgb, decoded.rgb,
+                   (size_t)output_frames * frame_elements *
+                       sizeof(*final_rgb));
+        } else {
+            memcpy(final_rgb + (size_t)chunk * 17 * frame_elements,
+                   decoded.rgb, 17 * frame_elements * sizeof(*final_rgb));
+            memcpy(temporal_overlap, decoded.rgb + 17 * frame_elements,
+                   5 * frame_elements * sizeof(*temporal_overlap));
+        }
         h3_video_frames_free(&decoded);
     }
-    if (ok) {
+    if (ok && !short_chunk) {
         memcpy(final_rgb + (size_t)chunks * 17 * frame_elements,
                temporal_overlap, 5 * frame_elements * sizeof(*final_rgb));
+    }
+    if (ok) {
         output->frames = output_frames;
         output->height = pixel_h;
         output->width = pixel_w;
