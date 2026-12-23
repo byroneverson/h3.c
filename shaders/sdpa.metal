@@ -2245,6 +2245,244 @@ kernel void h3_sdpa_flash_d72_staged8_emu_bf16(device const ushort *query [[buff
     }
 }
 // =====================================================================
+// K7 inc 36: the D=64 (4b Qwen vision encoder) twin of the D=72
+// emulated staged kernel. 64 is exactly one QK block, so the clone
+// is the d72 body minus its tail: no zero-padded staged chunks, no
+// guarded Q load, no tail-step skip — the Q-side form is the D=128
+// kernel's unguarded one. Staged row stride KS = 72 halves (64 real
+// + 8 bank pad): nine uint4 per row keeps the padding odd, the same
+// bank discipline as the 128/136 and 72/136 strides. The pad uint4
+// is never written nor read — the QK reads at most chunks fn and
+// fn + 1 with fn <= 6 — and one staging pass covers the eight real
+// chunks exactly (256 threads, one uint4 each per token tile).
+// Same family limits as the d72 entry: family 7+ (families 7-8 are
+// the only bf16 vision route; family 9+ runs the emu until the
+// native D-twin A/B says otherwise), never exceed 12 simdgroups;
+// grid {ceil(sequence / 64), heads}, 256 threads.
+// =====================================================================
+
+kernel void h3_sdpa_flash_d64_staged8_emu_bf16(device const ushort *query [[buffer(0)]],
+                               device const ushort *key [[buffer(1)]],
+                               device const ushort *value [[buffer(2)]],
+                               device ushort *output [[buffer(3)]],
+                               constant sdpa_flash_args &args [[buffer(4)]],
+                               uint2 tg [[threadgroup_position_in_grid]],
+                               uint sg [[simdgroup_index_in_threadgroup]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    constexpr uint D = 64;    // head_dim (host gate)
+    constexpr uint N = 32;    // key tile
+    constexpr uint KS = 72;   // staged row stride in halves: 64 real
+                              // + 8 bank pad (nine uint4, odd)
+    // Staged K tile, token-major with bank-spread rows (nine uint4 per
+    // row keeps the padding odd); V staged dim-major below (E5.1).
+    // Each tile is read from device memory once per threadgroup
+    // instead of once per simdgroup.
+    threadgroup uint4 tg_K[N * KS / 8];
+    threadgroup uint4 tg_VT[(D + 8) * N / 8];
+    threadgroup ushort *tg_VTs =
+        reinterpret_cast<threadgroup ushort *>(tg_VT);
+
+    const uint S = args.sequence;
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint head = tg.y;
+    // This lane's fused query rows are row and row + 1, the columns
+    // of its fragments (as the direct family's tile). Padded rows
+    // clamp to the last real row; their outputs are never stored.
+    const uint row = tg.x * 64 + sg * 8 + fn;
+    const uint qrow0 = min(row, S - 1);
+    const uint qrow1 = min(row + 1, S - 1);
+
+    device const ushort *q_base = query + ulong(head) * args.q_head_stride;
+    device const ushort *k_base = key + ulong(head) * args.k_head_stride;
+    // V has the same [row, head, dim] layout as K (raw value buffer;
+    // this variant stages it directly, so there is no V^T pre-pass).
+    device const ushort *v_base = value + ulong(head) * args.k_head_stride;
+    device ushort *o_base = output + ulong(head) * args.o_head_stride;
+
+    // Q^T fragments in registers: one 64-dim block; every step's
+    // dimension is < 64, so the load is unguarded (the D=128
+    // kernel's form) — no tail, no zeros.
+    uint qreg[1][8];
+    {
+        device const ushort *q0 = q_base + qrow0 * args.q_row_stride;
+        device const ushort *q1 = q_base + qrow1 * args.q_row_stride;
+#pragma unroll
+        for (uint t = 0; t < 8; ++t) {
+            const uint d = h3_attn_block_dimension(fm, t);
+            qreg[0][t] = uint(q0[d]) | (uint(q1[d]) << 16);
+        }
+    }
+
+    // O^T tiles: dimension 8 d + fm of rows (row, row + 1).
+    float2 output_acc[D / 8];
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d)
+        output_acc[d] = float2(0.0f);
+    float2 row_max(-INFINITY), row_sum(0.0f);
+
+    const uint tid = sg * 32 + lane;
+    const uint tiles = (S + N - 1) / N;
+    for (uint tile = 0; tile < tiles; ++tile) {
+        const uint token_start = tile * N;
+        // Cooperative staged load: one uint4 per thread apiece for K
+        // and V — 256 threads cover the 32 x 8 real chunks exactly.
+        // The token index rides the low bits (st = tid & 31) so the
+        // V scatter's consecutive lanes hit consecutive banks. Tail
+        // tokens clamp to the last real row (finite; the softmax
+        // masks them, and 0 x finite never poisons the PV products).
+        {
+            const uint st = tid & 31;         // staged token 0..31
+            const uint chunk = tid >> 5;      // uint4 column 0..7
+            const uint src = min(token_start + st, S - 1);
+            tg_K[st * (KS / 8) + chunk] =
+                *reinterpret_cast<device const uint4 *>(
+                    k_base + ulong(src) * args.k_row_stride + chunk * 8);
+        }
+        {
+            const uint st = tid & 31;
+            const uint chunk = tid >> 5;
+            const uint src = min(token_start + st, S - 1);
+            const uint4 vw =
+                *reinterpret_cast<device const uint4 *>(
+                    v_base + ulong(src) * args.k_row_stride +
+                    chunk * 8);
+            // Fold the V transpose into staging (E4-style):
+            // scatter this token row's eight value halves to
+            // their dim-major slots.
+            const uint d0 = chunk * 8;
+            tg_VTs[(d0 + 0) * N + st] = ushort(vw.x);
+            tg_VTs[(d0 + 1) * N + st] = ushort(vw.x >> 16);
+            tg_VTs[(d0 + 2) * N + st] = ushort(vw.y);
+            tg_VTs[(d0 + 3) * N + st] = ushort(vw.y >> 16);
+            tg_VTs[(d0 + 4) * N + st] = ushort(vw.z);
+            tg_VTs[(d0 + 5) * N + st] = ushort(vw.z >> 16);
+            tg_VTs[(d0 + 6) * N + st] = ushort(vw.w);
+            tg_VTs[(d0 + 7) * N + st] = ushort(vw.w >> 16);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // S^T tiles s: one staged K read per (b, s); each tile sums
+        // its (b, t) steps in order. One block — no tail skip.
+        float2 scores[4];
+#pragma unroll
+        for (uint s = 0; s < 4; ++s)
+            scores[s] = float2(0.0f);
+#pragma unroll
+        for (uint b = 0; b < (D + 63) / 64; ++b)
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                // This lane's sixteen key elements of one 64-dimension
+                // block: dimensions 8 fn .. 8 fn + 15 of one staged key
+                // token, consumed two per QK step. All eight real
+                // chunks carry data — no zero-filled tail exists at
+                // D=64.
+                const uint token = h3_attn_page_token(fm, s);
+                const uint kx = token * (KS / 8) + 8 * b + fn;
+                const uint4 low = tg_K[kx];
+                const uint4 high = tg_K[kx + 1];
+#pragma unroll
+                for (uint t = 0; t < 8; ++t) {
+                    const uint4 words = t < 4 ? low : high;
+                    const uint j = 2 * ((t >> 1) & 1);
+                    const uint wa = j == 0 ? words.x : words.z;
+                    const uint wb = j == 0 ? words.y : words.w;
+                    const float2 ka = h3_halves_bf16_emu(wa, wb, t & 1);
+                    h3_mma_acc(scores[s], ka,
+                                     h3_pair_bf16_emu(qreg[b][t]));
+                }
+            }
+
+        // Online softmax in the log2 domain: args.scale arrives
+        // pre-multiplied by log2(e) (staged host contract), so exp2
+        // is the native SFU path. Mask the sequence tail; masked
+        // tokens never contribute, whatever the staged buffers hold.
+        // fp32 end to end, as the emu route's other structures do.
+        bool seen[4];
+        float2 local_max(-INFINITY), local_sum(0.0f);
+        // Probabilities stay fp32 for both the denominator and the
+        // PV MMA (the direct kernel's choice; bf16 P would lose
+        // mantissa).
+        float2 wh[4];
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            const uint token = token_start + h3_attn_page_token(fm, s);
+            seen[s] = token < S;
+            float2 score = scores[s] * float2(args.scale, args.scale);
+            scores[s] = float2(seen[s] ? score.x : -INFINITY,
+                               seen[s] ? score.y : -INFINITY);
+            local_max = max(local_max, scores[s]);
+        }
+        // Lane bits 1, 2 and 4 select fm: the other 28 tokens of
+        // these rows live on those lanes.
+        local_max = max(local_max, simd_shuffle_xor(local_max, 2));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 4));
+        local_max = max(local_max, simd_shuffle_xor(local_max, 16));
+        const float2 next_max = max(row_max, local_max);
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            // P^T tile s is the score tile's own fragment:
+            // B[k = fm][n = fn].
+            float2 p(seen[s] ? exp2(scores[s].x - next_max.x) : 0.0f,
+                     seen[s] ? exp2(scores[s].y - next_max.y) : 0.0f);
+            wh[s] = p;
+            local_sum += p;
+        }
+        local_sum += simd_shuffle_xor(local_sum, 2);
+        local_sum += simd_shuffle_xor(local_sum, 4);
+        local_sum += simd_shuffle_xor(local_sum, 16);
+        const float2 rescale(
+            next_max.x == -INFINITY || next_max.x == row_max.x
+                ? 1.0f : exp2(row_max.x - next_max.x),
+            next_max.y == -INFINITY || next_max.y == row_max.y
+                ? 1.0f : exp2(row_max.y - next_max.y));
+        row_sum = row_sum * rescale + local_sum;
+        row_max = next_max;
+        if (simd_any(rescale.x != 1.0f || rescale.y != 1.0f)) {
+#pragma unroll
+            for (uint d = 0; d < D / 8; ++d)
+                output_acc[d] *= rescale;
+        }
+
+        // O^T tile d += V^T x P^T. tg_VT is dim-major (E5.1), so this
+        // lane's eight value tokens (4 fn .. 4 fn + 7) at dimension
+        // 8 d + fm are one aligned uint4 read, unpacked in registers
+        // into the same four MMA-step pairs the staged family uses.
+#pragma unroll
+        for (uint d = 0; d < D / 8; ++d) {
+            const uint dim = 8 * d + fm;
+            const uint t0 = 4 * fn;
+            const uint4 v = tg_VT[(dim * N + t0) / 8];
+            const float2 va = h3_halves_bf16_emu(v.x, v.y, false);
+            const float2 vb = h3_halves_bf16_emu(v.x, v.y, true);
+            const float2 vc = h3_halves_bf16_emu(v.z, v.w, false);
+            const float2 vd = h3_halves_bf16_emu(v.z, v.w, true);
+            h3_mma_acc(output_acc[d], va, wh[0]);
+            h3_mma_acc(output_acc[d], vb, wh[1]);
+            h3_mma_acc(output_acc[d], vc, wh[2]);
+            h3_mma_acc(output_acc[d], vd, wh[3]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Normalize the finished rows and store bf16. A valid row always
+    // sees at least one key, so row_sum is positive; the guard only
+    // covers the padded rows, which are never stored anyway.
+    const float inv0 = row_sum.x > 0.0f ? 1.0f / row_sum.x : 0.0f;
+    const float inv1 = row_sum.y > 0.0f ? 1.0f / row_sum.y : 0.0f;
+#pragma unroll
+    for (uint d = 0; d < D / 8; ++d) {
+        const uint dim = 8 * d + fm;
+        if (row < S)
+            o_base[ulong(row) * args.o_row_stride + dim] =
+                h3_f32_to_bf16(output_acc[d].x * inv0);
+        if (row + 1 < S)
+            o_base[ulong(row + 1) * args.o_row_stride + dim] =
+                h3_f32_to_bf16(output_acc[d].y * inv1);
+    }
+}
+// =====================================================================
 // K7 increment 15b, f16 twin: the eight-simdgroup staged structure
 // with the f16 route's numerics — packed half operands (hardware
 // half x half MMA, fp32 accumulate), the running maximum and the

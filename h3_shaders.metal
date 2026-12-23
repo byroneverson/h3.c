@@ -132,4 +132,8 @@ using namespace mpp::tensor_ops;
 // exclusive in m32n256, and the fusion ceiling was <=1.3% regardless,
 // so dev_disable_fused_qkv_rope now defaults true: production keeps
 // the 2-dispatch split; the fused kernel stays reachable by knob.
-#define H3_K1_THIN_RIPPED 37
+// 38: K7 inc 36 — the D=64 vision-tower flash kernel landed
+// (h3_sdpa_flash_d64_staged8_emu_bf16, the d72 clone minus its tail;
+// new kernel name under one manifest string, so the stale-library
+// collision above demands the bust).
+#define H3_K1_THIN_RIPPED 38

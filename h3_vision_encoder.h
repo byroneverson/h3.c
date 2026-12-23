@@ -6,7 +6,6 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define H3_VISION_OUTPUT_WIDTH 5120u
 #define H3_VISION_DEEPSTACKS 3u
 
 typedef struct {
@@ -22,8 +21,14 @@ typedef void (*h3_vision_progress)(int completed_layers, int total_layers,
                                    void *opaque);
 
 /* Encode one image or one two-frame video block. Pixels are F32 [T,3,H,W] in
- * [0,1], T is 1 or 2, and H/W are multiples of 32. The output owns BF16 Qwen
- * presentation rows and three same-shaped deepstack additions. */
+ * [0,1], T is 1 or 2, and H/W are multiples of 32. The tower spec (depth,
+ * hidden, heads, intermediate, merger output width, deepstack taps) is read
+ * from the encoder's config.json "vision_config" and cross-checked against
+ * the weight shapes. The output owns BF16 Qwen presentation rows and three
+ * same-shaped deepstack additions, each row at the encoder's LLM hidden
+ * width (vision_config out_hidden_size — 2560 for 4b, 4096 for 8b, 5120 for
+ * 32b); the text encoder's adapter lifts these spans to the DiT width
+ * downstream. */
 int h3_vision_encode_bf16(const char *weight_directory,
                           const char *shader_source_path,
                           const float *pixels, int frames,
