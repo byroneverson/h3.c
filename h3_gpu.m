@@ -4403,9 +4403,14 @@ int h3_gpu_conv1d_pack_cin1_f32(h3_gpu *opaque, h3_gpu_tensor *output,
 // permutes once at load; the pack is stride-independent). Routes to the
 // tap-outer MMA tile: m256n32 for c_out <= 32 (the n64 tile wastes
 // >=75% of the MMA work there), m128n64 otherwise (fills N exactly at
-// 64, fewer B re-stream passes above). Declines families below 7,
-// c_in % 32 != 0, and rows < 32 (dispatch-bound tiny shapes) so the
-// caller falls back to the graph.
+// 64, fewer B re-stream passes above). Declines families below 7 and
+// c_in % 32 != 0. K7 inc 34: the rows < 32 floor is gone — it was
+// inc-27 graph-fallback routing ("dispatch-bound tiny shapes"), and the
+// graph retired in inc 32, leaving the decline a silent dead end (the
+// packed weight has no fallback). Every tile bounds-checks its tails
+// (clamped M loads, guarded M/N stores), so any rows >= 1 is exact;
+// the 5-frame still-image clip needs rows = 16 at the decoder input
+// pre conv (STEREO x audio_t = 2 x 8).
 int h3_gpu_conv1d_dense_strided_f32(
                       h3_gpu *opaque, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
@@ -4444,7 +4449,9 @@ int h3_gpu_conv1d_dense_strided_f32(
                                          1) /
                                         stride + 1);
     const uint64_t rows = (uint64_t)batch * output_length;
-    if (rows < 32) return 0;
+    // K7 inc 34: no rows floor — inc 27's rows < 32 decline routed
+    // dispatch-bound tiny shapes to the (now retired) graph; the tiles
+    // clamp/guard their M tails, so rows >= 1 is exact here.
     // The kernel's gather/store bases are uint (the 64-bit path cost
     // real ALU in the first cut's profile): gate the element counts
     // below UINT32_MAX. Largest production shape ~41M — far under.

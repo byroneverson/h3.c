@@ -408,9 +408,11 @@ int h3_gpu_conv1d_pack_cin1_f32(h3_gpu *gpu, h3_gpu_tensor *output,
 // the output length is the strided formula
 // (length + 2*padding - dilation*(kernel-1) - 1) / stride + 1; the
 // weight pack and input_channels % 32 == 0 requirement are unchanged
-// (the pack is stride-independent). Families below 7 and rows < 32
-// decline — a hard error for the caller (inc 32: the graph is
-// retired).
+// (the pack is stride-independent). Families below 7 decline — a hard
+// error for the caller (inc 32: the graph is retired). K7 inc 34: the
+// rows < 32 decline is gone with it — the tap tiles bound-check their
+// M tails, so any rows >= 1 is exact (the 5-frame still-image clip's
+// decoder input pre conv runs at rows = 16).
 int h3_gpu_conv1d_dense_strided_f32(
                       h3_gpu *gpu, h3_gpu_tensor *output,
                       const h3_gpu_tensor *input,
