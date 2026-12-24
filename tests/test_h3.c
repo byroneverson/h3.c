@@ -4,6 +4,7 @@
 #include "h3_safetensors.h"
 #include "h3_terminal.h"
 #include "h3_config.h"
+#include "h3_video_encoder.h"
 
 #include <math.h>
 #include <stdint.h>
@@ -67,6 +68,105 @@ static void test_temporal_and_canvas(void) {
     CHECK(h3_reference_video_canvas(640, 360, &width, &height));
     CHECK(width == 640 && height == 352);
     CHECK(!h3_reference_video_canvas(0, 360, &width, &height));
+}
+
+static void check_video_tile_axis(const h3_video_tile_axis *axis,
+                                  int extent) {
+    CHECK(axis->starts != NULL);
+    CHECK(axis->count >= 1);
+    CHECK(axis->length >= 16 && axis->length % 16 == 0);
+    CHECK(axis->length <= extent);
+    CHECK(axis->starts[0] == 0);
+    if (axis->count == 1) {
+        CHECK(axis->overlaps == NULL);
+        CHECK(axis->length == extent);
+        CHECK(axis->starts[0] + axis->length == extent);
+        return;
+    }
+    CHECK(axis->overlaps != NULL);
+    CHECK(axis->length >= 96);
+    for (int index = 0; index < axis->count - 1; index++) {
+        CHECK(axis->overlaps[index] >= 64);
+        CHECK(axis->overlaps[index] % 16 == 0);
+        CHECK(axis->overlaps[index] < axis->length);
+        CHECK(axis->starts[index + 1] == axis->starts[index] +
+              axis->length - axis->overlaps[index]);
+    }
+    CHECK(axis->starts[axis->count - 1] + axis->length == extent);
+}
+
+static void check_video_tile_plan(int frames, int height, int width,
+                                  int y_count, int y_length,
+                                  int x_count, int x_length) {
+    h3_video_tile_axis y_axis = {0}, x_axis = {0};
+    char error[256] = {0};
+    CHECK(h3_video_encoder_plan_tiles(frames, height, width, &y_axis, &x_axis,
+                                      error, sizeof(error)));
+    check_video_tile_axis(&y_axis, height);
+    check_video_tile_axis(&x_axis, width);
+    CHECK(y_axis.count == y_count && y_axis.length == y_length);
+    CHECK(x_axis.count == x_count && x_axis.length == x_length);
+    int64_t tile_area = (int64_t)y_axis.length * x_axis.length;
+    CHECK(tile_area <= 256 * 256 * 3 / 2);
+    if (frames >= 56)
+        CHECK(tile_area <= 256 * 256);
+    else
+        CHECK(tile_area * frames <= (int64_t)256 * 256 * 56);
+    h3_video_tile_axis_free(&y_axis);
+    h3_video_tile_axis_free(&x_axis);
+    CHECK(y_axis.starts == NULL && x_axis.starts == NULL);
+}
+
+static void test_video_encoder_tile_plan(void) {
+    check_video_tile_plan(22, 672, 384, 2, 368, 2, 224);
+    check_video_tile_plan(56, 672, 384, 3, 272, 2, 224);
+    check_video_tile_plan(22, 768, 1344, 3, 304, 5, 320);
+    check_video_tile_plan(56, 768, 1344, 3, 304, 9, 208);
+    check_video_tile_plan(1, 256, 256, 1, 256, 1, 256);
+    check_video_tile_plan(1, 3872, 2048, 14, 336, 9, 288);
+    check_video_tile_plan(56, 3872, 2048, 24, 224, 9, 288);
+
+    h3_video_tile_axis y_axis = {0}, x_axis = {0};
+    char error[256] = {0};
+    CHECK(h3_video_encoder_plan_tiles(22, 672, 384, &y_axis, &x_axis,
+                                      error, sizeof(error)));
+    CHECK(y_axis.starts[0] == 0 && y_axis.starts[1] == 304);
+    CHECK(y_axis.overlaps[0] == 64);
+    CHECK(x_axis.starts[0] == 0 && x_axis.starts[1] == 160);
+    CHECK(x_axis.overlaps[0] == 64);
+    h3_video_tile_axis_free(&y_axis);
+    h3_video_tile_axis_free(&x_axis);
+
+    CHECK(h3_video_encoder_plan_tiles(56, 672, 384, &y_axis, &x_axis,
+                                      error, sizeof(error)));
+    CHECK(y_axis.starts[0] == 0 && y_axis.starts[1] == 192 &&
+          y_axis.starts[2] == 400);
+    CHECK(y_axis.overlaps[0] == 80 && y_axis.overlaps[1] == 64);
+    h3_video_tile_axis_free(&y_axis);
+    h3_video_tile_axis_free(&x_axis);
+
+    CHECK(h3_video_encoder_plan_tiles(22, 768, 1344, &y_axis, &x_axis,
+                                      error, sizeof(error)));
+    CHECK(y_axis.starts[0] == 0 && y_axis.starts[1] == 224 &&
+          y_axis.starts[2] == 464);
+    CHECK(y_axis.overlaps[0] == 80 && y_axis.overlaps[1] == 64);
+    CHECK(x_axis.starts[0] == 0 && x_axis.starts[1] == 256 &&
+          x_axis.starts[2] == 512 && x_axis.starts[3] == 768 &&
+          x_axis.starts[4] == 1024);
+    for (int index = 0; index < 4; index++)
+        CHECK(x_axis.overlaps[index] == 64);
+    h3_video_tile_axis_free(&y_axis);
+    h3_video_tile_axis_free(&x_axis);
+
+    error[0] = '\0';
+    CHECK(!h3_video_encoder_plan_tiles(1, 300, 64, &y_axis, &x_axis,
+                                       error, sizeof(error)));
+    CHECK(error[0] != '\0');
+    CHECK(y_axis.starts == NULL && x_axis.starts == NULL);
+    error[0] = '\0';
+    CHECK(!h3_video_encoder_plan_tiles(0, 256, 256, &y_axis, &x_axis,
+                                       error, sizeof(error)));
+    CHECK(error[0] != '\0');
 }
 
 static void test_schedule(void) {
@@ -371,6 +471,7 @@ static void test_terminal_zoom(void) {
 
 int main(void) {
     test_temporal_and_canvas();
+    test_video_encoder_tile_plan();
     test_schedule();
     test_dit_reuse_schedule();
     test_layout_tiny();

@@ -19,7 +19,16 @@ enum {
     GROUPS = 32,
     SPATIAL_RATIO = 16,
     TILE_PIXELS = 256,
-    TILE_OVERLAP_MIN = 64
+    TILE_OVERLAP_MIN = 64,
+    /* Multi-tile optimization: a tile must stay long enough to advance by at
+     * least one 16px cell after the worst-case 80px seam overlap. */
+    TILE_LENGTH_MIN = 96,
+    /* Tile area cap: up to 1.5x the 256x256 tile area at short frame counts,
+     * shrinking linearly with frames so tile_area * frames never exceeds the
+     * 256x256-at-56-frames activation envelope (the default render length). */
+    TILE_AREA_SCALE_NUM = 3,
+    TILE_AREA_SCALE_DEN = 2,
+    TILE_FRAME_ANCHOR = 56
 };
 
 static const uint32_t level_channels[LEVELS] = {128, 256, 256, 512, 512, 1024};
@@ -92,12 +101,7 @@ typedef struct {
     int scratch_count;
 } encoder_context;
 
-typedef struct {
-    int count;
-    int length;
-    int *starts;
-    int *overlaps;
-} tile_axis;
+typedef h3_video_tile_axis tile_axis;
 
 static void fail(char *error, size_t error_size, const char *format, ...) {
     if (!error || !error_size) return;
@@ -732,52 +736,178 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
     return latent;
 }
 
-static void tile_axis_free(tile_axis *axis) {
+void h3_video_tile_axis_free(h3_video_tile_axis *axis) {
     if (!axis) return;
     free(axis->starts);
     free(axis->overlaps);
     memset(axis, 0, sizeof(*axis));
 }
 
-static int tile_axis_build(int extent, tile_axis *axis, char *error,
-                           size_t error_size) {
+static int tile_area_cap(int frames) {
+    const int64_t base = (int64_t)TILE_PIXELS * TILE_PIXELS;
+    int64_t cap = base * TILE_AREA_SCALE_NUM / TILE_AREA_SCALE_DEN;
+    if (frames > 0) {
+        int64_t envelope = base * TILE_FRAME_ANCHOR / frames;
+        if (envelope < cap) cap = envelope;
+    }
+    if (cap < base) cap = base;
+    return (int)cap;
+}
+
+/* Uniform tile length for one axis at a given tile count: the shortest
+ * multiple of 16 whose stride coverage with TILE_OVERLAP_MIN seams spans the
+ * extent. Returns 0 when the length would fall below TILE_LENGTH_MIN or
+ * exceed the extent. */
+static int tile_axis_option(int extent, int count, int *length) {
+    if (count < 1) return 0;
+    if (count == 1) {
+        *length = extent;
+        return 1;
+    }
+    int64_t need = (int64_t)extent +
+                   (int64_t)TILE_OVERLAP_MIN * (count - 1);
+    int64_t unit = (int64_t)count * SPATIAL_RATIO;
+    int64_t rounded = ((need + unit - 1) / unit) * SPATIAL_RATIO;
+    if (rounded < TILE_LENGTH_MIN || rounded > extent) return 0;
+    *length = (int)rounded;
+    return 1;
+}
+
+static int tile_axis_build(int extent, int count, int length, tile_axis *axis,
+                           char *error, size_t error_size) {
     memset(axis, 0, sizeof(*axis));
-    if (extent < SPATIAL_RATIO || extent % SPATIAL_RATIO) {
-        fail(error, error_size,
-             "visual encoder extent must be a multiple of %d", SPATIAL_RATIO);
+    if (count < 1 || length < SPATIAL_RATIO ||
+        length % SPATIAL_RATIO || length > extent ||
+        extent < SPATIAL_RATIO || extent % SPATIAL_RATIO) {
+        fail(error, error_size, "invalid visual encoder tile layout");
         return 0;
     }
-    if (extent <= TILE_PIXELS) {
-        axis->count = 1;
-        axis->length = extent;
-        axis->starts = calloc(1, sizeof(*axis->starts));
-        if (!axis->starts) {
-            fail(error, error_size, "out of memory constructing encoder tiles");
+    axis->count = count;
+    axis->length = length;
+    axis->starts = calloc((size_t)count, sizeof(*axis->starts));
+    if (!axis->starts) {
+        fail(error, error_size, "out of memory constructing encoder tiles");
+        return 0;
+    }
+    if (count == 1) {
+        if (length != extent) {
+            h3_video_tile_axis_free(axis);
+            fail(error, error_size, "invalid single visual encoder tile");
             return 0;
         }
         return 1;
     }
-    int count = (extent + TILE_PIXELS - 1) / TILE_PIXELS;
-    while (TILE_PIXELS * count - TILE_OVERLAP_MIN * (count - 1) < extent)
-        count++;
-    axis->starts = calloc((size_t)count, sizeof(*axis->starts));
     axis->overlaps = malloc((size_t)(count - 1) * sizeof(*axis->overlaps));
-    if (!axis->starts || !axis->overlaps) {
-        tile_axis_free(axis);
+    if (!axis->overlaps) {
+        h3_video_tile_axis_free(axis);
         fail(error, error_size, "out of memory constructing encoder tiles");
         return 0;
     }
     for (int index = 0; index < count - 1; index++)
         axis->overlaps[index] = TILE_OVERLAP_MIN;
-    int remaining = TILE_PIXELS * count - TILE_OVERLAP_MIN * (count - 1) -
-                    extent;
+    int remaining = count * length - TILE_OVERLAP_MIN * (count - 1) - extent;
+    if (remaining < 0 || remaining % SPATIAL_RATIO) {
+        h3_video_tile_axis_free(axis);
+        fail(error, error_size, "invalid visual encoder tile coverage");
+        return 0;
+    }
     for (int unit = 0; unit < remaining / SPATIAL_RATIO; unit++)
         axis->overlaps[unit % (count - 1)] += SPATIAL_RATIO;
+    for (int index = 0; index < count - 1; index++) {
+        if (axis->overlaps[index] >= length) {
+            h3_video_tile_axis_free(axis);
+            fail(error, error_size, "visual encoder tile overlap exceeds tile");
+            return 0;
+        }
+    }
     for (int index = 1; index < count; index++)
-        axis->starts[index] = axis->starts[index - 1] + TILE_PIXELS -
+        axis->starts[index] = axis->starts[index - 1] + length -
                               axis->overlaps[index - 1];
-    axis->count = count;
-    axis->length = TILE_PIXELS;
+    if (axis->starts[count - 1] + length != extent) {
+        h3_video_tile_axis_free(axis);
+        fail(error, error_size, "visual encoder tile plan misses extent");
+        return 0;
+    }
+    return 1;
+}
+
+int h3_video_encoder_plan_tiles(int frames, int height, int width,
+                                h3_video_tile_axis *y_axis,
+                                h3_video_tile_axis *x_axis,
+                                char *error, size_t error_size) {
+    if (!y_axis || !x_axis) {
+        fail(error, error_size, "missing visual encoder tile axes");
+        return 0;
+    }
+    memset(y_axis, 0, sizeof(*y_axis));
+    memset(x_axis, 0, sizeof(*x_axis));
+    if (frames < 1) {
+        fail(error, error_size, "invalid visual encoder frame count");
+        return 0;
+    }
+    if (height < SPATIAL_RATIO || height % SPATIAL_RATIO ||
+        width < SPATIAL_RATIO || width % SPATIAL_RATIO) {
+        fail(error, error_size,
+             "visual encoder extent must be a multiple of %d", SPATIAL_RATIO);
+        return 0;
+    }
+    int area_cap = tile_area_cap(frames);
+    int best = 0;
+    int best_y_count = 0, best_y_length = 0;
+    int best_x_count = 0, best_x_length = 0;
+    int64_t best_total = 0;
+    int64_t best_area = 0;
+    int best_tiles = 0;
+    for (int y_count = 1; ; y_count++) {
+        int y_length;
+        if (!tile_axis_option(height, y_count, &y_length)) {
+            if (y_count == 1) {
+                fail(error, error_size, "cannot plan visual encoder height");
+                return 0;
+            }
+            break;
+        }
+        for (int x_count = 1; ; x_count++) {
+            int x_length;
+            if (!tile_axis_option(width, x_count, &x_length)) {
+                if (x_count == 1) {
+                    fail(error, error_size,
+                         "cannot plan visual encoder width");
+                    return 0;
+                }
+                break;
+            }
+            int64_t tile_area = (int64_t)y_length * x_length;
+            if (tile_area > area_cap) continue;
+            int tiles = y_count * x_count;
+            int64_t total = (int64_t)tiles * tile_area;
+            if (!best || total < best_total ||
+                (total == best_total &&
+                 (tiles < best_tiles ||
+                  (tiles == best_tiles && tile_area < best_area)))) {
+                best = 1;
+                best_y_count = y_count;
+                best_y_length = y_length;
+                best_x_count = x_count;
+                best_x_length = x_length;
+                best_total = total;
+                best_tiles = tiles;
+                best_area = tile_area;
+            }
+        }
+    }
+    if (!best) {
+        fail(error, error_size, "cannot fit visual encoder tile area cap");
+        return 0;
+    }
+    if (!tile_axis_build(height, best_y_count, best_y_length, y_axis,
+                         error, error_size) ||
+        !tile_axis_build(width, best_x_count, best_x_length, x_axis,
+                         error, error_size)) {
+        h3_video_tile_axis_free(y_axis);
+        h3_video_tile_axis_free(x_axis);
+        return 0;
+    }
     return 1;
 }
 
@@ -888,20 +1018,16 @@ int h3_video_vae_encode(const char *weight_directory,
         return 0;
     }
     tile_axis y_axis, x_axis;
-    int ok = tile_axis_build(height, &y_axis, error, error_size) &&
-             tile_axis_build(width, &x_axis, error, error_size);
-    if (!ok) {
-        tile_axis_free(&y_axis);
-        tile_axis_free(&x_axis);
+    if (!h3_video_encoder_plan_tiles(frames, height, width, &y_axis,
+                                     &x_axis, error, error_size))
         return 0;
-    }
     encoder_context encoder = {0};
     encoder.gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (encoder.gpu)
         h3_gpu_profile_set_label(encoder.gpu, "video VAE encoder");
     if (encoder.gpu)
         encoder.store = h3_weight_store_open(weight_directory, error, error_size);
-    ok = encoder.gpu && encoder.store &&
+    int ok = encoder.gpu && encoder.store &&
          load_normalization(&encoder, weight_directory, error, error_size) &&
          load_weights(&encoder, error, error_size);
     int tile_count = y_axis.count * x_axis.count;
@@ -932,8 +1058,8 @@ int h3_video_vae_encode(const char *weight_directory,
     if (tiles) for (int index = 0; index < tile_count; index++) free(tiles[index]);
     free(tiles);
     cleanup(&encoder);
-    tile_axis_free(&y_axis);
-    tile_axis_free(&x_axis);
+    h3_video_tile_axis_free(&y_axis);
+    h3_video_tile_axis_free(&x_axis);
     if (!ok) h3_video_latent_free(output);
     return ok;
 }

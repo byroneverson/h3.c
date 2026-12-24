@@ -11,11 +11,16 @@ static void die(const char *message) {
     exit(1);
 }
 
-static int axis_tiles(int extent) {
-    if (extent <= 256) return 1;
-    int count = (extent + 255) / 256;
-    while (256 * count - 64 * (count - 1) < extent) count++;
-    return count;
+static int axis_tiles(int frames, int height, int width) {
+    h3_video_tile_axis y_axis = {0}, x_axis = {0};
+    char error[256];
+    if (!h3_video_encoder_plan_tiles(frames, height, width, &y_axis, &x_axis,
+                                     error, sizeof(error)))
+        die(error);
+    int tiles = y_axis.count * x_axis.count;
+    h3_video_tile_axis_free(&y_axis);
+    h3_video_tile_axis_free(&x_axis);
+    return tiles;
 }
 
 static void progress(int completed, int total, void *opaque) {
@@ -90,7 +95,7 @@ int main(int argc, char **argv) {
            (unsigned long long)got.gpu_stats.submissions);
     if (maximum >= 2e-3 || relative_l2 >= 0.02)
         die("native visual encoder exceeds MLX parity bound");
-    int tiles = axis_tiles(height) * axis_tiles(width);
+    int tiles = axis_tiles(frames, height, width);
     if (got.gpu_stats.submissions != (uint64_t)(18 * tiles))
         die("native visual encoder dispatch structure changed unexpectedly");
     h3_video_latent_free(&got);
