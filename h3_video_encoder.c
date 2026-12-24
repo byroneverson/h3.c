@@ -62,6 +62,22 @@ typedef struct {
     int has_downsample;
 } encoder_level;
 
+/* K2 inc 2: per-context scratch cache for the encoder's intermediate
+ * tensors. Every block/tile used to allocate fresh shared-storage Metal
+ * buffers and free them after submit; first GPU touch of a fresh buffer
+ * faults/zeroes pages at ~20-25 GB/s (measured) instead of the pad/GN
+ * kernels' 200-370 GB/s. Reusing the same buffers across ops and tiles
+ * is bit-exact (kernels overwrite their full extent) and cut the
+ * synthetic production-shape tile from 236.6 to 191.3 ms at T=1 and
+ * 3015.6 to 2546.3 ms at T=22. Exact element-count match keeps the
+ * tensor metadata identical to a fresh allocation. */
+enum { ENCODER_SCRATCH_MAX = 128 };
+
+typedef struct {
+    size_t elements;
+    h3_gpu_tensor *tensor;
+} encoder_scratch;
+
 typedef struct {
     h3_gpu *gpu;
     h3_weight_store *store;
@@ -72,6 +88,8 @@ typedef struct {
     encoder_conv quant;
     float latent_mean[LATENT_CHANNELS];
     float latent_std[LATENT_CHANNELS];
+    encoder_scratch scratch[ENCODER_SCRATCH_MAX];
+    int scratch_count;
 } encoder_context;
 
 typedef struct {
@@ -111,8 +129,42 @@ static void free_norm(encoder_norm *norm) {
     free_tensor(&norm->bias);
 }
 
+static h3_gpu_tensor *scratch_alloc(encoder_context *encoder,
+                                    size_t elements) {
+    for (int index = 0; index < encoder->scratch_count; index++) {
+        if (encoder->scratch[index].elements == elements) {
+            h3_gpu_tensor *tensor = encoder->scratch[index].tensor;
+            encoder->scratch[index] =
+                encoder->scratch[--encoder->scratch_count];
+            return tensor;
+        }
+    }
+    return h3_gpu_tensor_new(encoder->gpu, elements, H3_GPU_F32);
+}
+
+static void scratch_release(encoder_context *encoder,
+                            h3_gpu_tensor *tensor) {
+    if (!tensor) return;
+    if (encoder->scratch_count < ENCODER_SCRATCH_MAX) {
+        encoder_scratch *slot = &encoder->scratch[encoder->scratch_count++];
+        slot->elements = h3_gpu_tensor_elements(tensor);
+        slot->tensor = tensor;
+        return;
+    }
+    h3_gpu_tensor_free(tensor);
+}
+
+static void release_tensor(encoder_context *encoder,
+                           h3_gpu_tensor **tensor) {
+    scratch_release(encoder, *tensor);
+    *tensor = NULL;
+}
+
 static void cleanup(encoder_context *encoder) {
     if (!encoder) return;
+    for (int index = 0; index < encoder->scratch_count; index++)
+        h3_gpu_tensor_free(encoder->scratch[index].tensor);
+    encoder->scratch_count = 0;
     free_conv(&encoder->conv_in);
     for (int level = 0; level < LEVELS; level++) {
         for (int block = 0; block < BLOCKS; block++) {
@@ -465,12 +517,12 @@ static h3_gpu_tensor *run_conv(encoder_context *encoder,
     h3_gpu_tensor *padded = NULL;
     if (conv->depth_front || conv->height_before || conv->height_after ||
         conv->width_before || conv->width_after)
-        padded = h3_gpu_tensor_new(
-            encoder->gpu, tensor_elements(padded_d, padded_h, padded_w,
-                                           conv->input_channels), H3_GPU_F32);
-    h3_gpu_tensor *output = h3_gpu_tensor_new(
-        encoder->gpu, tensor_elements(*output_depth, *output_height,
-                                      *output_width, conv->output_channels), H3_GPU_F32);
+        padded = scratch_alloc(
+            encoder, tensor_elements(padded_d, padded_h, padded_w,
+                                     conv->input_channels));
+    h3_gpu_tensor *output = scratch_alloc(
+        encoder, tensor_elements(*output_depth, *output_height,
+                                 *output_width, conv->output_channels));
     int ok = output && (!((conv->depth_front || conv->height_before ||
                            conv->height_after || conv->width_before ||
                            conv->width_after)) || padded);
@@ -484,9 +536,9 @@ static h3_gpu_tensor *run_conv(encoder_context *encoder,
              gpu_op(encoder, h3_gpu_submit(encoder->gpu), error, error_size,
                     "submit visual encoder convolution");
     }
-    h3_gpu_tensor_free(padded);
+    scratch_release(encoder, padded);
     if (!ok) {
-        h3_gpu_tensor_free(output);
+        scratch_release(encoder, output);
         return NULL;
     }
     return output;
@@ -505,14 +557,16 @@ static h3_gpu_tensor *run_block(encoder_context *encoder,
                                         input_channels);
     size_t pad2_count = tensor_elements(depth + 2, height + 2, width + 2,
                                         output_channels);
-    h3_gpu_tensor *norm1 = h3_gpu_tensor_new(encoder->gpu, input_count, H3_GPU_F32);
-    h3_gpu_tensor *pad1 = h3_gpu_tensor_new(encoder->gpu, pad1_count, H3_GPU_F32);
-    h3_gpu_tensor *hidden = h3_gpu_tensor_new(encoder->gpu, output_count, H3_GPU_F32);
-    h3_gpu_tensor *norm2 = h3_gpu_tensor_new(encoder->gpu, output_count, H3_GPU_F32);
-    h3_gpu_tensor *pad2 = h3_gpu_tensor_new(encoder->gpu, pad2_count, H3_GPU_F32);
-    h3_gpu_tensor *output = h3_gpu_tensor_new(encoder->gpu, output_count, H3_GPU_F32);
+    h3_gpu_tensor *norm1 = scratch_alloc(encoder, input_count);
+    h3_gpu_tensor *pad1 = scratch_alloc(encoder, pad1_count);
+    h3_gpu_tensor *hidden = scratch_alloc(encoder, output_count);
+    h3_gpu_tensor *norm2 = scratch_alloc(encoder, output_count);
+    h3_gpu_tensor *pad2 = scratch_alloc(encoder, pad2_count);
+    h3_gpu_tensor *output = scratch_alloc(encoder, output_count);
+    /* Requesting output_count three times yields three distinct
+     * tensors: the cache pops entries, it never hands one out twice. */
     h3_gpu_tensor *shortcut = block->has_shortcut ?
-        h3_gpu_tensor_new(encoder->gpu, output_count, H3_GPU_F32) : NULL;
+        scratch_alloc(encoder, output_count) : NULL;
     int ok = norm1 && pad1 && hidden && norm2 && pad2 && output &&
              (!block->has_shortcut || shortcut);
     if (!ok) {
@@ -547,14 +601,14 @@ static h3_gpu_tensor *run_block(encoder_context *encoder,
                         "submit visual encoder residual block");
 
 done:
-    h3_gpu_tensor_free(norm1);
-    h3_gpu_tensor_free(pad1);
-    h3_gpu_tensor_free(hidden);
-    h3_gpu_tensor_free(norm2);
-    h3_gpu_tensor_free(pad2);
-    h3_gpu_tensor_free(shortcut);
+    scratch_release(encoder, norm1);
+    scratch_release(encoder, pad1);
+    scratch_release(encoder, hidden);
+    scratch_release(encoder, norm2);
+    scratch_release(encoder, pad2);
+    scratch_release(encoder, shortcut);
     if (!ok) {
-        h3_gpu_tensor_free(output);
+        scratch_release(encoder, output);
         return NULL;
     }
     return output;
@@ -581,8 +635,9 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
                     normalized[destination++] =
                         (pixels[source] - mean[channel]) / deviation[channel];
                 }
-    h3_gpu_tensor *hidden = h3_gpu_tensor_load(
-        encoder->gpu, normalized, pixel_count, H3_GPU_F32);
+    h3_gpu_tensor *hidden = scratch_alloc(encoder, pixel_count);
+    if (!hidden || !h3_gpu_tensor_write(hidden, normalized, pixel_count))
+        hidden = NULL;
     free(normalized);
     if (!hidden) {
         fail(error, error_size, "cannot allocate visual encoder pixels");
@@ -593,7 +648,7 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
     h3_gpu_tensor *next = run_conv(encoder, hidden, &encoder->conv_in,
                                    depth, h, w, &next_d, &next_h, &next_w,
                                    error, error_size);
-    free_tensor(&hidden);
+    release_tensor(encoder, &hidden);
     hidden = next;
     if (!hidden) return NULL;
     depth = next_d; h = next_h; w = next_w;
@@ -605,14 +660,14 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
             next = run_block(encoder, hidden,
                              &encoder->levels[level].blocks[block], depth, h, w,
                              input_channels, channels, error, error_size);
-            free_tensor(&hidden);
+            release_tensor(encoder, &hidden);
             hidden = next;
         }
         if (hidden && encoder->levels[level].has_downsample) {
             next = run_conv(encoder, hidden,
                             &encoder->levels[level].downsample, depth, h, w,
                             &next_d, &next_h, &next_w, error, error_size);
-            free_tensor(&hidden);
+            release_tensor(encoder, &hidden);
             hidden = next;
             depth = next_d; h = next_h; w = next_w;
         }
@@ -623,10 +678,10 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
     size_t hidden_count = tensor_elements(depth, h, w, 1024);
     size_t padded_count = tensor_elements(depth + 2, h + 2, w + 2, 1024);
     size_t moment_count = tensor_elements(depth, h, w, MOMENT_CHANNELS);
-    h3_gpu_tensor *norm = h3_gpu_tensor_new(encoder->gpu, hidden_count, H3_GPU_F32);
-    h3_gpu_tensor *padded = h3_gpu_tensor_new(encoder->gpu, padded_count, H3_GPU_F32);
-    h3_gpu_tensor *moments = h3_gpu_tensor_new(encoder->gpu, moment_count, H3_GPU_F32);
-    h3_gpu_tensor *quant = h3_gpu_tensor_new(encoder->gpu, moment_count, H3_GPU_F32);
+    h3_gpu_tensor *norm = scratch_alloc(encoder, hidden_count);
+    h3_gpu_tensor *padded = scratch_alloc(encoder, padded_count);
+    h3_gpu_tensor *moments = scratch_alloc(encoder, moment_count);
+    h3_gpu_tensor *quant = scratch_alloc(encoder, moment_count);
     int ok = norm && padded && moments && quant;
     if (!ok) {
         fail(error, error_size, "cannot allocate visual encoder output");
@@ -664,11 +719,11 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
                                      encoder->latent_std[channel];
                 }
     free(raw);
-    free_tensor(&hidden);
-    h3_gpu_tensor_free(norm);
-    h3_gpu_tensor_free(padded);
-    h3_gpu_tensor_free(moments);
-    h3_gpu_tensor_free(quant);
+    release_tensor(encoder, &hidden);
+    scratch_release(encoder, norm);
+    scratch_release(encoder, padded);
+    scratch_release(encoder, moments);
+    scratch_release(encoder, quant);
     if (!ok) {
         free(latent);
         return NULL;

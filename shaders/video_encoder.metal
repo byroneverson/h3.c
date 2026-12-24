@@ -22,34 +22,53 @@ kernel void h3_vae_encoder_pad_f32(
                             device float *output [[buffer(1)]],
                             constant vae_encoder_pad_args &args [[buffer(2)]],
                             uint3 gid [[thread_position_in_grid]]) {
-    uint channel = gid.x;
-    uint out_x = gid.y;
-    uint out_height = args.height + args.height_before + args.height_after;
+    /* K2 inc 2: one 256-thread threadgroup per output row; gid.x is the
+     * flat (row, lane) space, so consecutive lanes copy consecutive
+     * output floats (the old (channels, width, plane) 8x4 grid paid a
+     * 32B-sector gather per 16B chunk and millions of tiny groups).
+     * Interior columns are a plain contiguous row copy; only the left
+     * and right reflection borders decode out_x/channel per element. */
+    uint lane = gid.x & 255u;
+    uint row = gid.x >> 8;
+    uint channels = args.channels;
     uint out_width = args.width + args.width_before + args.width_after;
+    uint out_height = args.height + args.height_before + args.height_after;
     uint out_depth = args.depth + args.depth_front;
-    uint plane = gid.z;
-    if (channel >= args.channels || out_x >= out_width ||
-        plane >= args.batch * out_depth * out_height) return;
-    uint out_y = plane % out_height;
-    uint temporal_plane = plane / out_height;
-    uint out_t = temporal_plane % out_depth;
-    uint batch = temporal_plane / out_depth;
-    size_t destination = ((((size_t)batch * out_depth + out_t) * out_height +
-                           out_y) * out_width + out_x) * args.channels +
-                         channel;
+    uint rows = args.batch * out_depth * out_height;
+    if (row >= rows) return;
+    uint row_elements = out_width * channels;
+    size_t out_base = (size_t)row * row_elements;
+    uint out_y = row % out_height;
+    uint temporal = row / out_height;
+    uint out_t = temporal % out_depth;
     if (out_t < args.depth_front) {
-        output[destination] = 0.0f;
+        for (uint element = lane; element < row_elements; element += 256u)
+            output[out_base + element] = 0.0f;
         return;
     }
+    uint batch = temporal / out_depth;
+    uint source_t = out_t - args.depth_front;
     int source_y = h3_reflect_coordinate(
         int(out_y) - int(args.height_before), int(args.height));
-    int source_x = h3_reflect_coordinate(
-        int(out_x) - int(args.width_before), int(args.width));
-    uint source_t = out_t - args.depth_front;
-    size_t source = ((((size_t)batch * args.depth + source_t) * args.height +
-                      uint(source_y)) * args.width + uint(source_x)) *
-                    args.channels + channel;
-    output[destination] = input[source];
+    size_t source_plane = ((size_t)batch * args.depth + source_t) *
+                          args.height + uint(source_y);
+    size_t source_row = source_plane * args.width * channels;
+    uint width_before = args.width_before;
+    uint interior_begin = width_before * channels;
+    uint interior_end = interior_begin + args.width * channels;
+    for (uint element = lane; element < row_elements; element += 256u) {
+        float value;
+        if (element >= interior_begin && element < interior_end) {
+            value = input[source_row + (element - interior_begin)];
+        } else {
+            uint out_x = element / channels;
+            uint channel = element - out_x * channels;
+            int source_x = h3_reflect_coordinate(
+                int(out_x) - int(width_before), int(args.width));
+            value = input[source_row + (size_t)source_x * channels + channel];
+        }
+        output[out_base + element] = value;
+    }
 }
 
 struct vae_encoder_norm_args {
@@ -71,6 +90,12 @@ kernel void h3_vae_encoder_group_norm_silu_f32(
                             uint3 group [[threadgroup_position_in_grid]],
                             uint3 thread_position [[thread_position_in_threadgroup]],
                             uint3 threadgroup_size [[threads_per_threadgroup]]) {
+    /* K2 inc 2: the 256-thread stride is a multiple of channels_per_group
+     * for every encoder shape (4/8/16/32), so a thread visits one fixed
+     * channel and strides over spatial positions. Hoisting the old
+     * per-element integer div/mod out of all three passes keeps the exact
+     * per-thread accumulation order and silu math (bit-exact output);
+     * the generic fallback keeps the old indexing for other shapes. */
     uint row = group.x;
     uint tid = thread_position.x;
     uint rows = args.batch * args.depth * args.groups;
@@ -78,16 +103,43 @@ kernel void h3_vae_encoder_group_norm_silu_f32(
     uint channels_per_group = args.channels / args.groups;
     uint group_index = row % args.groups;
     uint temporal_plane = row / args.groups;
-    uint elements = args.height * args.width * channels_per_group;
+    uint spatial_count = args.height * args.width;
+    uint elements = spatial_count * channels_per_group;
     threadgroup float reductions[256];
     float local = 0.0f;
-    for (uint index = tid; index < elements; index += threadgroup_size.x) {
-        uint spatial = index / channels_per_group;
-        uint channel = group_index * channels_per_group +
-                       index % channels_per_group;
-        size_t source = ((size_t)temporal_plane * args.height * args.width +
-                         spatial) * args.channels + channel;
-        local += input[source];
+    uint fast_channel = 0;
+    uint fast_spatial = 0;
+    uint fast_step = 0;
+    size_t fast_source = 0;
+    size_t fast_stride = 0;
+    float fast_weight = 0.0f;
+    float fast_bias = 0.0f;
+    bool fast = (threadgroup_size.x % channels_per_group) == 0;
+    if (fast) {
+        uint local_channel = tid % channels_per_group;
+        fast_channel = group_index * channels_per_group + local_channel;
+        fast_spatial = tid / channels_per_group;
+        fast_step = threadgroup_size.x / channels_per_group;
+        size_t plane_base = (size_t)temporal_plane * spatial_count *
+                            args.channels + fast_channel;
+        fast_stride = (size_t)fast_step * args.channels;
+        fast_source = plane_base + (size_t)fast_spatial * args.channels;
+        fast_weight = weight[fast_channel];
+        fast_bias = bias[fast_channel];
+        for (uint spatial = fast_spatial; spatial < spatial_count;
+             spatial += fast_step) {
+            local += input[fast_source];
+            fast_source += fast_stride;
+        }
+    } else {
+        for (uint index = tid; index < elements; index += threadgroup_size.x) {
+            uint spatial = index / channels_per_group;
+            uint channel = group_index * channels_per_group +
+                           index % channels_per_group;
+            size_t source = ((size_t)temporal_plane * args.height * args.width +
+                             spatial) * args.channels + channel;
+            local += input[source];
+        }
     }
     reductions[tid] = local;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -97,14 +149,25 @@ kernel void h3_vae_encoder_group_norm_silu_f32(
     }
     float mean = reductions[0] / float(elements);
     local = 0.0f;
-    for (uint index = tid; index < elements; index += threadgroup_size.x) {
-        uint spatial = index / channels_per_group;
-        uint channel = group_index * channels_per_group +
-                       index % channels_per_group;
-        size_t source = ((size_t)temporal_plane * args.height * args.width +
-                         spatial) * args.channels + channel;
-        float centered = input[source] - mean;
-        local = fma(centered, centered, local);
+    if (fast) {
+        size_t source = (size_t)temporal_plane * spatial_count * args.channels +
+                        (size_t)fast_spatial * args.channels + fast_channel;
+        for (uint spatial = fast_spatial; spatial < spatial_count;
+             spatial += fast_step) {
+            float centered = input[source] - mean;
+            local = fma(centered, centered, local);
+            source += fast_stride;
+        }
+    } else {
+        for (uint index = tid; index < elements; index += threadgroup_size.x) {
+            uint spatial = index / channels_per_group;
+            uint channel = group_index * channels_per_group +
+                           index % channels_per_group;
+            size_t source = ((size_t)temporal_plane * args.height * args.width +
+                             spatial) * args.channels + channel;
+            float centered = input[source] - mean;
+            local = fma(centered, centered, local);
+        }
     }
     reductions[tid] = local;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -113,16 +176,27 @@ kernel void h3_vae_encoder_group_norm_silu_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float inverse = rsqrt(reductions[0] / float(elements) + args.epsilon);
-    for (uint index = tid; index < elements; index += threadgroup_size.x) {
-        uint spatial = index / channels_per_group;
-        uint channel = group_index * channels_per_group +
-                       index % channels_per_group;
-        size_t destination =
-            ((size_t)temporal_plane * args.height * args.width + spatial) *
-            args.channels + channel;
-        float value = (input[destination] - mean) * inverse * weight[channel] +
-                      bias[channel];
-        output[destination] = value / (1.0f + exp(-value));
+    if (fast) {
+        size_t source = (size_t)temporal_plane * spatial_count * args.channels +
+                        (size_t)fast_spatial * args.channels + fast_channel;
+        for (uint spatial = fast_spatial; spatial < spatial_count;
+             spatial += fast_step) {
+            float value = (input[source] - mean) * inverse * fast_weight +
+                          fast_bias;
+            output[source] = value / (1.0f + exp(-value));
+            source += fast_stride;
+        }
+    } else {
+        for (uint index = tid; index < elements; index += threadgroup_size.x) {
+            uint spatial = index / channels_per_group;
+            uint channel = group_index * channels_per_group +
+                           index % channels_per_group;
+            size_t destination =
+                ((size_t)temporal_plane * args.height * args.width + spatial) *
+                args.channels + channel;
+            float value = (input[destination] - mean) * inverse * weight[channel] +
+                          bias[channel];
+            output[destination] = value / (1.0f + exp(-value));
+        }
     }
 }
-

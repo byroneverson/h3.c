@@ -141,4 +141,10 @@ using namespace mpp::tensor_ops;
 // reductions[] (both bf16 native and bf16_emu kernels). Rows with
 // key_count >= 33 (query_row >= 32) raced; text-encoder conditioning
 // came out different across runs.
-#define H3_K1_THIN_RIPPED 39
+// 40: K2 inc 2 — encoder pad kernel re-gridded to one threadgroup per
+// output row with contiguous interior copies (kernel body rewrite under
+// the same name; bit-exact values, stale library must not survive).
+// 41: K2 inc 2 — encoder group-norm kernel hoists the fixed-channel
+// spatial indexing out of all three passes (same accumulation order,
+// bit-exact; generic fallback retained).
+#define H3_K1_THIN_RIPPED 41

@@ -4880,9 +4880,13 @@ int h3_gpu_vae_encoder_pad(
     };
     NSString *name = [NSString stringWithFormat:@"h3_vae_encoder_pad_%@",
                                           gpu_dtypes[dtype].str];
-    return h3_gpu_dispatch_3d(gpu, name,
-        MTLSizeMake(channels, output_width,
-                    (NSUInteger)batch * output_depth * output_height),
+    uint64_t rows = (uint64_t)batch * output_depth * output_height;
+    if (rows * 256u > UINT32_MAX) return 0;
+    /* K2 inc 2: one 256-thread threadgroup per output row (flat
+     * (row, lane) thread grid); the kernel loops over the row. */
+    return h3_gpu_dispatch_custom(
+        gpu, name, MTLSizeMake((NSUInteger)rows * 256u, 1, 1),
+        MTLSizeMake(256, 1, 1),
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
             [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:1];
