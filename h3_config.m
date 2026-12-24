@@ -87,7 +87,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"dev-disable-fc1-full-k", @"dev-disable-exact-simd-gate-adaln", @"dev-disable-vector-gate-adaln",
             @"dev-disable-qkv-local-scales", @"dev-disable-qkv-full-k", @"dev-disable-vector-qkv-rope",
             @"dev-nax-split-rows", @"dev-audio-encoder-trace", @"dev-debug-vision",
-            @"dev-debug-vision-steps", @"dev-dit-command-blocks", @"dev-gpu-sampler-window",
+            @"dev-debug-vision-steps", @"dev-gpu-sampler-window",
             @"dev-qwen-prefetch", @"dev-qwen-prefetch-depth", @"dev-vae-tile-pixels",
             @"dev-conv3d-mma-tile", @"dev-token-reduction-scale", @"dev-int8-activation-clip",
             @"dev-token-reduction-blocks", @"dev-token-reduction-early", @"dev-dit-layer-policy",
@@ -521,7 +521,6 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-audio-encoder-trace", config->dev_audio_encoder_trace);
         PARSE_BOOL(@"dev-debug-vision", config->dev_debug_vision);
         PARSE_BOOL(@"dev-debug-vision-steps", config->dev_debug_vision_steps);
-        PARSE_INT(@"dev-dit-command-blocks", config->dev_dit_command_blocks);
         PARSE_INT(@"dev-gpu-sampler-window", config->dev_gpu_sampler_window);
         PARSE_INT(@"dev-qwen-prefetch", config->dev_qwen_prefetch);
         PARSE_INT(@"dev-qwen-prefetch-depth", config->dev_qwen_prefetch_depth);

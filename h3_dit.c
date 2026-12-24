@@ -272,15 +272,6 @@ static void fail(char *error, size_t error_size, const char *format, ...) {
     va_end(arguments);
 }
 
-static unsigned command_block_interval(const h3_dit *dit) {
-    int32_t value = h3_dev_get()->dev_dit_command_blocks;
-    if (value >= 0)
-        return value <= (int32_t)H3_DIT_BLOCKS ? (unsigned)value : 0;
-    if (h3_gpu_has_tensor_ops(dit->gpu))
-        return dit->active_block_count * 3 / 5;
-    return dit->active_block_count == H3_DIT_BLOCKS ? 30u : 0u;
-}
-
 static int gpu_op(h3_dit *dit, int ok, char *error, size_t error_size,
                   const char *operation) {
     if (ok) return 1;
@@ -2973,13 +2964,11 @@ static int run_block(h3_dit *dit, unsigned index, int step,
     return 1;
 }
 
-static int encode_forward(h3_dit *dit, int step, int begin, int submit,
-                          int disable_command_split, char *error,
+static int encode_forward(h3_dit *dit, int step, char *error,
                           size_t error_size) {
 #define OP(call, label) do {                                                    \
     if (!gpu_op(dit, (call), error, error_size, label)) return 0;               \
 } while (0)
-    if (begin) OP(h3_gpu_begin(dit->gpu), "begin DiT forward");
     size_t video_offset = 0;
     size_t audio_offset = 0;
     if (dit->fused_patch_pack) {
@@ -3098,10 +3087,6 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
         OP(h3_gpu_copy(dit->gpu, dit->core_input, 0, dit->hidden, 0,
                             hidden_elements), "save DiT core input");
     if (evaluate_core) {
-        unsigned command_blocks = disable_command_split
-            ? 0 : command_block_interval(dit);
-        if (dit->ssd_streaming) command_blocks = 0;
-        unsigned completed_blocks = 0;
         int carried_attention_adaln = 0;
         int carried_attention_input_quantized = 0;
         for (unsigned block = 0; block < H3_DIT_BLOCKS; block++) {
@@ -3192,11 +3177,6 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
                 if (stream_started) (void)pthread_join(stream_thread, NULL);
                 return 0;
             }
-            completed_blocks++;
-            if (command_blocks &&
-                completed_blocks < dit->active_block_count &&
-                completed_blocks % command_blocks == 0)
-                OP(h3_gpu_continue(dit->gpu), "continue DiT command chain");
             if (stream_started) {
                 int gpu_ok = gpu_op(dit, h3_gpu_submit(dit->gpu),
                                     error, error_size,
@@ -3315,7 +3295,6 @@ static int encode_forward(h3_dit *dit, int step, int begin, int submit,
             dit->video_output, dit->video_rows * VIDEO_PATCH),
            "final video output cast");
     }
-    if (submit) OP(h3_gpu_submit(dit->gpu), "submit DiT forward");
 #undef OP
     return 1;
 }
@@ -3651,14 +3630,22 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
         return 0;
     }
 
-    // TODO: Get rid if this, determine a rational approach if
+    /* Command cadence (A2 package, 2026-12-23, byroneverson): one Metal
+     * command buffer per evaluated step by default — the step loop submits
+     * at the step end, and the lup boundary drains by buffer lifecycle.
+     * dev-gpu-sampler-window is the single pipelining diagnostic: 1
+     * (default) submits every evaluated step, 0 chains the steps unbounded
+     * (encode-ahead), N > 1 drains every N evaluations. The internal block
+     * splitting that used to live here (mid-step command buffers so GPU
+     * execution overlapped CPU encoding, 12a91d3) is gone: its MPSGraph
+     * back-pressure rationale died with the inc-32 graph retirement, and
+     * its 0.5-1.8% M3/M5 wins were never measured on M1 Max, where host
+     * encoding is 0.006% of the denoise wall — the overlap had nothing
+     * left to win. */
     unsigned window = gpu_sampler_window();
-    int disable_command_split = window == 1 &&
-                                h3_dev_get()->dev_dit_command_blocks < 0;
     if (h3_gpu_profile_is_enabled())
-        fprintf(stderr, "h3: sampler encode window is %s; internal split "
-                "%s\n", window ? "bounded" : "unbounded",
-                disable_command_split ? "disabled" : "enabled");
+        fprintf(stderr, "h3: sampler encode window is %s (%u evaluations "
+                "per submit)\n", window ? "bounded" : "unbounded", window);
 
     // Generate noise directly into the latent region of the input buffers
     // (amount 1.0 overwrites in place); no intermediate copy needed.
@@ -3709,7 +3696,7 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
             }
 
             // Forward
-            if (!encode_forward(dit, step, 0, 0, disable_command_split, error, error_size)) {
+            if (!encode_forward(dit, step, error, error_size)) {
                 ok = 0;
                 goto end;
             }
@@ -3803,7 +3790,15 @@ int h3_dit_denoise(h3_dit *dit, h3_config *config,
             int upscale_only = steps_hires <= 0 ||
                                context->config->denoise <= 0.0f;
             if ((step_i + 1) == steps_lores) {
-                // TODO: Figure out all this command splitting, I'm thinking one command per step, one per lup
+                /* Command cadence at the lup boundary (A2 package): the
+                 * lo-res steps submitted per step under the default
+                 * window, so this drain is defensive — but structural:
+                 * lup_free_dit below releases the input buffers any
+                 * in-flight command may reference, so the boundary always
+                 * drains before the swap. Lup's own phases (h3_lup.c:
+                 * input / pad / chunk slice-forward-blend / output) stay
+                 * individually submitted on purpose: those drains are
+                 * activation-memory lifecycle, not scheduling. */
                 if (command_active) {
                     OP(h3_gpu_submit(gpu),
                         "denoise step submit");

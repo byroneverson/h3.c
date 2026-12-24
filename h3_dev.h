@@ -95,7 +95,6 @@ typedef struct {
     bool dev_debug_vision_steps;            /* was H3_DEBUG_VISION_STEPS */
 
     /* --- Numeric tuners (int32_t; -1 = unset = env-unset behavior) --- */
-    int32_t dev_dit_command_blocks;         /* was H3_DIT_COMMAND_BLOCKS (0..50; 0 is a valid value) */
     int32_t dev_gpu_sampler_window;         /* was H3_GPU_SAMPLER_WINDOW (0..1000) */
     int32_t dev_qwen_prefetch;              /* was H3_QWEN_PREFETCH (threads; 0 disables) */
     int32_t dev_qwen_prefetch_depth;        /* was H3_QWEN_PREFETCH_DEPTH (1..6) */

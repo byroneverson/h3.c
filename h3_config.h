@@ -246,7 +246,6 @@ typedef struct {
     bool dev_audio_encoder_trace;
     bool dev_debug_vision;
     bool dev_debug_vision_steps;
-    int32_t dev_dit_command_blocks;      // -1: unset
     int32_t dev_gpu_sampler_window;      // -1: unset
     int32_t dev_qwen_prefetch;           // -1: unset
     int32_t dev_qwen_prefetch_depth;     // -1: unset
@@ -384,7 +383,6 @@ typedef struct {
     .dev_audio_encoder_trace = false, \
     .dev_debug_vision = false, \
     .dev_debug_vision_steps = false, \
-    .dev_dit_command_blocks = -1, \
     .dev_gpu_sampler_window = -1, \
     .dev_qwen_prefetch = -1, \
     .dev_qwen_prefetch_depth = -1, \
