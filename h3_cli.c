@@ -807,10 +807,17 @@ static int generate(h3_cli_state *state, const char *prompt,
     state->display_failed = 0;
     printf("Seed: %" PRIu64 "\n", config->seed);
     fflush(stdout);
+    /* The prompt is per render (typed at h3>, or replayed by !again).
+     * h3_generate reads config->prompt; keep it assigned only for the
+     * call so a config loaded without a prompt (the REPL launch config)
+     * never carries a stale or NULL pointer into the render. */
+    char *previous_prompt = config->prompt;
+    config->prompt = (char *)prompt;
     struct timespec begin, end;
     clock_gettime(CLOCK_MONOTONIC, &begin);
     h3_result *result = h3_generate(state->ctx, config, on_frame, on_progress, callback_opaque);
     clock_gettime(CLOCK_MONOTONIC, &end);
+    config->prompt = previous_prompt;
     if (!result) {
         if (state->progress_active) fputc('\n', stderr);
         fprintf(stderr, "h3: %s\n", h3_last_error(state->ctx));
