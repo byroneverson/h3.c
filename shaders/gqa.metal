@@ -60,6 +60,13 @@ kernel void h3_gqa_causal_bf16(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float maximum = reductions[0];
+    /* Every thread must read reductions[0] (maximum) before anyone
+     * reuses the array for the sum reduction below. Without this
+     * barrier thread 0 can store its local sum into reductions[0]
+     * first, flipping the max for lagging threads and making rows
+     * with key_count > 32 (where more than one simdgroup has exp
+     * work) non-deterministic. */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float local_sum = 0.0f;
     for (uint key_row = tid; key_row < key_count; key_row += threads) {
         float probability = exp(scores[key_row] - maximum);
@@ -133,6 +140,13 @@ kernel void h3_gqa_causal_bf16_emu(
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     float maximum = reductions[0];
+    /* Every thread must read reductions[0] (maximum) before anyone
+     * reuses the array for the sum reduction below. Without this
+     * barrier thread 0 can store its local sum into reductions[0]
+     * first, flipping the max for lagging threads and making rows
+     * with key_count > 32 (where more than one simdgroup has exp
+     * work) non-deterministic. */
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     float local_sum = 0.0f;
     for (uint key_row = tid; key_row < key_count; key_row += threads) {
         float probability = exp(scores[key_row] - maximum);

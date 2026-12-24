@@ -136,4 +136,9 @@ using namespace mpp::tensor_ops;
 // (h3_sdpa_flash_d64_staged8_emu_bf16, the d72 clone minus its tail;
 // new kernel name under one manifest string, so the stale-library
 // collision above demands the bust).
-#define H3_K1_THIN_RIPPED 38
+// 39: GQA causal attention deterministic — missing threadgroup barrier
+// between the max-reduction read and the sum-reduction reuse of
+// reductions[] (both bf16 native and bf16_emu kernels). Rows with
+// key_count >= 33 (query_row >= 32) raced; text-encoder conditioning
+// came out different across runs.
+#define H3_K1_THIN_RIPPED 39
