@@ -81,7 +81,6 @@ static const dev_field s_fields[] = {
     DEV_FIELD(dev_audio_encoder_trace),
     DEV_FIELD(dev_debug_vision),
     DEV_FIELD(dev_debug_vision_steps),
-    DEV_FIELDI(dev_dit_command_blocks),
     DEV_FIELDI(dev_gpu_sampler_window),
     DEV_FIELDI(dev_qwen_prefetch),
     DEV_FIELDI(dev_qwen_prefetch_depth),
@@ -162,7 +161,6 @@ void h3_dev_apply(const h3_config *config) {
     s_dev.dev_audio_encoder_trace = config->dev_audio_encoder_trace;
     s_dev.dev_debug_vision = config->dev_debug_vision;
     s_dev.dev_debug_vision_steps = config->dev_debug_vision_steps;
-    s_dev.dev_dit_command_blocks = config->dev_dit_command_blocks;
     s_dev.dev_gpu_sampler_window = config->dev_gpu_sampler_window;
     s_dev.dev_qwen_prefetch = config->dev_qwen_prefetch;
     s_dev.dev_qwen_prefetch_depth = config->dev_qwen_prefetch_depth;
