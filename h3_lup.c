@@ -530,6 +530,43 @@ end:
     return ok;
 }
 
+// Chunk-window math for the temporal-chunking path — the single source of
+// truth shared by the buffer-sizing pass and the chunk loop. The output
+// window is the chunk's core frames [start, end) extended by
+// TEMPORAL_KERNEL on each side (convolution halo); the input window is
+// that extended by a further TEMPORAL_KERNEL on each side. The blend
+// overlaps are the ACTUAL widths at which neighboring chunks' output
+// windows overlap — the crossfade ramps must be exactly these wide for
+// the per-frame weights to sum to 1.
+typedef struct {
+    int out_start, out_end, out_count;
+    int in_start, in_end, in_count;
+    int slice_start;    // first chunk_out frame that maps to a valid output frame
+    int w_head, w_tail; // blend ramp widths against the previous/next chunk
+} h3_lup_chunk_window;
+
+static void h3_lup_chunk_window_calc(int t, int start, h3_lup_chunk_window *win) {
+    int end = min(t, start + TEMPORAL_CHUNK);
+    win->out_start = max(0, start - TEMPORAL_KERNEL);
+    win->out_end = min(t, end + TEMPORAL_KERNEL);
+    win->out_count = win->out_end - win->out_start;
+    win->in_start = max(0, win->out_start - TEMPORAL_KERNEL);
+    win->in_end = min(t + 2 * TEMPORAL_KERNEL, win->out_end + TEMPORAL_KERNEL);
+    win->in_count = win->in_end - win->in_start;
+    // chunk_out[j] holds the output for padded input frame in_start + j,
+    // i.e. latent frame in_start + j - TEMPORAL_KERNEL. Skipping the
+    // leading partial-halo frames makes slice_out[j] correspond to latent
+    // frame out_start + j.
+    win->slice_start = (win->out_start + TEMPORAL_KERNEL) - win->in_start;
+    // Neighboring output windows overlap; the previous chunk's out_end and
+    // the next chunk's out_start follow from the same math (the chunk
+    // stride is TEMPORAL_CHUNK).
+    int prev_out_end = (start == 0) ? 0 : min(t, start + TEMPORAL_KERNEL);
+    int next_out_start = (end == t) ? 0 : max(0, end - TEMPORAL_KERNEL);
+    win->w_head = (start == 0) ? 0 : max(0, prev_out_end - win->out_start);
+    win->w_tail = (end == t) ? 0 : max(0, win->out_end - next_out_start);
+}
+
 int h3_lup_forward(h3_lup *lup, h3_gpu_tensor **video_latent,
                     int t, int h, int w,
                     h3_lup_progress progress, void *progress_opaque,
@@ -627,8 +664,23 @@ free_input:
         x = x_padded;
     }
 
-    // Allocate activation tensors
-    uint32_t t_chunk_max = t_chunk_used ? TEMPORAL_CHUNK + (TEMPORAL_KERNEL * 2) : t;
+    // Allocate activation tensors. The chunked path sizes buffers to the
+    // ACTUAL maximum input window over the chunks: an interior chunk's
+    // input window is TEMPORAL_CHUNK + 4 * TEMPORAL_KERNEL frames (the old
+    // constant TEMPORAL_CHUNK + 2 * TEMPORAL_KERNEL was too small, and
+    // temporal_slice/conv3d output validation rejected interior chunks).
+    // Sizing to the real max also keeps the memory-conserving chunked path
+    // tight for sequences that only barely exceed TEMPORAL_CHUNK.
+    uint32_t t_chunk_max = t;
+    if (t_chunk_used) {
+        t_chunk_max = 0;
+        for (int start = 0; start < t; start += TEMPORAL_CHUNK) {
+            h3_lup_chunk_window win;
+            h3_lup_chunk_window_calc(t, start, &win);
+            if (win.in_count > (int)t_chunk_max)
+                t_chunk_max = (uint32_t)win.in_count;
+        }
+    }
     size_t x_in_elements = (size_t)b * CHANNELS * t_chunk_max * h * w;
     h3_gpu_tensor *x_in = h3_gpu_tensor_new(gpu, x_in_elements, dtype);
     h3_gpu_tensor *x_in_out = h3_gpu_tensor_new(gpu, x_in_elements, dtype);
@@ -657,14 +709,15 @@ free_input:
         if (!ok) goto free_input;
         report(progress, progress_opaque, progress_count, progress_count);
     } else {
-        // Allocate chunking tensors
+        // Allocate chunking tensors. No separate slice buffer: the chunk
+        // output slice reuses x_out below (every activation buffer is dead
+        // once forward_chunk returns), which saves a full high-res buffer
+        // on the memory-conserving chunked path.
         size_t chunk_in_elements = (size_t)b * c * t_chunk_max * h * w;
         h3_gpu_tensor *chunk_in = h3_gpu_tensor_new(gpu, chunk_in_elements, dtype);
         size_t chunk_out_elements = (size_t)b * c * t_chunk_max * h_out * w_out;
         h3_gpu_tensor *chunk_out = h3_gpu_tensor_new(gpu, chunk_out_elements, dtype);
-        size_t slice_out_elements = (size_t)b * c * t_chunk_max * h_out * w_out;
-        h3_gpu_tensor *slice_out = h3_gpu_tensor_new(gpu, slice_out_elements, dtype);
-        if (!output || !chunk_in || !chunk_out || !slice_out ) { ok = 0; goto free_input; }
+        if (!output || !chunk_in || !chunk_out ) { ok = 0; goto free_input; }
 
 #define CHUNK_OP(call, label) do {                                                            \
     if (!gpu_op(gpu, (call), error, error_size, label)) { ok = 0; goto chunk_end; }    \
@@ -676,50 +729,49 @@ free_input:
         for(int start=0; start < t; start += TEMPORAL_CHUNK) {
             //printf("\nlup chunk start=%u\n", (uint32_t)start);
             //fflush(stdout);
-            // Chunk Split
-            int end = min(t, start + TEMPORAL_CHUNK);
-            // Indices for output chunk: Include start/end blend regions if needed
-            int out_start = max(0, start - TEMPORAL_KERNEL);
-            int out_end = min(t, end + TEMPORAL_KERNEL);
-            int out_count = out_end - out_start;
-            // Indices for input x chunk: Includes start/end blend regions if needed
-            int in_start = max(0, out_start - TEMPORAL_KERNEL);
-            int in_end = min(t + 2 * TEMPORAL_KERNEL, out_end + TEMPORAL_KERNEL);
-            int in_count = in_end - in_start;
+            h3_lup_chunk_window win;
+            h3_lup_chunk_window_calc(t, start, &win);
 
             // Slice chunk input (from x_padded)
             CHUNK_OP(h3_gpu_begin(gpu),
                 "lup chunk slice in begin");
             uint32_t t_padded = t + 2 * TEMPORAL_KERNEL;
-            CHUNK_OP(h3_gpu_temporal_slice(gpu, chunk_in, x, b, c, t_padded, h, w, in_start, in_end),
+            CHUNK_OP(h3_gpu_temporal_slice(gpu, chunk_in, x, b, c, t_padded, h, w, win.in_start, win.in_end),
                 "lup chunk slice in");
             CHUNK_OP(h3_gpu_submit(gpu),
                 "lup chunk slice in submit");
 
-            // Chunk forward
+            // Chunk forward. emb_in is scale_embed_in: scale_embed is freed
+            // before this loop, so passing it was a use-after-free that made
+            // every chunked forward abort in the emb linear.
             ok = h3_lup_forward_chunk(lup, chunk_out, chunk_in,
                                  x_in, x_in_out, x_in_res,
                                  x_out, x_out_out, x_out_res,
-                                 scale_embed, scale_embed_out,
-                                 b, c, in_count, h, w,
+                                 scale_embed_in, scale_embed_out,
+                                 b, c, win.in_count, h, w,
                                  h_out, w_out,
                                  error, error_size);
             if (!ok) goto chunk_end;
 
-            // Slice and blend chunk out
+            // Slice and blend chunk out. The slice target reuses x_out:
+            // after forward_chunk returns every activation buffer is dead
+            // (consumed into chunk_out), and x_out — though sized for the
+            // 512-channel activations — comfortably holds the 24-channel
+            // output window, so no separate slice buffer is needed.
             CHUNK_OP(h3_gpu_begin(gpu),
-                "lup chunk slice in begin");
-            int slice_start = (out_start + TEMPORAL_KERNEL) - in_start;
-            int slice_end = slice_start + out_count;
-            CHUNK_OP(h3_gpu_temporal_slice(gpu, slice_out, chunk_out, b, c, in_count, h_out, w_out, slice_start, slice_end),
+                "lup chunk slice out begin");
+            CHUNK_OP(h3_gpu_temporal_slice(gpu, x_out, chunk_out, b, c, win.in_count, h_out, w_out, win.slice_start, win.slice_start + win.out_count),
                 "lup chunk slice out");
-            uint32_t overlap_start = (start == 0) ? 0 : TEMPORAL_KERNEL;
-            uint32_t overlap_end   = (end == t)   ? 0 : TEMPORAL_KERNEL;
-            uint32_t offset = (uint32_t)start;
-            CHUNK_OP(h3_gpu_temporal_blend(gpu, output, slice_out,
-                                b, c, t, h_out, w_out, out_count,
-                                overlap_start, overlap_end,
-                                offset),
+            // Blend: slice_out[j] is latent frame out_start + j, so the
+            // blend offset is out_start — the old offset (the chunk's core
+            // start) shifted every chunk after the first by
+            // TEMPORAL_KERNEL frames, ghosting content at the boundaries.
+            // The ramps use the actual overlap widths with the neighbors,
+            // so the crossfade weights sum to exactly 1 on every frame.
+            CHUNK_OP(h3_gpu_temporal_blend(gpu, output, x_out,
+                                b, c, t, h_out, w_out, win.out_count,
+                                (uint32_t)win.w_head, (uint32_t)win.w_tail,
+                                (uint32_t)win.out_start),
                 "lup chunk blend");
             CHUNK_OP(h3_gpu_submit(gpu),
                 "lup chunk submit");
@@ -729,7 +781,6 @@ free_input:
     chunk_end:
         free_tensor(&chunk_in);
         free_tensor(&chunk_out);
-        free_tensor(&slice_out);
         if (!ok) goto free_input;
     }
 
