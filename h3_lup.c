@@ -44,6 +44,12 @@ enum {
     TEMPORAL_KERNEL = 5,
     SCALE_EMBED = 64,
     TEMPORAL_CHUNK = 32,
+    // Smallest latent t at which chunking pays for itself: the chunked
+    // route's input window saturates at TEMPORAL_CHUNK + 2*TEMPORAL_KERNEL
+    // (42) frames for t = 38..59, so below that the non-chunked forward
+    // allocates the same or less, computes less, and keeps full temporal
+    // context — chunking only starts saving activation memory above 42.
+    CHUNK_MIN_T = TEMPORAL_CHUNK + (TEMPORAL_KERNEL * 2),
     NORM_GROUPS = 32,
     //TIME_INPUT = 256,
     //TIME_HIDDEN = 5376,
@@ -585,8 +591,9 @@ int h3_lup_forward(h3_lup *lup, h3_gpu_tensor **video_latent,
 
     // TODO: Global var to enable chunking
     int t_chunk_enabled = 1;
-    // Is chunking actually needed/used?
-    int t_chunk_used = t_chunk_enabled && (t > TEMPORAL_CHUNK);
+    // Is chunking actually needed/used? Only above CHUNK_MIN_T — below it
+    // the non-chunked forward is strictly cheaper and keeps full context.
+    int t_chunk_used = t_chunk_enabled && (t > CHUNK_MIN_T);
 
     int progress_count = t_chunk_used ? (t + TEMPORAL_CHUNK - 1) / TEMPORAL_CHUNK : 1;
     report(progress, progress_opaque, 0, progress_count);
