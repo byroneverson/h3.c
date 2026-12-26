@@ -1,5 +1,6 @@
 #include "h3_video_encoder.h"
 
+#include "h3_dev.h"
 #include "h3_weights.h"
 
 #include <errno.h>
@@ -90,6 +91,15 @@ typedef struct {
 typedef struct {
     h3_gpu *gpu;
     h3_weight_store *store;
+    /* Package B1/B3: activation/weight dtype for the whole route. The
+     * bf16 route (uniform bf16, gate-verified) is the shipped default on
+     * family 7-8; H3_GPU_F32 is the fallback there (dev-encoder-bf16
+     * false) and the route on family 9+ (no native encoder twin yet —
+     * the _bf16_emu kernels are registered for apple7 && !apple9 only,
+     * and apple9+ never runs emu ops per docs/bf16-native.md rule 1).
+     * Fixed per context — the scratch cache matches element counts
+     * only, so every tensor here shares it. */
+    h3_gpu_dtype dtype;
     encoder_conv conv_in;
     encoder_level levels[LEVELS];
     encoder_norm norm_out;
@@ -143,7 +153,7 @@ static h3_gpu_tensor *scratch_alloc(encoder_context *encoder,
             return tensor;
         }
     }
-    return h3_gpu_tensor_new(encoder->gpu, elements, H3_GPU_F32);
+    return h3_gpu_tensor_new(encoder->gpu, elements, encoder->dtype);
 }
 
 static void scratch_release(encoder_context *encoder,
@@ -194,6 +204,45 @@ static h3_gpu_tensor *load(encoder_context *encoder, const char *name,
     return h3_weight_load(encoder->store, encoder->gpu, name, error, error_size);
 }
 
+// Package B1 (bf16 reference-VAE encoder): RN-even f32 -> bf16 rounding
+// on the host, bit-identical to the MSL h3_f32_to_bf16 (convert.metal)
+// the kernels narrow with. bf16 -> f32 widening is the exact <<16.
+static unsigned short h3_round_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return (unsigned short)(bits >> 16);
+}
+
+// Upload a host f32 array as the context dtype. The bf16 route rounds
+// RN-even on the host (the conv-weight permute and the pixel normalize
+// both produce f32 here); the f32 route is the plain upload.
+static h3_gpu_tensor *upload_packed(encoder_context *encoder,
+                                    const float *data, size_t count) {
+    if (encoder->dtype == H3_GPU_BF16) {
+        unsigned short *bf = malloc(count * sizeof(*bf));
+        if (!bf) return NULL;
+        for (size_t i = 0; i < count; i++) bf[i] = h3_round_bf16(data[i]);
+        h3_gpu_tensor *t =
+            h3_gpu_tensor_load(encoder->gpu, bf, count, H3_GPU_BF16);
+        free(bf);
+        return t;
+    }
+    return h3_gpu_tensor_load(encoder->gpu, data, count, H3_GPU_F32);
+}
+
+// Load a non-permuted parameter (norm weight/bias, conv bias) as the
+// context dtype. The bf16 route casts on the GPU (h3_weight_load_as uses
+// the RN-even h3_cast_f32_to_bf16); the f32 route is the plain load.
+static h3_gpu_tensor *load_param(encoder_context *encoder, const char *name,
+                                 char *error, size_t error_size) {
+    if (encoder->dtype == H3_GPU_BF16)
+        return h3_weight_load_as(encoder->store, encoder->gpu, name,
+                                 H3_GPU_BF16, error, error_size);
+    return h3_weight_load(encoder->store, encoder->gpu, name, error,
+                          error_size);
+}
+
 // K7 inc 18: pack conv weights for the native routes at load time (the
 // OIDHW checkpoint weight is read back, permuted on the host, and
 // re-uploaded once). Routing mirrors conv_op exactly:
@@ -236,8 +285,7 @@ static int pack_conv_weight(encoder_context *encoder, encoder_conv *conv,
                                 : 0.0f;
                     }
         if (out) {
-            packed = h3_gpu_tensor_load(encoder->gpu, out,
-                                        (size_t)co * nblk * 32, H3_GPU_F32);
+            packed = upload_packed(encoder, out, (size_t)co * nblk * 32);
             free(out);
         }
     } else if (k > 1 && (ci % 32) == 0) {
@@ -249,7 +297,7 @@ static int pack_conv_weight(encoder_context *encoder, encoder_conv *conv,
                         out[((size_t)a * kvol + tap) * ci + c] =
                             w[((size_t)a * ci + c) * kvol + tap];
         if (out) {
-            packed = h3_gpu_tensor_load(encoder->gpu, out, wt_n, H3_GPU_F32);
+            packed = upload_packed(encoder, out, wt_n);
             free(out);
         }
     } else if (k > 1) {
@@ -258,6 +306,12 @@ static int pack_conv_weight(encoder_context *encoder, encoder_conv *conv,
              ci);
         free(w);
         return 0;
+    } else if (encoder->dtype == H3_GPU_BF16) {
+        // k1 (k == 1): the OIDHW layout is already h3_gpu_linear's
+        // [c_out][c_in], so the f32 route leaves the loaded tensor as-is;
+        // the bf16 route rounds it RN-even and re-uploads (w is still
+        // live here — freed just below).
+        packed = upload_packed(encoder, w, wt_n);
     }
     free(w);
     if (!packed) {
@@ -293,7 +347,9 @@ static int load_conv(encoder_context *encoder, encoder_conv *conv,
     conv->weight = load(encoder, name, error, error_size);
     if (!conv->weight) return 0;
     snprintf(name, sizeof(name), "%s.bias", prefix);
-    conv->bias = load(encoder, name, error, error_size);
+    // The bias is not permuted, so the bf16 route loads it directly as
+    // bf16 (the weight stays f32 for pack_conv_weight's host permute).
+    conv->bias = load_param(encoder, name, error, error_size);
     if (!conv->bias) return 0;
     return pack_conv_weight(encoder, conv, error, error_size);
 }
@@ -303,10 +359,10 @@ static int load_norm(encoder_context *encoder, encoder_norm *norm,
                      char *error, size_t error_size) {
     char name[192];
     snprintf(name, sizeof(name), "%s.weight", prefix);
-    norm->weight = load(encoder, name, error, error_size);
+    norm->weight = load_param(encoder, name, error, error_size);
     if (!norm->weight) return 0;
     snprintf(name, sizeof(name), "%s.bias", prefix);
-    norm->bias = load(encoder, name, error, error_size);
+    norm->bias = load_param(encoder, name, error, error_size);
     return norm->bias != NULL;
 }
 
@@ -490,17 +546,33 @@ static int conv_op(encoder_context *encoder, h3_gpu_tensor *output,
                            conv->bias, rows, conv->input_channels,
                            conv->output_channels);
     } else if (conv->input_channels <= 4) {
-        ok = h3_gpu_conv3d_thin_f32(encoder->gpu, output, source,
-            conv->weight, conv->bias, 1, source_depth, source_height,
-            source_width, conv->input_channels, conv->output_channels,
-            conv->kernel, conv->kernel, conv->kernel, conv->stride_t,
-            conv->stride_h, conv->stride_w, 1, 1, 1);
+        // Package B1: the bf16 route swaps in the _bf16_emu twin (same
+        // signature; the compiler checks the assignment).
+        int (*conv3d)(h3_gpu *, h3_gpu_tensor *, const h3_gpu_tensor *,
+                      const h3_gpu_tensor *, const h3_gpu_tensor *, uint32_t,
+                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                      uint32_t, uint32_t, uint32_t, uint32_t) =
+            encoder->dtype == H3_GPU_BF16 ? h3_gpu_conv3d_thin_bf16
+                                          : h3_gpu_conv3d_thin_f32;
+        ok = conv3d(encoder->gpu, output, source, conv->weight, conv->bias, 1,
+                    source_depth, source_height, source_width,
+                    conv->input_channels, conv->output_channels,
+                    conv->kernel, conv->kernel, conv->kernel, conv->stride_t,
+                    conv->stride_h, conv->stride_w, 1, 1, 1);
     } else {
-        ok = h3_gpu_conv3d_dense_f32(encoder->gpu, output, source,
-            conv->weight, conv->bias, 1, source_depth, source_height,
-            source_width, conv->input_channels, conv->output_channels,
-            conv->kernel, conv->kernel, conv->kernel, conv->stride_t,
-            conv->stride_h, conv->stride_w, 1, 1, 1);
+        int (*conv3d)(h3_gpu *, h3_gpu_tensor *, const h3_gpu_tensor *,
+                      const h3_gpu_tensor *, const h3_gpu_tensor *, uint32_t,
+                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                      uint32_t, uint32_t, uint32_t, uint32_t) =
+            encoder->dtype == H3_GPU_BF16 ? h3_gpu_conv3d_dense_bf16
+                                          : h3_gpu_conv3d_dense_f32;
+        ok = conv3d(encoder->gpu, output, source, conv->weight, conv->bias, 1,
+                    source_depth, source_height, source_width,
+                    conv->input_channels, conv->output_channels,
+                    conv->kernel, conv->kernel, conv->kernel, conv->stride_t,
+                    conv->stride_h, conv->stride_w, 1, 1, 1);
     }
     return gpu_op(encoder, ok, error, error_size, "visual encoder Conv3d");
 }
@@ -640,8 +712,24 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
                         (pixels[source] - mean[channel]) / deviation[channel];
                 }
     h3_gpu_tensor *hidden = scratch_alloc(encoder, pixel_count);
-    if (!hidden || !h3_gpu_tensor_write(hidden, normalized, pixel_count))
-        hidden = NULL;
+    int wrote = 0;
+    if (hidden) {
+        if (encoder->dtype == H3_GPU_BF16) {
+            // The bf16 route writes bf16 pixels: normalize on the host
+            // (f32), round RN-even, upload ushorts (tensor_write is a raw
+            // dtype-sized copy).
+            unsigned short *px = malloc(pixel_count * sizeof(*px));
+            if (px) {
+                for (size_t i = 0; i < pixel_count; i++)
+                    px[i] = h3_round_bf16(normalized[i]);
+                wrote = h3_gpu_tensor_write(hidden, px, pixel_count);
+                free(px);
+            }
+        } else {
+            wrote = h3_gpu_tensor_write(hidden, normalized, pixel_count);
+        }
+    }
+    if (!wrote) hidden = NULL;
     free(normalized);
     if (!hidden) {
         fail(error, error_size, "cannot allocate visual encoder pixels");
@@ -706,10 +794,30 @@ static float *encode_tile(encoder_context *encoder, const float *pixels,
     float *raw = ok ? malloc(moment_count * sizeof(*raw)) : NULL;
     size_t latent_count = (size_t)LATENT_CHANNELS * depth * h * w;
     float *latent = ok ? malloc(latent_count * sizeof(*latent)) : NULL;
-    if (ok && (!raw || !latent ||
-               !h3_gpu_tensor_read(quant, raw, moment_count))) {
+    if (ok && (!raw || !latent)) {
         fail(error, error_size, "cannot read visual encoder latent");
         ok = 0;
+    }
+    if (ok) {
+        if (encoder->dtype == H3_GPU_BF16) {
+            // The bf16 route's moments are bf16: read ushorts, widen to
+            // f32 exactly (<<16), then normalize as usual.
+            unsigned short *raw_bf = malloc(moment_count * sizeof(*raw_bf));
+            if (!raw_bf || !h3_gpu_tensor_read(quant, raw_bf, moment_count)) {
+                fail(error, error_size, "cannot read visual encoder latent");
+                free(raw_bf);
+                ok = 0;
+            } else {
+                for (size_t i = 0; i < moment_count; i++) {
+                    uint32_t bits = (uint32_t)raw_bf[i] << 16;
+                    memcpy(&raw[i], &bits, sizeof(bits));
+                }
+                free(raw_bf);
+            }
+        } else if (!h3_gpu_tensor_read(quant, raw, moment_count)) {
+            fail(error, error_size, "cannot read visual encoder latent");
+            ok = 0;
+        }
     }
     if (ok) for (uint32_t channel = 0; channel < LATENT_CHANNELS; channel++)
         for (uint32_t time = 0; time < depth; time++)
@@ -1025,6 +1133,20 @@ int h3_video_vae_encode(const char *weight_directory,
     encoder.gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (encoder.gpu)
         h3_gpu_profile_set_label(encoder.gpu, "video VAE encoder");
+    /* Package B1/B3: the bf16 reference-VAE encoder route is the shipped
+     * default on family 7-8 (dev-encoder-bf16 defaults true; the flag is
+     * the f32 escape hatch). The caps guard mirrors the _bf16_emu
+     * registration (apple7 && !apple9): family 9+ has no native encoder
+     * twin yet and apple9+ never runs emu ops (docs/bf16-native.md rule
+     * 1), so it stays on the f32 route. Decision sits after GPU creation
+     * because caps are queried per instance (the E13 flash pattern). */
+    if (encoder.gpu) {
+        h3_gpu_caps caps;
+        h3_gpu_get_caps(encoder.gpu, &caps);
+        encoder.dtype = h3_dev_get()->dev_encoder_bf16 &&
+                            caps.apple7 && !caps.apple9
+                            ? H3_GPU_BF16 : H3_GPU_F32;
+    }
     if (encoder.gpu)
         encoder.store = h3_weight_store_open(weight_directory, error, error_size);
     int ok = encoder.gpu && encoder.store &&

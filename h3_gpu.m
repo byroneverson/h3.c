@@ -761,6 +761,19 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_group_norm_bf16_emu"];
             [names addObject:@"h3_interpolate_bf16_emu"];
             [names addObject:@"h3_lora_merge_bf16_emu"];
+            /* Package B1 (bf16 reference-VAE encoder): bf16-emu twins of
+             * the encoder's conv3d dense/thin MMA tiles, pad, and
+             * group-norm+silu, plus the scaled add (shared with the
+             * audio VAE, which stays f32). ushort I/O with hardware f32
+             * MMAs / f32 math; family 9+ has no native encoder twin yet
+             * and declines cleanly. */
+            [names addObject:@"h3_conv3d_m32n256_bf16_emu"];
+            [names addObject:@"h3_conv3d_m64n128_bf16_emu"];
+            [names addObject:@"h3_conv3d_m256n32_bf16_emu"];
+            [names addObject:@"h3_conv3d_thin_m64n128_bf16_emu"];
+            [names addObject:@"h3_vae_encoder_pad_bf16_emu"];
+            [names addObject:@"h3_vae_encoder_group_norm_silu_bf16_emu"];
+            [names addObject:@"h3_add_scaled_bf16_emu"];
         }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
@@ -3860,6 +3873,96 @@ int h3_gpu_conv3d_dense_f32(h3_gpu *opaque, h3_gpu_tensor *output,
         });
 }
 
+// Package B1 (bf16 reference-VAE encoder): bf16-emu twin of the dense
+// conv3d. Mirrors h3_gpu_conv3d_dense_f32 exactly — same geometry gate,
+// same tile pick (dev-conv3d-mma-tile honored), same dispatch — but the
+// tensors are bf16 and the kernels are the _bf16_emu twins (bf16 I/O,
+// hardware f32 MMAs, identical accumulation order). Registered for
+// family 7-8 only; family 9+ declines cleanly (no pipeline registered).
+int h3_gpu_conv3d_dense_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width) {
+    H3GPU *gpu = GPU(opaque);
+    const uint32_t dd = dilation_depth ? dilation_depth : 1;
+    const uint32_t dh = dilation_height ? dilation_height : 1;
+    const uint32_t dw = dilation_width ? dilation_width : 1;
+    const uint32_t ekd = dd * (kernel_depth - 1) + 1;
+    const uint32_t ekh = dh * (kernel_height - 1) + 1;
+    const uint32_t ekw = dw * (kernel_width - 1) + 1;
+    if (!batch || !depth || !height || !width || !input_channels ||
+        !output_channels || !kernel_depth || !kernel_height ||
+        !kernel_width || !stride_depth || !stride_height || !stride_width ||
+        depth < ekd || height < ekh || width < ekw ||
+        (input_channels % 32) != 0)
+        return 0;
+    if (!gpu.caps.apple7) return 0;
+    uint32_t output_depth = (depth - ekd) / stride_depth + 1;
+    uint32_t output_height = (height - ekh) / stride_height + 1;
+    uint32_t output_width = (width - ekw) / stride_width + 1;
+    const uint64_t rows = (uint64_t)batch * output_depth * output_height *
+                          output_width;
+    if (rows < 32) return 0;  // dispatch-bound tiny shapes decline
+    size_t input_count  = (size_t)batch * depth * height * width *
+                          input_channels;
+    size_t weight_count = (size_t)output_channels * input_channels *
+                          kernel_depth * kernel_height * kernel_width;
+    size_t output_count = (size_t)batch * output_depth * output_height *
+                          output_width * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_BF16,
+                              @"conv3d dense bf16 input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_BF16,
+                              @"conv3d dense bf16 weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_BF16,
+                              @"conv3d dense bf16 output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_BF16, @"conv3d dense bf16 bias")) ||
+        !h3_gpu_require_command(gpu)) return 0;
+    int32_t dev_tile = h3_dev_get()->dev_conv3d_mma_tile;
+    int force_tile = dev_tile >= 0 ? (int)dev_tile : 0;
+    const char *tile_name;
+    uint32_t tile_m, tile_n;
+    if (force_tile == 32) {
+        tile_name = "h3_conv3d_m32n256_bf16_emu"; tile_m = 32; tile_n = 256;
+    } else if (force_tile == 256 ||
+               (force_tile == 0 && output_channels <= 32)) {
+        tile_name = "h3_conv3d_m256n32_bf16_emu"; tile_m = 256; tile_n = 32;
+    } else {
+        tile_name = "h3_conv3d_m64n128_bf16_emu"; tile_m = 64; tile_n = 128;
+    }
+    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+    if (!pipeline) return 0;
+    conv3d_args args = {
+        batch, depth, height, width,
+        output_depth, output_height, output_width,
+        input_channels, output_channels,
+        kernel_depth, kernel_height, kernel_width,
+        stride_depth, stride_height, stride_width,
+        bias ? 1u : 0u,
+        dd, dh, dw
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    return h3_gpu_dispatch_threadgroups(gpu, tile,
+        MTLSizeMake((rows + tile_m - 1) / tile_m,
+                    (output_channels + tile_n - 1) / tile_n, 1),
+        MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
 // K7 inc 18: thin-c_in MMA f32 conv3d (h3_conv3d_thin_m*_f32) — the
 // small-channel surfaces (c_in <= 4, e.g. the encoder's conv_in, c=3)
 // that the dense kernel's 32-ci-block gate declines. Same NDHWC /
@@ -3919,6 +4022,83 @@ int h3_gpu_conv3d_thin_f32(h3_gpu *opaque, h3_gpu_tensor *output,
                                        H3_GPU_F32, @"conv3d thin bias")) ||
         !h3_gpu_require_command(gpu)) return 0;
     const char *tile_name = "h3_conv3d_thin_m64n128_f32";
+    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
+    if (!pipeline) return 0;
+    conv3d_args args = {
+        batch, depth, height, width,
+        output_depth, output_height, output_width,
+        input_channels, output_channels,
+        kernel_depth, kernel_height, kernel_width,
+        stride_depth, stride_height, stride_width,
+        bias ? 1u : 0u,
+        dd, dh, dw
+    };
+    const h3_gpu_tensor *bias_tensor = bias ? bias : output;
+    return h3_gpu_dispatch_threadgroups(gpu, tile,
+        MTLSizeMake((rows + 63) / 64,
+                    (output_channels + 127) / 128, 1),
+        MTLSizeMake(256, 1, 1),
+        ^(id<MTLComputeCommandEncoder> encoder) {
+            [encoder setBuffer:TENSOR(input).buffer offset:0 atIndex:0];
+            [encoder setBuffer:TENSOR(weight).buffer offset:0 atIndex:1];
+            [encoder setBuffer:TENSOR(bias_tensor).buffer offset:0 atIndex:2];
+            [encoder setBuffer:TENSOR(output).buffer offset:0 atIndex:3];
+            [encoder setBytes:&args length:sizeof(args) atIndex:4];
+        });
+}
+
+// Package B1 (bf16 reference-VAE encoder): bf16-emu twin of the thin
+// conv3d. Mirrors h3_gpu_conv3d_thin_f32 exactly — same c_in <= 4 gate,
+// same m64n128 tile, same dispatch — but bf16 tensors and the
+// _bf16_emu kernel. Registered for family 7-8 only.
+int h3_gpu_conv3d_thin_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width) {
+    H3GPU *gpu = GPU(opaque);
+    const uint32_t dd = dilation_depth ? dilation_depth : 1;
+    const uint32_t dh = dilation_height ? dilation_height : 1;
+    const uint32_t dw = dilation_width ? dilation_width : 1;
+    const uint32_t ekd = dd * (kernel_depth - 1) + 1;
+    const uint32_t ekh = dh * (kernel_height - 1) + 1;
+    const uint32_t ekw = dw * (kernel_width - 1) + 1;
+    if (!batch || !depth || !height || !width || !input_channels ||
+        !output_channels || !kernel_depth || !kernel_height ||
+        !kernel_width || !stride_depth || !stride_height || !stride_width ||
+        depth < ekd || height < ekh || width < ekw || input_channels > 4)
+        return 0;
+    if (!gpu.caps.apple7) return 0;
+    uint32_t output_depth = (depth - ekd) / stride_depth + 1;
+    uint32_t output_height = (height - ekh) / stride_height + 1;
+    uint32_t output_width = (width - ekw) / stride_width + 1;
+    const uint64_t rows = (uint64_t)batch * output_depth * output_height *
+                          output_width;
+    if (rows < 32) return 0;
+    const uint32_t kvol = kernel_depth * kernel_height * kernel_width;
+    const uint32_t nblk = (kvol + 7) / 8;
+    size_t input_count  = (size_t)batch * depth * height * width *
+                          input_channels;
+    size_t weight_count = (size_t)output_channels * nblk * 32;
+    size_t output_count = (size_t)batch * output_depth * output_height *
+                          output_width * output_channels;
+    if (!h3_gpu_require_dtype(gpu, input, input_count, H3_GPU_BF16,
+                              @"conv3d thin bf16 input") ||
+        !h3_gpu_require_dtype(gpu, weight, weight_count, H3_GPU_BF16,
+                              @"conv3d thin bf16 weight") ||
+        !h3_gpu_require_dtype(gpu, output, output_count, H3_GPU_BF16,
+                              @"conv3d thin bf16 output") ||
+        (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
+                                       H3_GPU_BF16, @"conv3d thin bf16 bias")) ||
+        !h3_gpu_require_command(gpu)) return 0;
+    const char *tile_name = "h3_conv3d_thin_m64n128_bf16_emu";
     NSString *tile = [NSString stringWithUTF8String:tile_name];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
     if (!pipeline) return 0;
@@ -4674,8 +4854,11 @@ int h3_gpu_add_scaled(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, right, elements, dtype, @"scaled-add right") ||
         !h3_gpu_require_dtype(gpu, output, elements, dtype, @"scaled-add output")) return 0;
     add_scaled_args args = {elements, left_scale, right_scale};
+    // Package B1: suffix-based naming so bf16 dispatches the _bf16_emu
+    // twin on family 7-8 (f32 unchanged; family 9+ would want a native
+    // _bf16 twin that does not exist yet and declines cleanly).
     NSString *name = [NSString stringWithFormat:@"h3_add_scaled_%@",
-                                          gpu_dtypes[dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(left).buffer offset:0 atIndex:0];
@@ -4878,8 +5061,9 @@ int h3_gpu_vae_encoder_pad(
         batch, depth, height, width, channels, depth_front,
         height_before, height_after, width_before, width_after
     };
+    // Package B1: suffix-based naming (bf16 -> _bf16_emu on family 7-8).
     NSString *name = [NSString stringWithFormat:@"h3_vae_encoder_pad_%@",
-                                          gpu_dtypes[dtype].str];
+                                h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     uint64_t rows = (uint64_t)batch * output_depth * output_height;
     if (rows * 256u > UINT32_MAX) return 0;
     /* K2 inc 2: one 256-thread threadgroup per output row (flat
@@ -4917,9 +5101,10 @@ int h3_gpu_vae_encoder_group_norm_silu(
     };
     uint64_t rows = (uint64_t)batch * depth * groups;
     if (rows > UINT32_MAX) return 0;
+    // Package B1: suffix-based naming (bf16 -> _bf16_emu on family 7-8).
     NSString *name = [NSString
         stringWithFormat:@"h3_vae_encoder_group_norm_silu_%@",
-                         gpu_dtypes[dtype].str];
+                         h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_rows(
         gpu, name, (uint32_t)rows,
         ^(id<MTLComputeCommandEncoder> encoder) {

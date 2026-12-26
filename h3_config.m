@@ -76,7 +76,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"dev-disable-fused-token-pool-adaln", @"dev-disable-fused-token-adaln", @"dev-disable-fused-cross-block-adaln",
             @"dev-int8-keep-bf16-attention-out", @"dev-int8-keep-bf16-qkv", @"dev-int8-keep-bf16-mlp",
             @"dev-bench-int8-attention-out-ab", @"dev-bench-int8-qkv-ab", @"dev-bench-int8-mlp-ab",
-            @"dev-flash-bf16-emulate", @"dev-disable-graph-data-cache", @"dev-debug-gpu-memory",
+            @"dev-flash-bf16-emulate", @"dev-encoder-bf16", @"dev-disable-graph-data-cache", @"dev-debug-gpu-memory",
             @"dev-zero-copy-weights", @"dev-disable-mma-linear", @"dev-disable-nax-linear",
             @"dev-disable-nax-linear-morton4", @"dev-disable-coop-qkv", @"dev-disable-cached-qkv",
             @"dev-disable-split-nax-qkv", @"dev-disable-head-major-sdpa", @"dev-disable-sdpa-flash",
@@ -488,6 +488,7 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-bench-int8-qkv-ab", config->dev_bench_int8_qkv_ab);
         PARSE_BOOL(@"dev-bench-int8-mlp-ab", config->dev_bench_int8_mlp_ab);
         PARSE_BOOL(@"dev-flash-bf16-emulate", config->dev_flash_bf16_emulate);
+        PARSE_BOOL(@"dev-encoder-bf16", config->dev_encoder_bf16);
         PARSE_BOOL(@"dev-debug-gpu-memory", config->dev_debug_gpu_memory);
         config->dev_zero_copy_weights = h3_dup_string(dict, @"dev-zero-copy-weights", &hasError);
         PARSE_BOOL(@"dev-disable-mma-linear", config->dev_disable_mma_linear);

@@ -537,6 +537,32 @@ int h3_gpu_conv3d_thin_f32(h3_gpu *gpu, h3_gpu_tensor *output,
                       uint32_t stride_height, uint32_t stride_width,
                       uint32_t dilation_depth, uint32_t dilation_height,
                       uint32_t dilation_width);
+// Package B1 (bf16 reference-VAE encoder): bf16-emu twins of the two
+// encoder conv3d entries above. Identical contracts; tensors are bf16
+// (the _bf16_emu kernels do bf16 I/O with hardware f32 MMAs and the same
+// accumulation order). Registered for family 7-8 only.
+int h3_gpu_conv3d_dense_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width);
+int h3_gpu_conv3d_thin_bf16(h3_gpu *gpu, h3_gpu_tensor *output,
+                      const h3_gpu_tensor *input,
+                      const h3_gpu_tensor *weight,
+                      const h3_gpu_tensor *bias, uint32_t batch,
+                      uint32_t depth, uint32_t height, uint32_t width,
+                      uint32_t input_channels, uint32_t output_channels,
+                      uint32_t kernel_depth, uint32_t kernel_height,
+                      uint32_t kernel_width, uint32_t stride_depth,
+                      uint32_t stride_height, uint32_t stride_width,
+                      uint32_t dilation_depth, uint32_t dilation_height,
+                      uint32_t dilation_width);
 // K7 inc 18: the LUP dense-conv3d route (routed). Contract mirrors the
 // graph's h3_gpu_conv3d (NCDHW bf16, internal pad, bias mandatory,
 // stride 1); groups must be 1. Wraps the validated NDHWC dense kernel

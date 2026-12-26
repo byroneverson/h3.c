@@ -80,3 +80,17 @@ kernel void h3_add_scaled_f32(device const float *left [[buffer(0)]],
                         right[index] * args.right_scale;
 }
 
+// Package B1 (bf16 reference-VAE encoder): bf16-emu twin of the scaled
+// add. bf16 I/O widened to f32 by the exact bit shift; the scale-multiply
+// and add stay f32 (the scales are f32 args); the store narrows RN-even.
+kernel void h3_add_scaled_bf16_emu(device const ushort *left [[buffer(0)]],
+                                   device const ushort *right [[buffer(1)]],
+                                   device ushort *output [[buffer(2)]],
+                                   constant add_scaled_args &args [[buffer(3)]],
+                                   uint index [[thread_position_in_grid]]) {
+    if (index < args.elements)
+        output[index] = h3_f32_to_bf16(
+            h3_bf16_to_f32(left[index]) * args.left_scale +
+            h3_bf16_to_f32(right[index]) * args.right_scale);
+}
+

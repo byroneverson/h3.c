@@ -280,6 +280,137 @@ H3_CONV3D_TILE_KERNEL_F32(h3_conv3d_m64n128_f32, 64, 128)
 // multiply input re-reads by the extra y-tiles).
 H3_CONV3D_TILE_KERNEL_F32(h3_conv3d_m256n32_f32, 256, 32)
 
+// Package B1 (bf16 reference-VAE encoder): bf16-emu twin of the dense
+// MMA conv3d. Identical tap/ci loops, lane map, hardware f32 MMAs, and
+// accumulation order as h3_conv3d_tile_f32 — only the load/store types
+// change: bf16 (ushort) I/O widened to f32 by the exact bit shift and
+// narrowed RN-even on store. Apple7 has no bf16 matrix unit, hence the
+// _bf16_emu names (registered for family 7-8 only). The 4-channel loads
+// ride ushort4 (8-byte aligned: the ci offset is always a multiple of 4,
+// the same alignment the f32 float4 load already requires).
+template <ushort TileM, ushort TileN>
+inline void h3_conv3d_tile_bf16_emu(device const ushort *input,
+                                    device const ushort *weight,
+                                    device const ushort *bias,
+                                    device ushort *output,
+                                    constant conv3d_args &args,
+                                    uint2 tg, uint sg, uint lane) {
+    const uint M = args.batch * args.depth_out * args.height_out *
+                   args.width_out;
+    const uint N = args.c_out;
+    const uint c_in = args.c_in;
+    const uint kvol = args.kt * args.kh * args.kw;
+    const uint khkw = args.kh * args.kw;
+
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 4;
+    constexpr uint SGN = TileN / (FN * 8);
+    static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    for (uint tap = 0; tap < kvol; ++tap) {
+        const uint kd = tap / khkw;
+        const uint kh_t = (tap / args.kw) % args.kh;
+        const uint kw_t = tap % args.kw;
+        // Per-row gather bases for this tap (the im2col row addresses).
+        uint basel[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                basel[j][e] = h3_conv3d_gather_base(
+                    row0 + 8 * j + e, args.depth_in, args.height_in,
+                    args.width_in, c_in, M, args.depth_out, args.height_out,
+                    args.width_out, args.sd, args.sh, args.sw, kd, kh_t,
+                    kw_t, args.dd, args.dh, args.dw);
+        // B operand rows for this tap: weight[c_out][tap][ci], ci fastest.
+        device const ushort *wtap[FN];
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            const uint wrow = col0 + 8 * i;
+            wtap[i] = weight +
+                      (ulong)(wrow < N ? wrow : N - 1) * (kvol * c_in) +
+                      tap * c_in + 4 * fn;
+        }
+        for (uint ci0 = 0; ci0 < c_in; ci0 += 32) {
+            float4 xv[FM][2];
+            float4 wv[FN][2];
+#pragma unroll
+            for (uint j = 0; j < FM; ++j)
+#pragma unroll
+                for (uint e = 0; e < 2; ++e)
+                    xv[j][e] = h3_bf16x4_to_f32(
+                        *reinterpret_cast<device const ushort4 *>(
+                            input + basel[j][e] + ci0 + 4 * fm));
+#pragma unroll
+            for (uint i = 0; i < FN; ++i) {
+                wv[i][0] = h3_bf16x4_to_f32(*reinterpret_cast<
+                            device const ushort4 *>(wtap[i] + ci0));
+                wv[i][1] = h3_bf16x4_to_f32(*reinterpret_cast<
+                            device const ushort4 *>(wtap[i] + ci0 + 4));
+            }
+#pragma unroll
+            for (uint s = 0; s < 4; ++s) {
+                vec<float, 2> b[FM];
+#pragma unroll
+                for (uint j = 0; j < FM; ++j)
+                    b[j] = vec<float, 2>(xv[j][0][s], xv[j][1][s]);
+#pragma unroll
+                for (uint i = 0; i < FN; ++i) {
+                    const vec<float, 2> a(wv[i][0][s], wv[i][1][s]);
+#pragma unroll
+                    for (uint j = 0; j < FM; ++j)
+                        h3_mma_acc<float>(acc[i][j], a, b[j]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
+        const float b = args.has_bias ? h3_bf16_to_f32(bias[n]) : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint row = row0 + 8 * j + e;
+                if (row >= M) continue;  // M tail
+                const ulong o = (ulong)row * N + n;
+                output[o] = h3_f32_to_bf16(acc[i][j][e] + b);
+            }
+    }
+}
+
+#define H3_CONV3D_TILE_KERNEL_BF16_EMU(name, tile_m, tile_n)                       \
+    kernel void name(device const ushort *input [[buffer(0)]],                     \
+                     device const ushort *weight [[buffer(1)]],                    \
+                     device const ushort *bias [[buffer(2)]],                      \
+                     device ushort *output [[buffer(3)]],                          \
+                     constant conv3d_args &args [[buffer(4)]],                     \
+                     uint2 tg [[threadgroup_position_in_grid]],                    \
+                     uint sg [[simdgroup_index_in_threadgroup]],                   \
+                     uint lane [[thread_index_in_simdgroup]]) {                    \
+        h3_conv3d_tile_bf16_emu<tile_m, tile_n>(input, weight, bias, output, args, \
+                                            tg, sg, lane);                         \
+    }
+
+H3_CONV3D_TILE_KERNEL_BF16_EMU(h3_conv3d_m32n256_bf16_emu, 32, 256)
+H3_CONV3D_TILE_KERNEL_BF16_EMU(h3_conv3d_m64n128_bf16_emu, 64, 128)
+H3_CONV3D_TILE_KERNEL_BF16_EMU(h3_conv3d_m256n32_bf16_emu, 256, 32)
+
 // K7 inc 18: thin-c_in variant of the MMA dense conv3d — for the small
 // channel-count surfaces the 32-ci-block gate declines (the visual
 // encoder's conv_in, c_in=3; the graph runs it at 0.53 TF, ~30x off the
@@ -432,6 +563,149 @@ inline void h3_conv3d_tile_thin_f32(device const float *input,
 
 // conv_in's c_out=128 fills the n128 tile exactly.
 H3_CONV3D_THIN_KERNEL_F32(h3_conv3d_thin_m64n128_f32, 64, 128)
+
+// Package B1 (bf16 reference-VAE encoder): bf16-emu twin of the thin
+// conv3d. Identical block/tap loops, guarded scalar A load, lane map,
+// hardware f32 MMAs, and accumulation order as h3_conv3d_tile_thin_f32 —
+// only the load/store types change (bf16 I/O widened by the exact bit
+// shift, narrowed RN-even on store). The A load stays scalar (c_in <= 4,
+// guarded per channel); the B load rides ushort4 (8-byte aligned: the
+// packed-weight offset is a multiple of 4, the same alignment the f32
+// float4 load already requires).
+template <ushort TileM, ushort TileN>
+inline void h3_conv3d_tile_thin_bf16_emu(device const ushort *input,
+                                         device const ushort *weight,
+                                         device const ushort *bias,
+                                         device ushort *output,
+                                         constant conv3d_args &args,
+                                         uint2 tg, uint sg, uint lane) {
+    const uint M = args.batch * args.depth_out * args.height_out *
+                   args.width_out;
+    const uint N = args.c_out;
+    const uint c_in = args.c_in;
+    const uint kvol = args.kt * args.kh * args.kw;
+    const uint khkw = args.kh * args.kw;
+    const uint nblk = (kvol + 7) / 8;   // 32-slot blocks, 8 taps each
+
+    constexpr uint FM = TileM < 32 ? TileM / 8 : 4;
+    constexpr uint FN = 4;
+    constexpr uint SGN = TileN / (FN * 8);
+    static_assert(TileM % (FM * 8) == 0 && TileN % (FN * 8) == 0);
+    const h3_mma_lane l = h3_mma_lane_map(lane);
+    const uint fm = l.fm;
+    const uint fn = l.fn;
+    const uint row0 = tg.x * TileM + (sg / SGN) * FM * 8 + fn;
+    const uint col0 = tg.y * TileN + (sg % SGN) * FN * 8 + fm;
+
+    float2 acc[FN][FM];
+#pragma unroll
+    for (uint i = 0; i < FN; ++i)
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+            acc[i][j] = float2(0.0f);
+
+    for (uint blk = 0; blk < nblk; ++blk) {
+        // This lane's tap within the block; tail taps clamp to the last
+        // real tap (their packed weight slots are zero, so the gathered
+        // value is dropped either way).
+        uint tap = blk * 8 + fm;
+        if (tap >= kvol) tap = kvol - 1;
+        const uint kd = tap / khkw;
+        const uint kh_t = (tap / args.kw) % args.kh;
+        const uint kw_t = tap % args.kw;
+        // Per-row gather bases for this (row, lane-tap) — the same
+        // count as the dense kernel's per-tap bases, one tap per lane.
+        uint basel[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e)
+                basel[j][e] = h3_conv3d_gather_base(
+                    row0 + 8 * j + e, args.depth_in, args.height_in,
+                    args.width_in, c_in, M, args.depth_out, args.height_out,
+                    args.width_out, args.sd, args.sh, args.sw, kd, kh_t,
+                    kw_t, args.dd, args.dh, args.dw);
+        // B operand rows for this block: packed weight [c_out][blk][32].
+        device const ushort *wtap[FN];
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            const uint wrow = col0 + 8 * i;
+            wtap[i] = weight +
+                      (ulong)(wrow < N ? wrow : N - 1) * (nblk * 32) +
+                      blk * 32 + 4 * fn;
+        }
+        // A operand: the tap's real channels as scalars, unused slots
+        // zero (c_in <= 4). basel + s (s < c_in) is always in bounds —
+        // the gather position is valid by the geometry gate.
+        float4 xv[FM][2];
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint base = basel[j][e];
+                float4 v;
+                v.x = h3_bf16_to_f32(input[base]);
+                v.y = 1 < c_in ? h3_bf16_to_f32(input[base + 1]) : 0.0f;
+                v.z = 2 < c_in ? h3_bf16_to_f32(input[base + 2]) : 0.0f;
+                v.w = 3 < c_in ? h3_bf16_to_f32(input[base + 3]) : 0.0f;
+                xv[j][e] = v;
+            }
+        float4 wv[FN][2];
+#pragma unroll
+        for (uint i = 0; i < FN; ++i) {
+            wv[i][0] = h3_bf16x4_to_f32(*reinterpret_cast<
+                        device const ushort4 *>(wtap[i]));
+            wv[i][1] = h3_bf16x4_to_f32(*reinterpret_cast<
+                        device const ushort4 *>(wtap[i] + 4));
+        }
+#pragma unroll
+        for (uint s = 0; s < 4; ++s) {
+            vec<float, 2> b[FM];
+#pragma unroll
+            for (uint j = 0; j < FM; ++j)
+                b[j] = vec<float, 2>(xv[j][0][s], xv[j][1][s]);
+#pragma unroll
+            for (uint i = 0; i < FN; ++i) {
+                const vec<float, 2> a(wv[i][0][s], wv[i][1][s]);
+#pragma unroll
+                for (uint j = 0; j < FM; ++j)
+                    h3_mma_acc<float>(acc[i][j], a, b[j]);
+            }
+        }
+    }
+
+#pragma unroll
+    for (uint i = 0; i < FN; ++i) {
+        const uint n = col0 + 8 * i;
+        if (n >= N) continue;  // N tail: whole fragments past N drop
+        const float b = args.has_bias ? h3_bf16_to_f32(bias[n]) : 0.0f;
+#pragma unroll
+        for (uint j = 0; j < FM; ++j)
+#pragma unroll
+            for (uint e = 0; e < 2; ++e) {
+                const uint row = row0 + 8 * j + e;
+                if (row >= M) continue;  // M tail
+                const ulong o = (ulong)row * N + n;
+                output[o] = h3_f32_to_bf16(acc[i][j][e] + b);
+            }
+    }
+}
+
+#define H3_CONV3D_THIN_KERNEL_BF16_EMU(name, tile_m, tile_n)                       \
+    kernel void name(device const ushort *input [[buffer(0)]],                     \
+                     device const ushort *weight [[buffer(1)]],                    \
+                     device const ushort *bias [[buffer(2)]],                      \
+                     device ushort *output [[buffer(3)]],                          \
+                     constant conv3d_args &args [[buffer(4)]],                     \
+                     uint2 tg [[threadgroup_position_in_grid]],                    \
+                     uint sg [[simdgroup_index_in_threadgroup]],                   \
+                     uint lane [[thread_index_in_simdgroup]]) {                    \
+        h3_conv3d_tile_thin_bf16_emu<tile_m, tile_n>(input, weight, bias,          \
+                                            output, args, tg, sg, lane);           \
+    }
+
+// conv_in's c_out=128 fills the n128 tile exactly.
+H3_CONV3D_THIN_KERNEL_BF16_EMU(h3_conv3d_thin_m64n128_bf16_emu, 64, 128)
 
 // =====================================================================
 // K7 inc 18: the LUP dense-conv3d sandwich. The validated NDHWC MMA

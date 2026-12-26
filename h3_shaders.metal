@@ -147,4 +147,8 @@ using namespace mpp::tensor_ops;
 // 41: K2 inc 2 — encoder group-norm kernel hoists the fixed-channel
 // spatial indexing out of all three passes (same accumulation order,
 // bit-exact; generic fallback retained).
-#define H3_K1_THIN_RIPPED 41
+// 42: Package B1 — bf16 reference-VAE encoder route: bf16-emu twins of
+// the conv3d dense/thin MMA tiles, the encoder pad + group-norm+silu,
+// and the scaled add (new kernel names; the library cache must not
+// serve the f32-only set). f32 math, bf16 I/O.
+#define H3_K1_THIN_RIPPED 42
