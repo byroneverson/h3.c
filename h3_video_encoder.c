@@ -91,12 +91,12 @@ typedef struct {
 typedef struct {
     h3_gpu *gpu;
     h3_weight_store *store;
-    /* Package B1/B3: activation/weight dtype for the whole route. The
+    /* Package B1/B3/B4: activation/weight dtype for the whole route. The
      * bf16 route (uniform bf16, gate-verified) is the shipped default on
-     * family 7-8; H3_GPU_F32 is the fallback there (dev-encoder-bf16
-     * false) and the route on family 9+ (no native encoder twin yet —
-     * the _bf16_emu kernels are registered for apple7 && !apple9 only,
-     * and apple9+ never runs emu ops per docs/bf16-native.md rule 1).
+     * every family with the bf16 route; H3_GPU_F32 is the fallback
+     * (dev-encoder-bf16 false). Family 7-8 dispatch the f32-widened
+     * _bf16_emu kernels; family 9+ dispatch the native _bf16 twins
+     * (apple9+ never runs emu ops per docs/bf16-native.md rule 1).
      * Fixed per context — the scratch cache matches element counts
      * only, so every tensor here shares it. */
     h3_gpu_dtype dtype;
@@ -1133,18 +1133,18 @@ int h3_video_vae_encode(const char *weight_directory,
     encoder.gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (encoder.gpu)
         h3_gpu_profile_set_label(encoder.gpu, "video VAE encoder");
-    /* Package B1/B3: the bf16 reference-VAE encoder route is the shipped
-     * default on family 7-8 (dev-encoder-bf16 defaults true; the flag is
-     * the f32 escape hatch). The caps guard mirrors the _bf16_emu
-     * registration (apple7 && !apple9): family 9+ has no native encoder
-     * twin yet and apple9+ never runs emu ops (docs/bf16-native.md rule
-     * 1), so it stays on the f32 route. Decision sits after GPU creation
-     * because caps are queried per instance (the E13 flash pattern). */
+    /* Package B1/B3/B4: the bf16 reference-VAE encoder route is the
+     * shipped default on every family that has the bf16 route
+     * (dev-encoder-bf16 defaults true; the flag is the f32 escape
+     * hatch). Families 7-8 dispatch the f32-widened _bf16_emu kernels;
+     * family 9+ dispatches the native _bf16 twins (hardware bfloat MMA
+     * / hardware conversions, docs/bf16-native.md rule 1 — apple9+
+     * never runs emu ops). Decision sits after GPU creation because
+     * caps are queried per instance (the E13 flash pattern). */
     if (encoder.gpu) {
         h3_gpu_caps caps;
         h3_gpu_get_caps(encoder.gpu, &caps);
-        encoder.dtype = h3_dev_get()->dev_encoder_bf16 &&
-                            caps.apple7 && !caps.apple9
+        encoder.dtype = h3_dev_get()->dev_encoder_bf16 && caps.apple7
                             ? H3_GPU_BF16 : H3_GPU_F32;
     }
     if (encoder.gpu)

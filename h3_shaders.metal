@@ -151,4 +151,10 @@ using namespace mpp::tensor_ops;
 // the conv3d dense/thin MMA tiles, the encoder pad + group-norm+silu,
 // and the scaled add (new kernel names; the library cache must not
 // serve the f32-only set). f32 math, bf16 I/O.
-#define H3_K1_THIN_RIPPED 42
+// 43: Package B4 — native bf16 encoder twins for family 9+ (the
+// reference-VAE encoder route on apple9+): _bf16 siblings of the conv3d
+// dense/thin MMA tiles (hardware bfloat MMA, fp32 accumulate) and of the
+// encoder pad + group-norm+silu + scaled add (bfloat I/O, hardware
+// conversions, identical f32 math). New kernel names; the library cache
+// must not serve the family 7-8 emu-only set.
+#define H3_K1_THIN_RIPPED 43

@@ -777,15 +777,17 @@ The video VAE automatically chooses a 256-320 pixel spatial tile from the
 requested canvas geometry, minimizing repeated overlap work while keeping peak
 storage bounded. The `dev-vae-tile-pixels: 256` config key restores the original conservative
 tile plan for close-reference diagnosis.
-The reference VAE encoder runs bf16 by default on Apple family 7-8 (M1/M2):
-uniform bf16 activations and weights with f32 math inside every kernel (exact
-widen, f32 MMA/accumulation in the identical order, RN-even narrow on store),
-which halves encoder peak memory and encodes ~13% faster while leaving the
-decoded output pixel-transparent against the f32 route (measured 57.6 dB, far
-below the VAE's own ~33 dB reconstruction loss). The `dev-encoder-bf16: false`
-config key restores the f32 route; family 9+ stays on f32 until a native bf16
-encoder twin exists (the bf16-emu kernels are family 7-8 only, and family 9+
-never runs emulated ops).
+The reference VAE encoder runs bf16 by default: uniform bf16 activations and
+weights with f32 math inside every kernel — f32-widened emu kernels on family
+7-8 (M1/M2; exact widen, f32 MMA/accumulation in the identical order, RN-even
+narrow on store), native bfloat kernels on family 9+ (hardware bfloat MMA with
+f32 accumulation, hardware conversions). This halves encoder peak memory and
+encodes ~13% faster (measured on M1 Max) while leaving the decoded output
+pixel-transparent against the f32 route (measured 57.6 dB, far below the VAE's
+own ~33 dB reconstruction loss). The `dev-encoder-bf16: false` config key
+restores the f32 route. The family 9+ native kernels are compile-verified and
+their scalar twins are bit-exact against the emu twins on M1 Max; real-hardware
+measurement is pending.
 
 ### Sparse-attention internals
 

@@ -765,8 +765,8 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
              * the encoder's conv3d dense/thin MMA tiles, pad, and
              * group-norm+silu, plus the scaled add (shared with the
              * audio VAE, which stays f32). ushort I/O with hardware f32
-             * MMAs / f32 math; family 9+ has no native encoder twin yet
-             * and declines cleanly. */
+             * MMAs / f32 math. Family 9+ dispatches the native _bf16
+             * twins registered below (Package B4). */
             [names addObject:@"h3_conv3d_m32n256_bf16_emu"];
             [names addObject:@"h3_conv3d_m64n128_bf16_emu"];
             [names addObject:@"h3_conv3d_m256n32_bf16_emu"];
@@ -774,6 +774,21 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_vae_encoder_pad_bf16_emu"];
             [names addObject:@"h3_vae_encoder_group_norm_silu_bf16_emu"];
             [names addObject:@"h3_add_scaled_bf16_emu"];
+        }
+        if (gpu.caps.apple9) {
+            /* Package B4 (native bf16 encoder, family 9+): native bfloat
+             * twins of the encoder's conv3d dense/thin MMA tiles
+             * (hardware bfloat MMA, fp32 accumulate), pad,
+             * group-norm+silu, and the scaled add (bfloat I/O, hardware
+             * conversions, identical f32 math). Family 9+ never runs the
+             * emu encoder kernels (docs/bf16-native.md rule 1). */
+            [names addObject:@"h3_conv3d_m32n256_bf16"];
+            [names addObject:@"h3_conv3d_m64n128_bf16"];
+            [names addObject:@"h3_conv3d_m256n32_bf16"];
+            [names addObject:@"h3_conv3d_thin_m64n128_bf16"];
+            [names addObject:@"h3_vae_encoder_pad_bf16"];
+            [names addObject:@"h3_vae_encoder_group_norm_silu_bf16"];
+            [names addObject:@"h3_add_scaled_bf16"];
         }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
@@ -3927,17 +3942,22 @@ int h3_gpu_conv3d_dense_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_command(gpu)) return 0;
     int32_t dev_tile = h3_dev_get()->dev_conv3d_mma_tile;
     int force_tile = dev_tile >= 0 ? (int)dev_tile : 0;
-    const char *tile_name;
+    const char *tile_shape;
     uint32_t tile_m, tile_n;
     if (force_tile == 32) {
-        tile_name = "h3_conv3d_m32n256_bf16_emu"; tile_m = 32; tile_n = 256;
+        tile_shape = "m32n256"; tile_m = 32; tile_n = 256;
     } else if (force_tile == 256 ||
                (force_tile == 0 && output_channels <= 32)) {
-        tile_name = "h3_conv3d_m256n32_bf16_emu"; tile_m = 256; tile_n = 32;
+        tile_shape = "m256n32"; tile_m = 256; tile_n = 32;
     } else {
-        tile_name = "h3_conv3d_m64n128_bf16_emu"; tile_m = 64; tile_n = 128;
+        tile_shape = "m64n128"; tile_m = 64; tile_n = 128;
     }
-    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    // Package B4: family 9+ dispatches the native bfloat tiles (hardware
+    // bfloat MMA, fp32 accumulate); families 7-8 keep the f32-widened
+    // emu tiles (docs/bf16-native.md rule 1 — apple9+ never runs emu).
+    NSString *tile = gpu.caps.apple9
+        ? [NSString stringWithFormat:@"h3_conv3d_%s_bf16", tile_shape]
+        : [NSString stringWithFormat:@"h3_conv3d_%s_bf16_emu", tile_shape];
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
     if (!pipeline) return 0;
     conv3d_args args = {
@@ -4098,8 +4118,9 @@ int h3_gpu_conv3d_thin_bf16(h3_gpu *opaque, h3_gpu_tensor *output,
         (bias && !h3_gpu_require_dtype(gpu, bias, output_channels,
                                        H3_GPU_BF16, @"conv3d thin bf16 bias")) ||
         !h3_gpu_require_command(gpu)) return 0;
-    const char *tile_name = "h3_conv3d_thin_m64n128_bf16_emu";
-    NSString *tile = [NSString stringWithUTF8String:tile_name];
+    // Package B4: family 9+ dispatches the native bfloat thin tile.
+    NSString *tile = gpu.caps.apple9
+        ? @"h3_conv3d_thin_m64n128_bf16" : @"h3_conv3d_thin_m64n128_bf16_emu";
     id<MTLComputePipelineState> pipeline = h3_gpu_pipeline(gpu, tile);
     if (!pipeline) return 0;
     conv3d_args args = {
@@ -4854,9 +4875,9 @@ int h3_gpu_add_scaled(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, right, elements, dtype, @"scaled-add right") ||
         !h3_gpu_require_dtype(gpu, output, elements, dtype, @"scaled-add output")) return 0;
     add_scaled_args args = {elements, left_scale, right_scale};
-    // Package B1: suffix-based naming so bf16 dispatches the _bf16_emu
-    // twin on family 7-8 (f32 unchanged; family 9+ would want a native
-    // _bf16 twin that does not exist yet and declines cleanly).
+    // Package B1/B4: suffix-based naming — bf16 dispatches the _bf16_emu
+    // twin on family 7-8 and the native _bf16 kernel on family 9+ (f32
+    // unchanged; docs/bf16-native.md rule 1).
     NSString *name = [NSString stringWithFormat:@"h3_add_scaled_%@",
                                 h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_1d(gpu, name, elements,
@@ -5061,7 +5082,8 @@ int h3_gpu_vae_encoder_pad(
         batch, depth, height, width, channels, depth_front,
         height_before, height_after, width_before, width_after
     };
-    // Package B1: suffix-based naming (bf16 -> _bf16_emu on family 7-8).
+    // Package B1/B4: suffix-based naming (bf16 -> _bf16_emu on family
+    // 7-8, native _bf16 on family 9+).
     NSString *name = [NSString stringWithFormat:@"h3_vae_encoder_pad_%@",
                                 h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     uint64_t rows = (uint64_t)batch * output_depth * output_height;
@@ -5101,7 +5123,8 @@ int h3_gpu_vae_encoder_group_norm_silu(
     };
     uint64_t rows = (uint64_t)batch * depth * groups;
     if (rows > UINT32_MAX) return 0;
-    // Package B1: suffix-based naming (bf16 -> _bf16_emu on family 7-8).
+    // Package B1/B4: suffix-based naming (bf16 -> _bf16_emu on family
+    // 7-8, native _bf16 on family 9+).
     NSString *name = [NSString
         stringWithFormat:@"h3_vae_encoder_group_norm_silu_%@",
                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];

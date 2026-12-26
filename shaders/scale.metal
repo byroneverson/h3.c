@@ -94,3 +94,21 @@ kernel void h3_add_scaled_bf16_emu(device const ushort *left [[buffer(0)]],
             h3_bf16_to_f32(right[index]) * args.right_scale);
 }
 
+// Package B4 (native bf16 encoder, family 9+): bfloat twin of the scaled
+// add. bfloat I/O with hardware conversions; the scale-multiply and add
+// stay f32 (the scales are f32 args) — only the conversion idiom changes
+// (docs/bf16-native.md rule 1). Not source-gated; the apple9
+// registration gate keeps family 7-8 on the emu twin. Bit-exact vs the
+// emu twin by construction (hardware bfloat conversions are
+// bit-compatible with the ushort RNE helpers for finite values).
+kernel void h3_add_scaled_bf16(device const bfloat *left [[buffer(0)]],
+                               device const bfloat *right [[buffer(1)]],
+                               device bfloat *output [[buffer(2)]],
+                               constant add_scaled_args &args [[buffer(3)]],
+                               uint index [[thread_position_in_grid]]) {
+    if (index < args.elements)
+        output[index] = bfloat(
+            float(left[index]) * args.left_scale +
+            float(right[index]) * args.right_scale);
+}
+
