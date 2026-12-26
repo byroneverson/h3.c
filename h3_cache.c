@@ -105,9 +105,13 @@ char *h3_cache_conditioned_key(h3_config *config,
                        strlen(config->prompt), config->prompt,
                        config->text_enc_size)) goto failed;
     if (!ref2va && !config->first_frame && !config->last_frame) return key.text;
-    if (!h3_cache_key_append(&key, "|render=%dx%d|frames=%d|image-size=%d",
+    /* enc-bf16 belongs here (not in the text-only prefix): the encoded
+     * reference latents fold into the conditioned blob below, so a
+     * dtype flip must miss the cache. Text-only renders never touch
+     * the video VAE encoder and stay unaffected. */
+    if (!h3_cache_key_append(&key, "|render=%dx%d|frames=%d|image-size=%d|enc-bf16=%d",
                        render_width, render_height, config->frames,
-                       config->reference_image_size) ||
+                       config->reference_image_size, config->use_bf16_enc) ||
         !h3_cache_key_file(&key, "first", config->first_frame) ||
         !h3_cache_key_file(&key, "last", config->last_frame)) goto failed;
     for (size_t index = 0; index < config->reference_count; index++) {

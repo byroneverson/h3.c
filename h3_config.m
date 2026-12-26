@@ -67,6 +67,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"use-int8-fc1-known-k", @"use-int8-128t-quantizer",
             @"use-int8-fused-qkv-rope", @"use-int8-vector-qkv-rms",
             @"use-int8-head-major-attention-out",
+            @"use-bf16-enc", @"use-bf16-dec",
             // Development flags (dev-*): replacements for the
             // H3_* env-var instruments; see h3_dev.h.
             @"dev-disable-veda", @"dev-disable-sol", @"dev-dit-f32-final",
@@ -76,7 +77,7 @@ h3_config *h3_config_load(const char *filepath) {
             @"dev-disable-fused-token-pool-adaln", @"dev-disable-fused-token-adaln", @"dev-disable-fused-cross-block-adaln",
             @"dev-int8-keep-bf16-attention-out", @"dev-int8-keep-bf16-qkv", @"dev-int8-keep-bf16-mlp",
             @"dev-bench-int8-attention-out-ab", @"dev-bench-int8-qkv-ab", @"dev-bench-int8-mlp-ab",
-            @"dev-flash-bf16-emulate", @"dev-encoder-bf16", @"dev-decoder-bf16", @"dev-disable-graph-data-cache", @"dev-debug-gpu-memory",
+            @"dev-flash-bf16-emulate", @"dev-disable-graph-data-cache", @"dev-debug-gpu-memory",
             @"dev-zero-copy-weights", @"dev-disable-mma-linear", @"dev-disable-nax-linear",
             @"dev-disable-nax-linear-morton4", @"dev-disable-coop-qkv", @"dev-disable-cached-qkv",
             @"dev-disable-split-nax-qkv", @"dev-disable-head-major-sdpa", @"dev-disable-sdpa-flash",
@@ -488,8 +489,6 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"dev-bench-int8-qkv-ab", config->dev_bench_int8_qkv_ab);
         PARSE_BOOL(@"dev-bench-int8-mlp-ab", config->dev_bench_int8_mlp_ab);
         PARSE_BOOL(@"dev-flash-bf16-emulate", config->dev_flash_bf16_emulate);
-        PARSE_BOOL(@"dev-encoder-bf16", config->dev_encoder_bf16);
-        PARSE_BOOL(@"dev-decoder-bf16", config->dev_decoder_bf16);
         PARSE_BOOL(@"dev-debug-gpu-memory", config->dev_debug_gpu_memory);
         config->dev_zero_copy_weights = h3_dup_string(dict, @"dev-zero-copy-weights", &hasError);
         PARSE_BOOL(@"dev-disable-mma-linear", config->dev_disable_mma_linear);
@@ -550,6 +549,8 @@ h3_config *h3_config_load(const char *filepath) {
         PARSE_BOOL(@"use-int8-fused-qkv-rope", config->use_int8_fused_qkv_rope);
         PARSE_BOOL(@"use-int8-vector-qkv-rms", config->use_int8_vector_qkv_rms);
         PARSE_BOOL(@"use-int8-head-major-attention-out", config->use_int8_head_major_attention_out);
+        PARSE_BOOL(@"use-bf16-enc", config->use_bf16_enc);
+        PARSE_BOOL(@"use-bf16-dec", config->use_bf16_dec);
 
         PARSE_BOOL(@"profile", config->profile);
         PARSE_BOOL(@"info", config->info);

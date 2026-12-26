@@ -58,10 +58,10 @@ typedef struct {
 typedef struct {
     h3_gpu *gpu;
     h3_weight_store *weights;
-    /* Package 4: activation/weight dtype for the whole route. The f32
-     * route is the shipped default; the bf16 route (dev-decoder-bf16,
-     * family 7+) halves the 9.03 GiB resident weight set and the
-     * per-tile weight/activation traffic. */
+    /* Package 4/5: activation/weight dtype for the whole route. The
+     * bf16 route (use-bf16-dec, family 7+) is the shipped default —
+     * it halves the 9.03 GiB resident weight set and the per-tile
+     * weight/activation traffic; f32 is the escape hatch. */
     h3_gpu_dtype dtype;
     vae_block blocks[LAYERS];
     h3_gpu_tensor *post_w;
@@ -1056,7 +1056,7 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
     if (vae->gpu) {
         h3_gpu_caps caps;
         h3_gpu_get_caps(vae->gpu, &caps);
-        vae->dtype = h3_dev_get()->dev_decoder_bf16 && caps.apple7
+        vae->dtype = h3_dev_get()->use_bf16_dec && caps.apple7
                          ? H3_GPU_BF16 : H3_GPU_F32;
     }
     vae->weights = h3_weight_store_open(weight_directory, error, error_size);

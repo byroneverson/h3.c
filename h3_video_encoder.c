@@ -94,7 +94,7 @@ typedef struct {
     /* Package B1/B3/B4: activation/weight dtype for the whole route. The
      * bf16 route (uniform bf16, gate-verified) is the shipped default on
      * every family with the bf16 route; H3_GPU_F32 is the fallback
-     * (dev-encoder-bf16 false). Family 7-8 dispatch the f32-widened
+     * (use-bf16-enc false). Family 7-8 dispatch the f32-widened
      * _bf16_emu kernels; family 9+ dispatch the native _bf16 twins
      * (apple9+ never runs emu ops per docs/bf16-native.md rule 1).
      * Fixed per context — the scratch cache matches element counts
@@ -1180,7 +1180,7 @@ int h3_video_vae_encode(const char *weight_directory,
         h3_gpu_profile_set_label(encoder.gpu, "video VAE encoder");
     /* Package B1/B3/B4: the bf16 reference-VAE encoder route is the
      * shipped default on every family that has the bf16 route
-     * (dev-encoder-bf16 defaults true; the flag is the f32 escape
+     * (use-bf16-enc defaults true; the flag is the f32 escape
      * hatch). Families 7-8 dispatch the f32-widened _bf16_emu kernels;
      * family 9+ dispatches the native _bf16 twins (hardware bfloat MMA
      * / hardware conversions, docs/bf16-native.md rule 1 — apple9+
@@ -1189,7 +1189,7 @@ int h3_video_vae_encode(const char *weight_directory,
     if (encoder.gpu) {
         h3_gpu_caps caps;
         h3_gpu_get_caps(encoder.gpu, &caps);
-        encoder.dtype = h3_dev_get()->dev_encoder_bf16 && caps.apple7
+        encoder.dtype = h3_dev_get()->use_bf16_enc && caps.apple7
                             ? H3_GPU_BF16 : H3_GPU_F32;
     }
     if (encoder.gpu)

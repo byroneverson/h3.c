@@ -770,8 +770,8 @@ h3_result *h3_generate(h3_ctx *ctx,
         goto cleanup;
     }
     h3_cache_key decoder_cache_key = {0};
-    if (!h3_cache_key_append(&decoder_cache_key, "%s|%dx%d", video_vae_path,
-                       latent_h, latent_w)) {
+    if (!h3_cache_key_append(&decoder_cache_key, "%s|%dx%d|dec-bf16=%d", video_vae_path,
+                       latent_h, latent_w, config->use_bf16_dec)) {
         h3_set_error(ctx, "out of memory constructing decoder cache key");
         goto cleanup;
     }

@@ -55,7 +55,7 @@ typedef struct {
     bool dev_bench_int8_qkv_ab;             /* was H3_BENCH_INT8_QKV_AB */
     bool dev_bench_int8_mlp_ab;             /* was H3_BENCH_INT8_MLP_AB */
     bool dev_flash_bf16_emulate;            /* was H3_FLASH_BF16_EMULATE */
-    bool dev_encoder_bf16;                  /* Package B1/B3/B4: bf16
+    bool use_bf16_enc;                  /* Package B1/B3/B4: bf16
                                              * reference-VAE encoder
                                              * route (uniform bf16;
                                              * gate-verified; default on
@@ -65,7 +65,7 @@ typedef struct {
                                              * twins on family 9+; the
                                              * flag is the f32 escape
                                              * hatch) */
-    bool dev_decoder_bf16;                  /* Package 4: bf16
+    bool use_bf16_dec;                  /* Package 4: bf16
                                              * resident video-VAE
                                              * decoder route (uniform
                                              * bf16; gate-verified —

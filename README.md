@@ -784,7 +784,7 @@ narrow on store), native bfloat kernels on family 9+ (hardware bfloat MMA with
 f32 accumulation, hardware conversions). This halves encoder peak memory and
 encodes ~13% faster (measured on M1 Max) while leaving the decoded output
 pixel-transparent against the f32 route (measured 57.6 dB, far below the VAE's
-own ~33 dB reconstruction loss). The `dev-encoder-bf16: false` config key
+own ~33 dB reconstruction loss). The `use-bf16-enc: false` config key
 restores the f32 route. The family 9+ native kernels are compile-verified and
 their scalar twins are bit-exact against the emu twins on M1 Max; real-hardware
 measurement is pending.

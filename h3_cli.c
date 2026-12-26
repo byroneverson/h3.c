@@ -180,6 +180,8 @@ static void print_help(void) {
     puts("  !ref-remove N            Remove ordered reference N");
     puts("  !text-enc [32b|8b|4b]    Set or show the text encoder size");
     puts("  !f16-dit [on|off]        Toggle F16 DiT");
+    puts("  !use-bf16-enc [on|off]   Toggle BF16 video VAE encoder");
+    puts("  !use-bf16-dec [on|off]   Toggle BF16 video VAE decoder");
     puts("  !lora [free|list]        List or free the LoRA set");
     puts("  !lora-add PATH [STR]     Append a LoRA (shard dir or .safetensors file; strength, default 1)");
     puts("  !lora-remove N           Remove LoRA N");
@@ -250,6 +252,9 @@ static void print_status(const h3_cli_state *state) {
     printf("Text encoder: %s | f16 DiT: %s\n",
            text_enc_name(state->config->text_enc_size),
            state->config->use_f16_dit ? "on" : "off");
+    printf("Encoder bf16: %s | decoder bf16: %s\n",
+           state->config->use_bf16_enc ? "on" : "off",
+           state->config->use_bf16_dec ? "on" : "off");
     if (state->config->lup_config.enabled)
         printf("Latent upscaler: on | scale %g | denoise %g | steps %u | "
                "shift %u | start offset %g\n",
@@ -1095,6 +1100,22 @@ static int process_command(h3_cli_state *state, char *line, int *repeat) {
         else {
             state->config->use_f16_dit = value;
             printf("F16 DiT: %s\n", value ? "on" : "off");
+        }
+    } else if (!strcasecmp(command, "use-bf16-enc")) {
+        int value;
+        if (!parse_toggle(argument, state->config->use_bf16_enc, &value))
+            fprintf(stderr, "h3: use on or off\n");
+        else {
+            state->config->use_bf16_enc = value;
+            printf("Encoder bf16: %s\n", value ? "on" : "off");
+        }
+    } else if (!strcasecmp(command, "use-bf16-dec")) {
+        int value;
+        if (!parse_toggle(argument, state->config->use_bf16_dec, &value))
+            fprintf(stderr, "h3: use on or off\n");
+        else {
+            state->config->use_bf16_dec = value;
+            printf("Decoder bf16: %s\n", value ? "on" : "off");
         }
     } else if (!strcasecmp(command, "lora")) {
         if (!*argument || !strcasecmp(argument, "list")) list_loras(state, 0);
