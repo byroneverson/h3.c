@@ -1042,14 +1042,17 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
     vae->gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (!vae->gpu) goto failed;
     h3_gpu_profile_set_label(vae->gpu, "resident video vae decoder");
-    /* Package 4: the bf16 resident-decoder route is opt-in
-     * (dev-decoder-bf16; the shipped default stays f32 until the pixel
-     * gate ships and the default flip is decided separately, as with
-     * the encoder's B3). Families 7-8 dispatch the f32-widened
-     * _bf16_emu kernels; family 9+ dispatches the native _bf16 twins
-     * (docs/bf16-native.md rule 1 — apple9+ never runs emu ops). The
-     * decision sits after GPU creation because caps are queried per
-     * instance (the encoder B1 / E13 flash pattern). */
+    /* Package 4: the bf16 resident-decoder route is the shipped
+     * default on every family that has the bf16 route (dev-decoder-
+     * bf16 defaults true; the flag is the f32 escape hatch) — the
+     * B3 pattern. Gate-verified: the T=1 route gate (PSNR 52 dB,
+     * percentile bars) plus the real-latent production-geometry spot
+     * checks (1344x768 single-chunk and two-chunk blend, PSNR 54-55
+     * dB). Families 7-8 dispatch the f32-widened _bf16_emu kernels;
+     * family 9+ dispatches the native _bf16 twins (docs/bf16-native.md
+     * rule 1 — apple9+ never runs emu ops). The decision sits after
+     * GPU creation because caps are queried per instance (the encoder
+     * B1 / E13 flash pattern). */
     if (vae->gpu) {
         h3_gpu_caps caps;
         h3_gpu_get_caps(vae->gpu, &caps);

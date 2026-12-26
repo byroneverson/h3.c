@@ -68,12 +68,16 @@ typedef struct {
     bool dev_decoder_bf16;                  /* Package 4: bf16
                                              * resident video-VAE
                                              * decoder route (uniform
-                                             * bf16; gate-pending;
-                                             * defaults false until the
-                                             * pixel gate ships — emu
-                                             * kernels on family 7-8,
-                                             * native _bf16 twins on
-                                             * family 9+) */
+                                             * bf16; gate-verified —
+                                             * T=1 gate + the real-
+                                             * latent production-
+                                             * geometry spot checks;
+                                             * default on every family
+                                             * with the bf16 route —
+                                             * emu kernels on family
+                                             * 7-8, native _bf16 twins
+                                             * on family 9+; the flag
+                                             * is the f32 escape hatch) */
 
     /* --- GPU-layer gates (bool) --- */
     bool dev_debug_gpu_memory;              /* was H3_DEBUG_GPU_MEMORY */

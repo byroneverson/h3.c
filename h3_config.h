@@ -355,7 +355,7 @@ typedef struct {
     .dev_bench_int8_mlp_ab = false, \
     .dev_flash_bf16_emulate = false, \
     .dev_encoder_bf16 = true, \
-    .dev_decoder_bf16 = false, \
+    .dev_decoder_bf16 = true, \
     .dev_debug_gpu_memory = false, \
     .dev_disable_mma_linear = false, \
     .dev_disable_nax_linear = false, \
