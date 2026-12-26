@@ -55,6 +55,117 @@ kernel void h3_video_qkv_rope_f32(
     value[output_index] = qkv[base + args.head_dim * 2 + dimension];
 }
 
+/* Package 4 (bf16 decoder route): bf16-emu twin of h3_video_qkv_rope_f32
+ * — the fused per-head QK RMS-norm + RoPE rotate-half + qkv split the
+ * video-VAE decoder runs once per transformer block. The rope tables stay
+ * f32 (the rope_text convention: tables keep full precision; Q/K are
+ * bfloat at the boundary). ushort qkv I/O widened to f32 by the exact
+ * bit shift; the norm (fma accumulation, rsqrt) and the RoPE math stay
+ * f32 in the same order as the f32 kernel; the stores narrow RN-even;
+ * the value copy is a word-identical passthrough. */
+kernel void h3_video_qkv_rope_bf16_emu(
+                            device const ushort *qkv [[buffer(0)]],
+                            device const float *rope_cos [[buffer(1)]],
+                            device const float *rope_sin [[buffer(2)]],
+                            device ushort *query [[buffer(3)]],
+                            device ushort *key [[buffer(4)]],
+                            device ushort *value [[buffer(5)]],
+                            constant qkv_args &args [[buffer(6)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+    uint dimension = gid.x;
+    uint head = gid.y;
+    uint row = gid.z;
+    if (dimension >= args.head_dim || head >= args.heads || row >= args.sequence) return;
+    uint base = (row * args.heads + head) * args.head_dim * 3;
+    float q_sum = 0.0f, k_sum = 0.0f;
+    for (uint d = 0; d < args.head_dim; d++) {
+        float q = h3_bf16_to_f32(qkv[base + d]);
+        float k = h3_bf16_to_f32(qkv[base + args.head_dim + d]);
+        q_sum = fma(q, q, q_sum);
+        k_sum = fma(k, k, k_sum);
+    }
+    float qi = rsqrt(q_sum / float(args.head_dim) + args.epsilon);
+    float ki = rsqrt(k_sum / float(args.head_dim) + args.epsilon);
+    float q0 = h3_bf16_to_f32(qkv[base + dimension]) * qi;
+    float k0 = h3_bf16_to_f32(qkv[base + args.head_dim + dimension]) * ki;
+    if (dimension < args.rope_half) {
+        uint pair = dimension + args.rope_half;
+        float q1 = h3_bf16_to_f32(qkv[base + pair]) * qi;
+        float k1 = h3_bf16_to_f32(qkv[base + args.head_dim + pair]) * ki;
+        float c = rope_cos[row * args.rope_half + dimension];
+        float s = rope_sin[row * args.rope_half + dimension];
+        q0 = q0 * c - q1 * s;
+        k0 = k0 * c - k1 * s;
+    } else if (dimension < args.rope_half * 2) {
+        uint pair = dimension - args.rope_half;
+        float q1 = h3_bf16_to_f32(qkv[base + pair]) * qi;
+        float k1 = h3_bf16_to_f32(qkv[base + args.head_dim + pair]) * ki;
+        float c = rope_cos[row * args.rope_half + pair];
+        float s = rope_sin[row * args.rope_half + pair];
+        q0 = q0 * c + q1 * s;
+        k0 = k0 * c + k1 * s;
+    }
+    uint output_index = (row * args.heads + head) * args.head_dim + dimension;
+    query[output_index] = h3_f32_to_bf16(q0);
+    key[output_index] = h3_f32_to_bf16(k0);
+    value[output_index] = qkv[base + args.head_dim * 2 + dimension];
+}
+
+/* Package 4 (bf16 decoder route, family 9+): native bfloat twin —
+ * bfloat I/O with hardware conversions; the norm and RoPE math stay f32
+ * in the same order, the value copy is word-identical. Not source-gated;
+ * the apple9 registration gate keeps family 7-8 on the emu twin.
+ * Bit-exact vs the emu twin by construction (hardware bfloat
+ * conversions are bit-compatible with the ushort RNE helpers for finite
+ * values). */
+kernel void h3_video_qkv_rope_bf16(
+                            device const bfloat *qkv [[buffer(0)]],
+                            device const float *rope_cos [[buffer(1)]],
+                            device const float *rope_sin [[buffer(2)]],
+                            device bfloat *query [[buffer(3)]],
+                            device bfloat *key [[buffer(4)]],
+                            device bfloat *value [[buffer(5)]],
+                            constant qkv_args &args [[buffer(6)]],
+                            uint3 gid [[thread_position_in_grid]]) {
+    uint dimension = gid.x;
+    uint head = gid.y;
+    uint row = gid.z;
+    if (dimension >= args.head_dim || head >= args.heads || row >= args.sequence) return;
+    uint base = (row * args.heads + head) * args.head_dim * 3;
+    float q_sum = 0.0f, k_sum = 0.0f;
+    for (uint d = 0; d < args.head_dim; d++) {
+        float q = float(qkv[base + d]);
+        float k = float(qkv[base + args.head_dim + d]);
+        q_sum = fma(q, q, q_sum);
+        k_sum = fma(k, k, k_sum);
+    }
+    float qi = rsqrt(q_sum / float(args.head_dim) + args.epsilon);
+    float ki = rsqrt(k_sum / float(args.head_dim) + args.epsilon);
+    float q0 = float(qkv[base + dimension]) * qi;
+    float k0 = float(qkv[base + args.head_dim + dimension]) * ki;
+    if (dimension < args.rope_half) {
+        uint pair = dimension + args.rope_half;
+        float q1 = float(qkv[base + pair]) * qi;
+        float k1 = float(qkv[base + args.head_dim + pair]) * ki;
+        float c = rope_cos[row * args.rope_half + dimension];
+        float s = rope_sin[row * args.rope_half + dimension];
+        q0 = q0 * c - q1 * s;
+        k0 = k0 * c - k1 * s;
+    } else if (dimension < args.rope_half * 2) {
+        uint pair = dimension - args.rope_half;
+        float q1 = float(qkv[base + pair]) * qi;
+        float k1 = float(qkv[base + args.head_dim + pair]) * ki;
+        float c = rope_cos[row * args.rope_half + pair];
+        float s = rope_sin[row * args.rope_half + pair];
+        q0 = q0 * c + q1 * s;
+        k0 = k0 * c + k1 * s;
+    }
+    uint output_index = (row * args.heads + head) * args.head_dim + dimension;
+    query[output_index] = bfloat(q0);
+    key[output_index] = bfloat(k0);
+    value[output_index] = qkv[base + args.head_dim * 2 + dimension];
+}
+
 kernel void h3_qkv_rope_f32(device const float *qkv [[buffer(0)]],
                             device const float *q_weight [[buffer(1)]],
                             device const float *k_weight [[buffer(2)]],

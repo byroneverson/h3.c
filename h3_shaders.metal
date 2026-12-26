@@ -157,4 +157,8 @@ using namespace mpp::tensor_ops;
 // encoder pad + group-norm+silu + scaled add (bfloat I/O, hardware
 // conversions, identical f32 math). New kernel names; the library cache
 // must not serve the family 7-8 emu-only set.
-#define H3_K1_THIN_RIPPED 43
+// 44: Package 4 — bf16 decoder route: bf16-emu + native twins of the
+// decoder's per-column scaled residual add (scale_add) and the fused
+// video QK-norm/RoPE split (video_qkv_rope; rope tables stay f32). New
+// kernel names; the library cache must not serve the f32-only set.
+#define H3_K1_THIN_RIPPED 44

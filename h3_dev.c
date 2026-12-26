@@ -49,6 +49,7 @@ static const dev_field s_fields[] = {
     DEV_FIELD(dev_bench_int8_mlp_ab),
     DEV_FIELD(dev_flash_bf16_emulate),
     DEV_FIELD(dev_encoder_bf16),
+    DEV_FIELD(dev_decoder_bf16),
     DEV_FIELD(dev_debug_gpu_memory),
     DEV_FIELDS(dev_zero_copy_weights),
     DEV_FIELD(dev_disable_mma_linear),
@@ -130,6 +131,7 @@ void h3_dev_apply(const h3_config *config) {
     s_dev.dev_bench_int8_mlp_ab = config->dev_bench_int8_mlp_ab;
     s_dev.dev_flash_bf16_emulate = config->dev_flash_bf16_emulate;
     s_dev.dev_encoder_bf16 = config->dev_encoder_bf16;
+    s_dev.dev_decoder_bf16 = config->dev_decoder_bf16;
     s_dev.dev_debug_gpu_memory = config->dev_debug_gpu_memory;
     s_dev.dev_zero_copy_weights = config->dev_zero_copy_weights;
     s_dev.dev_disable_mma_linear = config->dev_disable_mma_linear;

@@ -216,6 +216,7 @@ typedef struct {
     bool dev_bench_int8_mlp_ab;
     bool dev_flash_bf16_emulate;
     bool dev_encoder_bf16;
+    bool dev_decoder_bf16;
     bool dev_debug_gpu_memory;
     bool dev_disable_mma_linear;
     bool dev_disable_nax_linear;
@@ -354,6 +355,7 @@ typedef struct {
     .dev_bench_int8_mlp_ab = false, \
     .dev_flash_bf16_emulate = false, \
     .dev_encoder_bf16 = true, \
+    .dev_decoder_bf16 = false, \
     .dev_debug_gpu_memory = false, \
     .dev_disable_mma_linear = false, \
     .dev_disable_nax_linear = false, \

@@ -112,3 +112,45 @@ kernel void h3_add_scaled_bf16(device const bfloat *left [[buffer(0)]],
             float(right[index]) * args.right_scale);
 }
 
+/* Package 4 (bf16 decoder route): bf16-emu twin of h3_scale_add_f32 —
+ * output = residual + branch * scale[column], the per-column scaled
+ * residual add the video-VAE decoder runs twice per transformer block
+ * (distinct from add_scaled, which takes two scalar scales). ushort I/O
+ * widened to f32 by the exact bit shift; the scale-multiply and add stay
+ * f32; the store narrows RN-even. */
+kernel void h3_scale_add_bf16_emu(device const ushort *residual [[buffer(0)]],
+                                  device const ushort *branch [[buffer(1)]],
+                                  device const ushort *scale [[buffer(2)]],
+                                  device ushort *output [[buffer(3)]],
+                                  constant scale_add_args &args [[buffer(4)]],
+                                  uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint index = row * args.width + column;
+    output[index] = h3_f32_to_bf16(
+        h3_bf16_to_f32(residual[index]) +
+        h3_bf16_to_f32(branch[index]) * h3_bf16_to_f32(scale[column]));
+}
+
+/* Package 4 (bf16 decoder route, family 9+): native bfloat twin of the
+ * scaled residual add — bfloat I/O with hardware conversions; the
+ * scale-multiply and add stay f32. Not source-gated; the apple9
+ * registration gate keeps family 7-8 on the emu twin. Bit-exact vs the
+ * emu twin by construction (hardware bfloat conversions are
+ * bit-compatible with the ushort RNE helpers for finite values). */
+kernel void h3_scale_add_bf16(device const bfloat *residual [[buffer(0)]],
+                              device const bfloat *branch [[buffer(1)]],
+                              device const bfloat *scale [[buffer(2)]],
+                              device bfloat *output [[buffer(3)]],
+                              constant scale_add_args &args [[buffer(4)]],
+                              uint2 gid [[thread_position_in_grid]]) {
+    uint column = gid.x;
+    uint row = gid.y;
+    if (row >= args.rows || column >= args.width) return;
+    uint index = row * args.width + column;
+    output[index] = bfloat(
+        float(residual[index]) +
+        float(branch[index]) * float(scale[column]));
+}
+

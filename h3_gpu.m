@@ -774,6 +774,12 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_vae_encoder_pad_bf16_emu"];
             [names addObject:@"h3_vae_encoder_group_norm_silu_bf16_emu"];
             [names addObject:@"h3_add_scaled_bf16_emu"];
+            /* Package 4 (bf16 decoder route): bf16-emu twins of the
+             * decoder's per-column scaled residual add and the fused
+             * video QK-norm/RoPE split (ushort I/O, f32 math through
+             * the bit helpers; the rope tables stay f32). */
+            [names addObject:@"h3_scale_add_bf16_emu"];
+            [names addObject:@"h3_video_qkv_rope_bf16_emu"];
         }
         if (gpu.caps.apple9) {
             /* Package B4 (native bf16 encoder, family 9+): native bfloat
@@ -789,6 +795,13 @@ h3_gpu *h3_gpu_create(const char *shader_source_path,
             [names addObject:@"h3_vae_encoder_pad_bf16"];
             [names addObject:@"h3_vae_encoder_group_norm_silu_bf16"];
             [names addObject:@"h3_add_scaled_bf16"];
+            /* Package 4 (bf16 decoder route, family 9+): native bfloat
+             * twins of the scaled residual add and the fused video
+             * QK-norm/RoPE split (bfloat I/O, hardware conversions;
+             * f32 math; rope tables stay f32). Family 9+ never runs
+             * the emu decoder kernels (docs/bf16-native.md rule 1). */
+            [names addObject:@"h3_scale_add_bf16"];
+            [names addObject:@"h3_video_qkv_rope_bf16"];
         }
         if (gpu.caps.apple9) {
             /* Native bfloat norm twins — bfloat I/O with hardware
@@ -3705,8 +3718,10 @@ int h3_gpu_scale_add(h3_gpu *opaque, h3_gpu_tensor *output,
         !h3_gpu_require_dtype(gpu, scale, width, dtype, @"scale-add scale") ||
         !h3_gpu_require_dtype(gpu, output, count, dtype, @"scale-add output")) return 0;
     swiglu_args args = {rows, width};
+    /* Package 4: caps-aware suffix — family 7-8 ride the emu twin,
+     * family 9+ the native one (docs/bf16-native.md rule 1). */
     NSString *name = [NSString stringWithFormat:@"h3_scale_add_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_2d(gpu, name, width, rows,
         ^(id<MTLComputeCommandEncoder> encoder) {
             [encoder setBuffer:TENSOR(residual).buffer offset:0 atIndex:0];
@@ -3755,22 +3770,29 @@ int h3_gpu_video_qkv_rope(h3_gpu *opaque, h3_gpu_tensor *query,
                           float epsilon) {
     h3_gpu_dtype dtype = TENSOR(qkv).dtype;
     if (dtype != TENSOR(query).dtype || dtype != TENSOR(key).dtype ||
-        dtype != TENSOR(value).dtype || dtype != TENSOR(rope_cos).dtype ||
-        dtype != TENSOR(rope_sin).dtype) return 0;
+        dtype != TENSOR(value).dtype) return 0;
+    /* Package 4: the rope tables are always f32 (the rope_text
+     * convention — the cos/sin tables keep full precision; Q/K carry
+     * the route dtype at the boundary). Both the f32 and the bf16
+     * twins read float tables. */
+    if (TENSOR(rope_cos).dtype != H3_GPU_F32 ||
+        TENSOR(rope_sin).dtype != H3_GPU_F32) return 0;
     H3GPU *gpu = GPU(opaque);
     size_t inner = (size_t)heads * head_dim;
     size_t count = (size_t)sequence * inner;
     size_t rope_count = (size_t)sequence * rope_half;
     if (!h3_gpu_require_dtype(gpu, qkv, count * 3, dtype, @"video QKV") ||
-        !h3_gpu_require_dtype(gpu, rope_cos, rope_count, dtype, @"video RoPE cosine") ||
-        !h3_gpu_require_dtype(gpu, rope_sin, rope_count, dtype, @"video RoPE sine") ||
+        !h3_gpu_require_dtype(gpu, rope_cos, rope_count, H3_GPU_F32, @"video RoPE cosine") ||
+        !h3_gpu_require_dtype(gpu, rope_sin, rope_count, H3_GPU_F32, @"video RoPE sine") ||
         !h3_gpu_require_dtype(gpu, query, count, dtype, @"video query") ||
         !h3_gpu_require_dtype(gpu, key, count, dtype, @"video key") ||
         !h3_gpu_require_dtype(gpu, value, count, dtype, @"video value") ||
         rope_half * 2 > head_dim) return 0;
     qkv_args args = {sequence, heads, head_dim, rope_half, 0, epsilon};
+    /* Package 4: caps-aware suffix — family 7-8 ride the emu twin,
+     * family 9+ the native one (docs/bf16-native.md rule 1). */
     NSString *name = [NSString stringWithFormat:@"h3_video_qkv_rope_%@",
-                                          gpu_dtypes[dtype].str];
+                                          h3_gpu_dtype_kernel_suffix(gpu, dtype)];
     return h3_gpu_dispatch_3d(gpu, name,
         MTLSizeMake(head_dim, heads, sequence),
         ^(id<MTLComputeCommandEncoder> encoder) {

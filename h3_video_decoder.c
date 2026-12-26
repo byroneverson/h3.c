@@ -58,6 +58,11 @@ typedef struct {
 typedef struct {
     h3_gpu *gpu;
     h3_weight_store *weights;
+    /* Package 4: activation/weight dtype for the whole route. The f32
+     * route is the shipped default; the bf16 route (dev-decoder-bf16,
+     * family 7+) halves the 9.03 GiB resident weight set and the
+     * per-tile weight/activation traffic. */
+    h3_gpu_dtype dtype;
     vae_block blocks[LAYERS];
     h3_gpu_tensor *post_w;
     h3_gpu_tensor *post_b;
@@ -122,8 +127,75 @@ static void free_tensor(h3_gpu_tensor **tensor) {
     *tensor = NULL;
 }
 
+/* Package 4: RN-even f32 -> bf16 rounding on the host, bit-identical
+ * to the MSL h3_f32_to_bf16 (convert.metal) — the same helper the
+ * encoder route has used since B1 (h3_video_encoder.c). bf16 -> f32
+ * widening is the exact <<16 (h3_widen_bf16 below). */
+static unsigned short h3_round_bf16(float value) {
+    uint32_t bits;
+    memcpy(&bits, &value, sizeof(bits));
+    bits += 0x7fffu + ((bits >> 16) & 1u);
+    return (unsigned short)(bits >> 16);
+}
+
+static float h3_widen_bf16(unsigned short value) {
+    uint32_t bits = (uint32_t)value << 16;
+    float result;
+    memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
 static h3_gpu_tensor *load(vae_context *vae, const char *name,
                            char *error, size_t error_size) {
+    /* Package 4: the bf16 route rounds RN-even on the host — the same
+     * h3_round_bf16 the encoder route has used since B1, bit-identical
+     * to the MSL h3_f32_to_bf16 the kernels narrow with — and uploads
+     * bf16 directly (no f32 GPU tensor, no cast dispatch; the decoder
+     * has no weight permutes, so every param takes this path). The f32
+     * route is the plain load. A non-f32 source (none in the all-f32
+     * checkpoint; defensive) falls back to the GPU cast. */
+    if (vae->dtype == H3_GPU_BF16) {
+        const h3_st_header *header = NULL;
+        const h3_st_tensor *tensor =
+            h3_weight_find(vae->weights, name, &header);
+        if (!tensor) {
+            fail(error, error_size, "required weight is absent: %s", name);
+            return NULL;
+        }
+        if (tensor->dtype == H3_DTYPE_F32) {
+            const size_t elements = (size_t)h3_st_tensor_elements(tensor);
+            float *data = malloc(elements * sizeof(*data));
+            unsigned short *bf = NULL;
+            h3_gpu_tensor *t = NULL;
+            if (!data) {
+                fail(error, error_size, "out of memory loading %s", name);
+                return NULL;
+            }
+            if (!h3_st_read_data(header, tensor, data,
+                                 elements * sizeof(*data), error,
+                                 error_size)) {
+                free(data);
+                return NULL;
+            }
+            bf = malloc(elements * sizeof(*bf));
+            if (bf) {
+                for (size_t i = 0; i < elements; i++)
+                    bf[i] = h3_round_bf16(data[i]);
+                t = h3_gpu_tensor_load(vae->gpu, bf, elements,
+                                       H3_GPU_BF16);
+            }
+            free(data);
+            free(bf);
+            if (!t) {
+                fail(error, error_size, "cannot load %s as bf16", name);
+                return NULL;
+            }
+            return t;
+        }
+        // Defensive: a non-f32 source keeps the GPU-cast path.
+        return h3_weight_load_as(vae->weights, vae->gpu, name,
+                                 H3_GPU_BF16, error, error_size);
+    }
     return h3_weight_load(vae->weights, vae->gpu, name, error, error_size);
 }
 
@@ -322,7 +394,26 @@ static int prepare_input(vae_context *vae, h3_gpu_tensor *input, int tile_t,
                                   mean_buffer[channel];
                 }
     }
-    vae->latent = h3_gpu_tensor_load(vae->gpu, rows, patch_elements, H3_GPU_F32);
+    /* Package 4: the normalization math stays f32 on the host (the
+     * input tile and the mean/std tables are f32); the bf16 route
+     * rounds the normalized rows RN-even at upload — the same
+     * h3_round_bf16 the weights use. */
+    if (vae->dtype == H3_GPU_BF16) {
+        unsigned short *bf = malloc(patch_elements * sizeof(*bf));
+        if (!bf) {
+            free(rows);
+            fail(error, error_size, "out of memory packing video latent");
+            return 0;
+        }
+        for (size_t i = 0; i < patch_elements; i++)
+            bf[i] = h3_round_bf16(rows[i]);
+        vae->latent = h3_gpu_tensor_load(vae->gpu, bf, patch_elements,
+                                         H3_GPU_BF16);
+        free(bf);
+    } else {
+        vae->latent = h3_gpu_tensor_load(vae->gpu, rows, patch_elements,
+                                         H3_GPU_F32);
+    }
     free(rows);
     return vae->latent != NULL;
 }
@@ -378,23 +469,24 @@ static int prepare_rope(vae_context *vae, char *error, size_t error_size) {
 static int allocate_activations(vae_context *vae, char *error,
                                 size_t error_size) {
     size_t patches = vae->patches, sequence = vae->sequence;
-#define F32(field, elements) (vae->field = h3_gpu_tensor_new(vae->gpu, (elements), H3_GPU_F32))
+    /* Package 4: every activation takes the route dtype. */
+#define ACT(field, elements) (vae->field = h3_gpu_tensor_new(vae->gpu, (elements), vae->dtype))
     h3_gpu_tensor *all[] = {
-        F32(post, patches * LATENT_CHANNELS),
-        F32(patch_hidden, patches * HIDDEN),
-        F32(hidden, sequence * HIDDEN),
-        F32(norm, sequence * HIDDEN),
-        F32(qkv, sequence * INNER * 3),
-        F32(query, sequence * INNER),
-        F32(key, sequence * INNER),
-        F32(value, sequence * INNER),
-        F32(heads, sequence * INNER),
-        F32(branch, sequence * HIDDEN),
-        F32(ff1, sequence * FFN * 2),
-        F32(activated, sequence * FFN),
-        F32(projected, sequence * OUTPUT_PATCH)
+        ACT(post, patches * LATENT_CHANNELS),
+        ACT(patch_hidden, patches * HIDDEN),
+        ACT(hidden, sequence * HIDDEN),
+        ACT(norm, sequence * HIDDEN),
+        ACT(qkv, sequence * INNER * 3),
+        ACT(query, sequence * INNER),
+        ACT(key, sequence * INNER),
+        ACT(value, sequence * INNER),
+        ACT(heads, sequence * INNER),
+        ACT(branch, sequence * HIDDEN),
+        ACT(ff1, sequence * FFN * 2),
+        ACT(activated, sequence * FFN),
+        ACT(projected, sequence * OUTPUT_PATCH)
     };
-#undef F32
+#undef ACT
     for (size_t index = 0; index < sizeof(all) / sizeof(*all); index++)
         if (!all[index]) {
             fail(error, error_size, "cannot allocate video vae activations: %s",
@@ -517,9 +609,15 @@ static int load_resident_weights(vae_context *vae,
  * per spatial tile, and permits one command-buffer chain per tile. */
 static int run_resident_tile(vae_context *vae, char *error,
                              size_t error_size) {
+    /* Package 4: the suffix token takes the route dtype (zeros are
+     * zero in both — bf16 0x0000 is exact). */
+    unsigned short zeros_bf[HIDDEN];
+    memset(zeros_bf, 0, sizeof(zeros_bf));
     float zeros[HIDDEN];
     memset(zeros, 0, sizeof(zeros));
-    h3_gpu_tensor *zero = h3_gpu_tensor_load(vae->gpu, zeros, HIDDEN, H3_GPU_F32);
+    h3_gpu_tensor *zero = h3_gpu_tensor_load(
+        vae->gpu, vae->dtype == H3_GPU_BF16 ? (void *)zeros_bf : (void *)zeros,
+        HIDDEN, vae->dtype);
     if (!zero) {
         fail(error, error_size, "cannot allocate video vae suffix token");
         return 0;
@@ -570,21 +668,39 @@ static int unpack_frame_range(vae_context *vae, int first_frame,
         return 0;
     }
     size_t projected_count = (size_t)vae->sequence * OUTPUT_PATCH;
+    /* Package 4: the bf16 route's projected patches are read as ushorts
+     * and widened host-side with the exact <<16 (zero submits — the
+     * read is a raw memcpy of the tensor's storage either way). */
     float *rows = malloc(projected_count * sizeof(*rows));
+    unsigned short *rows_bf =
+        vae->dtype == H3_GPU_BF16
+            ? malloc(projected_count * sizeof(*rows_bf)) : NULL;
     int pixel_h = vae->latent_h * 16;
     int pixel_w = vae->latent_w * 16;
     size_t rgb_count = (size_t)frame_count * (size_t)pixel_h *
                        (size_t)pixel_w * 3;
     float *rgb = malloc(rgb_count * sizeof(*rgb));
-    if (!rows || !rgb) {
-        free(rows); free(rgb);
-        fail(error, error_size, "out of memory unpacking video vae frames");
+    if (!rows || !rgb || (vae->dtype == H3_GPU_BF16 && !rows_bf)) {
+        free(rows); free(rows_bf); free(rgb);
+        fail(error, error_size,
+             "out of memory unpacking video vae frames");
         return 0;
     }
-    if (!h3_gpu_tensor_read(vae->projected, rows, projected_count)) {
-        free(rows); free(rgb);
-        fail(error, error_size, "cannot read video vae output patches");
-        return 0;
+    if (vae->dtype == H3_GPU_BF16) {
+        if (!h3_gpu_tensor_read(vae->projected, rows_bf, projected_count)) {
+            free(rows); free(rows_bf); free(rgb);
+            fail(error, error_size, "cannot read video vae output patches");
+            return 0;
+        }
+        for (size_t i = 0; i < projected_count; i++)
+            rows[i] = h3_widen_bf16(rows_bf[i]);
+        free(rows_bf);
+    } else {
+        if (!h3_gpu_tensor_read(vae->projected, rows, projected_count)) {
+            free(rows); free(rgb);
+            fail(error, error_size, "cannot read video vae output patches");
+            return 0;
+        }
     }
     static const float mean[] = {0.485f, 0.456f, 0.406f};
     static const float deviation[] = {0.229f, 0.224f, 0.225f};
@@ -926,6 +1042,20 @@ h3_video_vae_decoder *h3_video_vae_decoder_load(
     vae->gpu = h3_gpu_create(shader_source_path, error, error_size);
     if (!vae->gpu) goto failed;
     h3_gpu_profile_set_label(vae->gpu, "resident video vae decoder");
+    /* Package 4: the bf16 resident-decoder route is opt-in
+     * (dev-decoder-bf16; the shipped default stays f32 until the pixel
+     * gate ships and the default flip is decided separately, as with
+     * the encoder's B3). Families 7-8 dispatch the f32-widened
+     * _bf16_emu kernels; family 9+ dispatches the native _bf16 twins
+     * (docs/bf16-native.md rule 1 — apple9+ never runs emu ops). The
+     * decision sits after GPU creation because caps are queried per
+     * instance (the encoder B1 / E13 flash pattern). */
+    if (vae->gpu) {
+        h3_gpu_caps caps;
+        h3_gpu_get_caps(vae->gpu, &caps);
+        vae->dtype = h3_dev_get()->dev_decoder_bf16 && caps.apple7
+                         ? H3_GPU_BF16 : H3_GPU_F32;
+    }
     vae->weights = h3_weight_store_open(weight_directory, error, error_size);
     if (!vae->weights) goto failed;
     decoder->mean = h3_gpu_tensor_new(vae->gpu, LATENT_CHANNELS, H3_GPU_F32);
