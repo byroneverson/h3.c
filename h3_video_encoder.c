@@ -232,13 +232,58 @@ static h3_gpu_tensor *upload_packed(encoder_context *encoder,
 }
 
 // Load a non-permuted parameter (norm weight/bias, conv bias) as the
-// context dtype. The bf16 route casts on the GPU (h3_weight_load_as uses
-// the RN-even h3_cast_f32_to_bf16); the f32 route is the plain load.
+// context dtype. The bf16 route rounds RN-even on the host — the same
+// h3_round_bf16 the conv weights use, bit-identical to the MSL
+// h3_f32_to_bf16 the kernels narrow with — and uploads bf16 directly:
+// no f32 GPU tensor, no per-param cast dispatch/submit (Package B2
+// refinement: the ~84 load-time h3_weight_load_as casts were one submit
+// + one cast dispatch each; the host path is zero submits). The f32
+// route is the plain load. A non-f32 source (none in the all-f32
+// checkpoint; defensive) falls back to the GPU cast.
 static h3_gpu_tensor *load_param(encoder_context *encoder, const char *name,
                                  char *error, size_t error_size) {
-    if (encoder->dtype == H3_GPU_BF16)
+    if (encoder->dtype == H3_GPU_BF16) {
+        const h3_st_header *header = NULL;
+        const h3_st_tensor *tensor =
+            h3_weight_find(encoder->store, name, &header);
+        if (!tensor) {
+            fail(error, error_size, "required weight is absent: %s", name);
+            return NULL;
+        }
+        if (tensor->dtype == H3_DTYPE_F32) {
+            const size_t elements = (size_t)h3_st_tensor_elements(tensor);
+            float *data = malloc(elements * sizeof(*data));
+            unsigned short *bf = NULL;
+            h3_gpu_tensor *t = NULL;
+            if (!data) {
+                fail(error, error_size, "out of memory loading %s", name);
+                return NULL;
+            }
+            if (!h3_st_read_data(header, tensor, data,
+                                 elements * sizeof(*data), error,
+                                 error_size)) {
+                free(data);
+                return NULL;
+            }
+            bf = malloc(elements * sizeof(*bf));
+            if (bf) {
+                for (size_t i = 0; i < elements; i++)
+                    bf[i] = h3_round_bf16(data[i]);
+                t = h3_gpu_tensor_load(encoder->gpu, bf, elements,
+                                       H3_GPU_BF16);
+            }
+            free(data);
+            free(bf);
+            if (!t) {
+                fail(error, error_size, "cannot load %s as bf16", name);
+                return NULL;
+            }
+            return t;
+        }
+        // Defensive: a non-f32 source keeps the GPU-cast path.
         return h3_weight_load_as(encoder->store, encoder->gpu, name,
                                  H3_GPU_BF16, error, error_size);
+    }
     return h3_weight_load(encoder->store, encoder->gpu, name, error,
                           error_size);
 }
